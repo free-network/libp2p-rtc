@@ -14,6 +14,11 @@ use libp2p::{autonat, core::transport::ListenerId, dcutr, identify, noise, ping,
 use libp2p::{Stream, StreamProtocol};
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(feature = "tor")]
+mod tor;
+#[cfg(feature = "tor")]
+pub use tor::OnionConfig;
+
 pub use libp2p::identity::Keypair;
 pub use libp2p::{Multiaddr, PeerId};
 
@@ -21,6 +26,8 @@ const CHANNEL_PROTOCOL: StreamProtocol = StreamProtocol::new("/libp2p-rtc/channe
 const IDENTIFY_PROTOCOL: &str = "/libp2p-rtc/0.1.0";
 /// Largest message a channel accepts; bigger frames close the channel with an error.
 pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+/// How long dialling waits for a relay to tell us our public address before using its circuit.
+const RELAY_WARMUP: Duration = Duration::from_secs(10);
 /// How long an accepted stream has to send its label before it's dropped.
 const LABEL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -79,6 +86,13 @@ pub struct Config {
     pub idle_timeout: Duration,
     /// Resolve `/dns*` multiaddrs with the system resolver. Off for IP-only setups without one.
     pub dns: bool,
+    /// Host an onion service and dial `/onion3` addresses over Tor, as the last resort.
+    #[cfg(feature = "tor")]
+    pub onion: Option<OnionConfig>,
+    /// Privacy mode: Tor only. No clearnet transports, DNS, relaying, hole punching or AutoNAT,
+    /// so neither peers nor the directory learn our IP. Build with [`Config::onion_only`].
+    #[cfg(feature = "tor")]
+    pub onion_only: bool,
 }
 
 impl Config {
@@ -93,6 +107,32 @@ impl Config {
             relay: None,
             idle_timeout: Duration::from_secs(60),
             dns: true,
+            #[cfg(feature = "tor")]
+            onion: None,
+            #[cfg(feature = "tor")]
+            onion_only: false,
+        }
+    }
+
+    /// Privacy mode: reachable only as an onion service, dialling only onion addresses.
+    #[cfg(feature = "tor")]
+    pub fn onion_only(keypair: Keypair, onion: OnionConfig) -> Self {
+        Self { listen: Vec::new(), dns: false, onion: Some(onion), onion_only: true, ..Self::new(keypair) }
+    }
+
+    /// Settings that would leak our IP address are refused in onion-only mode, not ignored.
+    #[cfg(feature = "tor")]
+    fn check_onion_only(&self) -> Result<()> {
+        let leaks = [
+            (!self.listen.is_empty(), "clearnet listen addresses"),
+            (!self.external_addrs.is_empty(), "external addresses"),
+            (self.relay.is_some(), "relaying"),
+            (self.dns, "DNS"),
+            (self.onion.is_none(), "no onion config"),
+        ];
+        match leaks.iter().find(|(bad, _)| *bad) {
+            Some((_, what)) => Err(Error::Setup(format!("onion-only mode can't be combined with {what}"))),
+            None => Ok(()),
         }
     }
 }
@@ -113,11 +153,12 @@ pub enum Event {
 
 #[derive(NetworkBehaviour)]
 struct Behaviour {
-    relay_client: relay::client::Behaviour,
+    // Toggled off in onion-only mode, where they'd reveal or probe our clearnet address.
+    relay_client: Toggle<relay::client::Behaviour>,
     relay_server: Toggle<relay::Behaviour>,
-    dcutr: dcutr::Behaviour,
+    dcutr: Toggle<dcutr::Behaviour>,
     identify: identify::Behaviour,
-    autonat_client: autonat::v2::client::Behaviour,
+    autonat_client: Toggle<autonat::v2::client::Behaviour>,
     autonat_server: Toggle<autonat::v2::server::Behaviour>,
     ping: ping::Behaviour,
     stream: libp2p_stream::Behaviour,
@@ -128,6 +169,8 @@ enum Command {
     Reserve { relay_addr: Multiaddr, relay: PeerId, reply: oneshot::Sender<Result<Multiaddr>> },
     ListenAddrs { reply: oneshot::Sender<Vec<Multiaddr>> },
     AddExternalAddr(Multiaddr),
+    /// Resolves once `peer` has answered identify (immediately if it already has).
+    WaitIdentified { peer: PeerId, reply: oneshot::Sender<()> },
 }
 
 /// Handle to a running node. Cheap to clone; the node shuts down when every handle is dropped.
@@ -141,11 +184,25 @@ pub struct Node {
 impl Node {
     /// Starts the node and returns once it's listening on every `config.listen` address.
     pub async fn start(config: Config) -> Result<(Node, mpsc::UnboundedReceiver<Event>, IncomingChannels)> {
-        let mut swarm = build_swarm(&config)?;
+        #[cfg(feature = "tor")]
+        let (mut swarm, listen) = {
+            if config.onion_only {
+                config.check_onion_only()?;
+            }
+            let tor = match &config.onion {
+                Some(onion) => Some(tor::TorTransport::bootstrap(onion).await.map_err(|e| Error::Setup(format!("Tor: {e}")))?),
+                None => None,
+            };
+            let mut listen = config.listen.clone();
+            listen.extend(config.onion.as_ref().map(|o| tor::listen_addr(o.port)));
+            (build_swarm(&config, tor)?, listen)
+        };
+        #[cfg(not(feature = "tor"))]
+        let (mut swarm, listen) = (build_swarm(&config)?, config.listen.clone());
         let peer_id = *swarm.local_peer_id();
 
         let mut pending: HashMap<ListenerId, Multiaddr> = HashMap::new();
-        for addr in config.listen {
+        for addr in listen {
             let id = swarm.listen_on(addr.clone()).map_err(|e| Error::Listen(addr.clone(), e.to_string()))?;
             pending.insert(id, addr);
         }
@@ -193,7 +250,43 @@ impl Node {
 
     /// Connects to `peer` over any of `addrs` (direct or `/p2p-circuit`). Resolves once connected;
     /// succeeds immediately if a connection already exists.
+    /// Onion addresses are tried only after every other address failed: Tor is the slow last resort.
     pub async fn dial(&self, peer: PeerId, addrs: Vec<Multiaddr>) -> Result<()> {
+        let (onion, clear): (Vec<_>, Vec<_>) = addrs.into_iter().partition(is_onion);
+        if clear.is_empty() {
+            return self.dial_once(peer, onion).await;
+        }
+        match self.dial_once(peer, clear).await {
+            Err(e) if !onion.is_empty() => {
+                tracing::debug!(%peer, error = %e, "clearnet dial failed, trying Tor");
+                self.dial_once(peer, onion).await
+            }
+            result => result,
+        }
+    }
+
+    async fn dial_once(&self, peer: PeerId, addrs: Vec<Multiaddr>) -> Result<()> {
+        // Connect to each relay first and wait for identify: it tells us our public address, which
+        // DCUtR offers the other side. Dialling the circuit cold races that and the punch fails.
+        let relays: HashMap<PeerId, Multiaddr> = addrs.iter().filter_map(relay_of).collect();
+        for (relay, relay_addr) in relays {
+            let warm = async {
+                self.dial_direct(relay, vec![relay_addr]).await?;
+                let (reply, rx) = oneshot::channel();
+                self.command(Command::WaitIdentified { peer: relay, reply }).await?;
+                rx.await.map_err(|_| Error::Shutdown)
+            };
+            match tokio::time::timeout(RELAY_WARMUP, warm).await {
+                Ok(Ok(())) => {}
+                // The circuit dial below reports the real failure; hole punching just gets less likely.
+                Ok(Err(e)) => tracing::warn!(%relay, error = %e, "couldn't reach relay before dialling through it"),
+                Err(_) => tracing::warn!(%relay, "relay didn't answer identify in time; hole punching may fail"),
+            }
+        }
+        self.dial_direct(peer, addrs).await
+    }
+
+    async fn dial_direct(&self, peer: PeerId, addrs: Vec<Multiaddr>) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.command(Command::Dial { peer, addrs, reply }).await?;
         rx.await.map_err(|_| Error::Shutdown)?
@@ -228,7 +321,23 @@ impl Node {
     }
 }
 
-fn build_swarm(config: &Config) -> Result<Swarm<Behaviour>> {
+/// `/…/p2p/<relay>/p2p-circuit/p2p/<peer>` → (relay, `/…/p2p/<relay>`).
+fn relay_of(addr: &Multiaddr) -> Option<(PeerId, Multiaddr)> {
+    let relay_addr: Multiaddr = addr.iter().take_while(|p| *p != Protocol::P2pCircuit).collect();
+    if relay_addr.len() == addr.len() {
+        return None; // not a circuit address
+    }
+    match relay_addr.iter().last() {
+        Some(Protocol::P2p(relay)) => Some((relay, relay_addr)),
+        _ => None,
+    }
+}
+
+fn is_onion(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| matches!(p, Protocol::Onion3(_)))
+}
+
+fn build_swarm(config: &Config, #[cfg(feature = "tor")] tor: Option<tor::TorTransport>) -> Result<Swarm<Behaviour>> {
     let setup = |e: &dyn std::fmt::Display| Error::Setup(e.to_string());
     let relay_limits = config.relay.clone();
     let idle_timeout = config.idle_timeout;
@@ -238,29 +347,72 @@ fn build_swarm(config: &Config) -> Result<Swarm<Behaviour>> {
             $builder
                 .with_relay_client(noise::Config::new, yamux::Config::default)
                 .map_err(|e| setup(&e))?
-                .with_behaviour(|key, relay_client| behaviour(key, relay_client, relay_limits.as_ref()))
+                .with_behaviour(|key, relay_client| behaviour(key, Some(relay_client), relay_limits.as_ref()))
                 .map_err(|e| setup(&e))?
                 .with_swarm_config(|c| c.with_idle_connection_timeout(idle_timeout))
                 .build()
         };
     }
+    macro_rules! with_dns_then_finish {
+        ($builder:expr) => {
+            if config.dns {
+                // Reads the system resolver config; fails where there is none (e.g. the Nix build sandbox).
+                finish!($builder.with_dns().map_err(|e| setup(&e))?)
+            } else {
+                finish!($builder)
+            }
+        };
+    }
+
+    #[cfg(feature = "tor")]
+    if config.onion_only {
+        let tor = tor.ok_or_else(|| Error::Setup("onion-only mode needs an onion config".into()))?;
+        return Ok(libp2p::SwarmBuilder::with_existing_identity(config.keypair.clone())
+            .with_tokio()
+            .with_other_transport(|key| upgrade_tor(tor, key))
+            .map_err(|e| setup(&e))?
+            .with_behaviour(|key| behaviour(key, None, None))
+            .map_err(|e| setup(&e))?
+            .with_swarm_config(|c| c.with_idle_connection_timeout(idle_timeout))
+            .build());
+    }
+
     let builder = libp2p::SwarmBuilder::with_existing_identity(config.keypair.clone())
         .with_tokio()
         .with_tcp(tcp::Config::default().nodelay(true), noise::Config::new, yamux::Config::default)
         .map_err(|e| setup(&e))?
         .with_quic();
-    Ok(if config.dns {
-        // Reads the system resolver config; fails where there is none (e.g. the Nix build sandbox).
-        finish!(builder.with_dns().map_err(|e| setup(&e))?)
-    } else {
-        finish!(builder)
-    })
+    #[cfg(feature = "tor")]
+    if let Some(tor) = tor {
+        let builder = builder.with_other_transport(|key| upgrade_tor(tor, key)).map_err(|e| setup(&e))?;
+        return Ok(with_dns_then_finish!(builder));
+    }
+    Ok(with_dns_then_finish!(builder))
 }
 
-fn behaviour(key: &Keypair, relay_client: relay::client::Behaviour, relay_limits: Option<&RelayLimits>) -> Behaviour {
+#[cfg(feature = "tor")]
+fn upgrade_tor(
+    tor: tor::TorTransport,
+    key: &Keypair,
+) -> std::result::Result<
+    libp2p::core::transport::Boxed<(PeerId, libp2p::core::muxing::StreamMuxerBox)>,
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    use libp2p::Transport as _;
+    Ok(tor
+        .upgrade(libp2p::core::upgrade::Version::V1)
+        .authenticate(noise::Config::new(key)?)
+        .multiplex(yamux::Config::default())
+        .map(|(peer, muxer), _| (peer, libp2p::core::muxing::StreamMuxerBox::new(muxer)))
+        .boxed())
+}
+
+/// `relay_client` is `None` in onion-only mode, which also turns off DCUtR and AutoNAT.
+fn behaviour(key: &Keypair, relay_client: Option<relay::client::Behaviour>, relay_limits: Option<&RelayLimits>) -> Behaviour {
     let peer_id = key.public().to_peer_id();
+    let clearnet = relay_client.is_some();
     Behaviour {
-        relay_client,
+        relay_client: relay_client.into(),
         relay_server: relay_limits
             .map(|l| {
                 relay::Behaviour::new(
@@ -276,9 +428,9 @@ fn behaviour(key: &Keypair, relay_client: relay::client::Behaviour, relay_limits
                 )
             })
             .into(),
-        dcutr: dcutr::Behaviour::new(peer_id),
+        dcutr: clearnet.then(|| dcutr::Behaviour::new(peer_id)).into(),
         identify: identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), key.public())),
-        autonat_client: autonat::v2::client::Behaviour::default(),
+        autonat_client: clearnet.then(autonat::v2::client::Behaviour::default).into(),
         autonat_server: relay_limits.map(|_| autonat::v2::server::Behaviour::default()).into(),
         ping: ping::Behaviour::default(),
         stream: libp2p_stream::Behaviour::new(),
@@ -297,11 +449,24 @@ struct EventLoop {
     /// Hole-punched peers whose relayed connections are still closing; `HolePunched` is emitted
     /// once they're gone, so channels opened after it can't land on a dying connection.
     punched: HashSet<PeerId>,
+    /// Peers that answered identify on a live connection, and callers waiting for that.
+    identified: HashSet<PeerId>,
+    identify_waiters: HashMap<PeerId, Vec<oneshot::Sender<()>>>,
 }
 
 impl EventLoop {
     fn new(swarm: Swarm<Behaviour>, commands: mpsc::Receiver<Command>, events: mpsc::UnboundedSender<Event>) -> Self {
-        Self { swarm, commands, events, dials: HashMap::new(), reservations: HashMap::new(), relayed: HashMap::new(), punched: HashSet::new() }
+        Self {
+            swarm,
+            commands,
+            events,
+            dials: HashMap::new(),
+            reservations: HashMap::new(),
+            relayed: HashMap::new(),
+            punched: HashSet::new(),
+            identified: HashSet::new(),
+            identify_waiters: HashMap::new(),
+        }
     }
 
     async fn run(mut self) {
@@ -353,6 +518,13 @@ impl EventLoop {
                 }
             }
             Command::AddExternalAddr(addr) => self.swarm.add_external_address(addr),
+            Command::WaitIdentified { peer, reply } => {
+                if self.identified.contains(&peer) {
+                    let _ = reply.send(());
+                } else {
+                    self.identify_waiters.entry(peer).or_default().push(reply);
+                }
+            }
             Command::ListenAddrs { reply } => {
                 let id = *self.swarm.local_peer_id();
                 let addrs = self.swarm.listeners().map(|a| a.clone().with(Protocol::P2p(id))).collect();
@@ -387,6 +559,7 @@ impl EventLoop {
                 }
                 if num_established == 0 {
                     self.relayed.remove(&peer_id);
+                    self.identified.remove(&peer_id);
                     self.emit(Event::Disconnected { peer: peer_id });
                 }
             }
@@ -438,6 +611,12 @@ impl EventLoop {
             },
             BehaviourEvent::AutonatClient(autonat::v2::client::Event { tested_addr, result, .. }) => {
                 self.emit(Event::Reachability { addr: tested_addr, reachable: result.is_ok() })
+            }
+            BehaviourEvent::Identify(identify::Event::Received { peer_id, .. }) => {
+                self.identified.insert(peer_id);
+                for reply in self.identify_waiters.remove(&peer_id).unwrap_or_default() {
+                    let _ = reply.send(());
+                }
             }
             BehaviourEvent::RelayServer(event) => tracing::debug!(?event, "relay server"),
             _ => {}
@@ -529,5 +708,22 @@ impl IncomingChannels {
     /// Next incoming channel, or `None` once the node has shut down.
     pub async fn next(&mut self) -> Option<Channel> {
         self.rx.recv().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_of_splits_circuit_addresses() {
+        let relay = PeerId::random();
+        let peer = PeerId::random();
+        let relay_addr: Multiaddr = format!("/ip4/1.2.3.4/udp/4001/quic-v1/p2p/{relay}").parse().unwrap();
+        let circuit = relay_addr.clone().with(Protocol::P2pCircuit).with(Protocol::P2p(peer));
+        assert_eq!(relay_of(&circuit), Some((relay, relay_addr.clone())));
+        assert_eq!(relay_of(&relay_addr), None);
+        let no_relay_id: Multiaddr = "/ip4/1.2.3.4/tcp/1/p2p-circuit".parse().unwrap();
+        assert_eq!(relay_of(&no_relay_id), None);
     }
 }

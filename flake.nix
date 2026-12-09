@@ -13,7 +13,13 @@
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
-      packages = forAll (pkgs: {
+      packages = forAll (pkgs: rec {
+        # With the Tor fallback transport and onion-only mode (Arti, bundled SQLite).
+        tor = default.overrideAttrs (old: {
+          pname = "libp2p-rtc-tor";
+          buildFeatures = [ "tor" ];
+          checkFeatures = [ "tor" ];
+        });
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "libp2p-rtc";
           version = "0.1.0";

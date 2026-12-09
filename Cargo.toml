@@ -4,12 +4,23 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "compression", "onion-service-client", "onion-service-service", "vanguards", "static-sqlite"], optional = true }
+data-encoding = { version = "2.11.1", optional = true }
 futures = "0.3.34"
 libp2p = { version = "0.57", features = ["tokio", "tcp", "quic", "noise", "yamux", "identify", "autonat", "relay", "dcutr", "ping", "macros", "dns"] }
 libp2p-stream = "0.5.0-alpha"
+safelog = { version = "0.10", optional = true }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tor-cell = { version = "0.49", optional = true }
+tor-hsservice = { version = "0.49", optional = true }
+tor-proto = { version = "0.49", optional = true }
+tor-rtcompat = { version = "0.49", optional = true }
 tracing = "0.1.44"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[features]
+# Tor fallback transport (Arti) and onion-only privacy mode. See DESIGN.md.
+tor = ["dep:arti-client", "dep:tor-hsservice", "dep:tor-cell", "dep:tor-proto", "dep:tor-rtcompat", "dep:safelog", "dep:data-encoding"]

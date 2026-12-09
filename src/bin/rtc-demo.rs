@@ -5,6 +5,9 @@
 //!   rtc-demo serve  --signal HOST:7000 --name bob [--relay]
 //!   rtc-demo send   --signal HOST:7000 --to bob --bytes N [--expect direct|relayed|fail]
 //!
+//! With `--features tor`, `serve` and `send` also take `--onion-dir DIR` (host an onion service
+//! and dial onion addresses as a last resort) and `--onion-only` (privacy mode: Tor only).
+//!
 //! Signalling is a line protocol over TCP: `PUT <name> <value>...` → `OK`, `GET <name>` → the
 //! values (empty line if unknown). It stands in for spore's Freenet directory contract.
 
@@ -145,6 +148,37 @@ fn log_events(mut events: tokio::sync::mpsc::UnboundedReceiver<Event>, who: &'st
     });
 }
 
+/// Clearnet by default; `--onion-dir` adds Tor, `--onion-only` uses nothing but Tor.
+fn node_config(flags: &HashMap<String, String>, name: &str) -> Result<Config, Fail> {
+    let keypair = Keypair::generate_ed25519();
+    match flags.get("onion-dir") {
+        None if flags.contains_key("onion-only") => Err("--onion-only needs --onion-dir".into()),
+        None => Ok(Config::new(keypair)),
+        #[cfg(feature = "tor")]
+        Some(dir) => {
+            let dir = std::path::PathBuf::from(dir);
+            let onion = libp2p_rtc::OnionConfig {
+                state_dir: dir.join("state"),
+                cache_dir: dir.join("cache"),
+                nickname: name.to_owned(),
+                port: 4001,
+            };
+            if flags.contains_key("onion-only") {
+                Ok(Config::onion_only(keypair, onion))
+            } else {
+                let mut config = Config::new(keypair);
+                config.onion = Some(onion);
+                Ok(config)
+            }
+        }
+        #[cfg(not(feature = "tor"))]
+        Some(_) => {
+            let _ = name;
+            Err("built without Tor support; rebuild with --features tor".into())
+        }
+    }
+}
+
 async fn relay(flags: &HashMap<String, String>) -> Result<(), Fail> {
     let signal = flag(flags, "signal")?;
     let port: u16 = flag(flags, "port")?.parse()?;
@@ -169,7 +203,7 @@ async fn relay(flags: &HashMap<String, String>) -> Result<(), Fail> {
 async fn serve(flags: &HashMap<String, String>) -> Result<(), Fail> {
     let signal = flag(flags, "signal")?;
     let name = flag(flags, "name")?;
-    let (node, events, mut incoming) = Node::start(Config::new(Keypair::generate_ed25519())).await?;
+    let (node, events, mut incoming) = Node::start(node_config(flags, name)?).await?;
     log_events(events, "serve");
     let mut addrs = node.listen_addrs().await?;
     if flags.contains_key("relay") {
@@ -198,7 +232,7 @@ async fn send(flags: &HashMap<String, String>) -> Result<(), Fail> {
     let to = flag(flags, "to")?;
     let bytes: usize = flag(flags, "bytes")?.parse()?;
     let expect = flags.get("expect").map(String::as_str);
-    let (node, mut events, _incoming) = Node::start(Config::new(Keypair::generate_ed25519())).await?;
+    let (node, mut events, _incoming) = Node::start(node_config(flags, "sender")?).await?;
 
     let addrs = signal_get(signal, to).await?;
     let peer = peer_of(addrs.last().ok_or("no addresses published")?)?;
