@@ -190,6 +190,7 @@ enum Command {
     Dial { peer: PeerId, addrs: Vec<Multiaddr>, reply: oneshot::Sender<Result<()>> },
     Reserve { relay_addr: Multiaddr, relay: PeerId, reply: oneshot::Sender<Result<Multiaddr>> },
     ListenAddrs { reply: oneshot::Sender<Vec<Multiaddr>> },
+    Status { reply: oneshot::Sender<(Vec<ConnectionInfo>, Vec<PeerId>)> },
     AddExternalAddr(Multiaddr),
     /// Resolves once `peer` has answered identify (immediately if it already has).
     WaitIdentified { peer: PeerId, reply: oneshot::Sender<()> },
@@ -203,21 +204,64 @@ fn lock<T>(shared: &Shared<T>) -> std::sync::MutexGuard<'_, T> {
     shared.lock().expect("metering state lock poisoned")
 }
 
-/// Bytes we sent through each relay, counted by channels while their peer was reachable only
-/// through that relay. Payers pay for what they send, so each relayed byte is charged once.
+/// Channel traffic: per peer for [`Node::status`], and per relay for receipts (bytes we sent
+/// through each relay while their peer was reachable only through it; payers pay for what they
+/// send, so each relayed byte is charged once).
 #[derive(Default)]
 struct Meter {
     route: HashMap<PeerId, PeerId>,
     sent: HashMap<PeerId, u64>,
     receipted: HashMap<PeerId, u64>,
+    traffic: HashMap<PeerId, Traffic>,
 }
 
 impl Meter {
     fn record(&mut self, peer: PeerId, bytes: usize) {
+        self.traffic.entry(peer).or_default().sent += bytes as u64;
         if let Some(relay) = self.route.get(&peer) {
             *self.sent.entry(*relay).or_default() += bytes as u64;
         }
     }
+
+    fn record_received(&mut self, peer: PeerId, bytes: usize) {
+        self.traffic.entry(peer).or_default().received += bytes as u64;
+    }
+}
+
+/// Bytes sent and received on channels with one peer (message frames; transport overhead excluded).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Traffic {
+    pub sent: u64,
+    pub received: u64,
+}
+
+/// How one open connection reaches its peer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ConnectionKind {
+    Direct,
+    Relayed { relay: PeerId },
+    Tor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ConnectionInfo {
+    pub peer: PeerId,
+    /// The peer's address as seen from here.
+    pub addr: Multiaddr,
+    pub kind: ConnectionKind,
+}
+
+/// A snapshot of the node, e.g. for drawing its connections.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Status {
+    pub peer_id: PeerId,
+    /// Every open connection (a peer can have several, e.g. relayed and direct while hole punching).
+    pub connections: Vec<ConnectionInfo>,
+    /// Relays we hold a reservation on.
+    pub reservations: Vec<PeerId>,
+    /// Channel traffic per peer since the node started.
+    pub traffic: HashMap<PeerId, Traffic>,
 }
 
 /// Handle to a running node. Cheap to clone; the node shuts down when every handle is dropped.
@@ -388,6 +432,15 @@ impl Node {
     }
 
     /// A copy of the ledger, to persist and pass back in [`Config::ledger`] next run.
+    /// Open connections, relay reservations and channel traffic.
+    pub async fn status(&self) -> Result<Status> {
+        let (reply, rx) = oneshot::channel();
+        self.command(Command::Status { reply }).await?;
+        let (connections, reservations) = rx.await.map_err(|_| Error::Shutdown)?;
+        let traffic = lock(&self.meter).traffic.clone();
+        Ok(Status { peer_id: self.peer_id, connections, reservations, traffic })
+    }
+
     pub fn ledger(&self) -> Ledger {
         lock(&self.ledger).clone()
     }
@@ -653,6 +706,11 @@ struct EventLoop {
     identified: HashSet<PeerId>,
     identify_waiters: HashMap<PeerId, Vec<oneshot::Sender<()>>>,
     metering: Metering,
+    /// Open connections, for status().
+    connections: HashMap<ConnectionId, ConnectionInfo>,
+    /// Relay listeners we asked for, and the relays that accepted (active reservations).
+    reservation_listeners: HashMap<ListenerId, PeerId>,
+    reserved: HashSet<PeerId>,
 }
 
 impl EventLoop {
@@ -673,6 +731,9 @@ impl EventLoop {
             identified: HashSet::new(),
             identify_waiters: HashMap::new(),
             metering,
+            connections: HashMap::new(),
+            reservation_listeners: HashMap::new(),
+            reserved: HashSet::new(),
         }
     }
 
@@ -731,6 +792,7 @@ impl EventLoop {
                 let circuit = relay_addr.clone().with(Protocol::P2pCircuit);
                 match self.swarm.listen_on(circuit.clone()) {
                     Ok(listener) => {
+                        self.reservation_listeners.insert(listener, relay);
                         let ours = circuit.with(Protocol::P2p(*self.swarm.local_peer_id()));
                         if let Some((_, _, previous)) = self.reservations.insert(relay, (listener, ours, reply)) {
                             let _ = previous.send(Err(Error::Reservation("superseded by a newer request".into())));
@@ -756,6 +818,10 @@ impl EventLoop {
             Command::Disconnect(peer) => {
                 let _ = self.swarm.disconnect_peer_id(peer); // Err just means not connected
             }
+            Command::Status { reply } => {
+                let connections = self.connections.values().cloned().collect();
+                let _ = reply.send((connections, self.reserved.iter().copied().collect()));
+            }
             Command::ListenAddrs { reply } => {
                 let id = *self.swarm.local_peer_id();
                 let addrs = self.swarm.listeners().map(|a| a.clone().with(Protocol::P2p(id))).collect();
@@ -775,16 +841,23 @@ impl EventLoop {
                     ConnectedPoint::Listener { local_addr, .. } => relay_of(local_addr),
                 };
                 let relayed = via.is_some();
-                if let Some((relay, _)) = via {
-                    self.relayed.entry(peer_id).or_default().push((connection_id, relay));
-                }
+                let addr = endpoint.get_remote_address().clone();
+                let kind = match via {
+                    Some((relay, _)) => {
+                        self.relayed.entry(peer_id).or_default().push((connection_id, relay));
+                        ConnectionKind::Relayed { relay }
+                    }
+                    None if is_onion(&addr) => ConnectionKind::Tor,
+                    None => ConnectionKind::Direct,
+                };
+                self.connections.insert(connection_id, ConnectionInfo { peer: peer_id, addr: addr.clone(), kind });
                 self.update_route(peer_id, num_established.get());
                 if num_established.get() == 1 {
-                    let addr = endpoint.get_remote_address().clone();
                     self.emit(Event::Connected { peer: peer_id, relayed, addr });
                 }
             }
             SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
+                self.connections.remove(&connection_id);
                 if let Some(ids) = self.relayed.get_mut(&peer_id) {
                     ids.retain(|(id, _)| *id != connection_id);
                 }
@@ -807,6 +880,9 @@ impl EventLoop {
                 }
             }
             SwarmEvent::ListenerClosed { listener_id, reason, .. } => {
+                if let Some(relay) = self.reservation_listeners.remove(&listener_id) {
+                    self.reserved.remove(&relay);
+                }
                 let relay = self.reservations.iter().find(|(_, (l, _, _))| *l == listener_id).map(|(r, _)| *r);
                 if let Some((_, _, reply)) = relay.and_then(|r| self.reservations.remove(&r)) {
                     let why = match reason {
@@ -825,6 +901,7 @@ impl EventLoop {
     fn on_behaviour_event(&mut self, event: BehaviourEvent) {
         match event {
             BehaviourEvent::RelayClient(relay::client::Event::ReservationReqAccepted { relay_peer_id, renewal, .. }) => {
+                self.reserved.insert(relay_peer_id);
                 if let Some((_, addr, reply)) = self.reservations.remove(&relay_peer_id) {
                     let _ = reply.send(Ok(addr));
                 }
@@ -921,7 +998,9 @@ impl Channel {
 
     /// Next message, or `None` once the peer closed the channel.
     pub async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
-        read_frame(&mut self.stream).await
+        let message = read_frame(&mut self.stream).await?;
+        count_received(&self.meter, self.peer, &message);
+        Ok(message)
     }
 
     pub async fn close(mut self) -> Result<()> {
@@ -932,19 +1011,30 @@ impl Channel {
     /// Separate halves, so one task can receive while another sends.
     pub fn split(self) -> (ChannelReader, ChannelWriter) {
         let (read, write) = self.stream.split();
-        (ChannelReader { read }, ChannelWriter { peer: self.peer, write, meter: self.meter })
+        let reader = ChannelReader { peer: self.peer, read, meter: self.meter.clone() };
+        (reader, ChannelWriter { peer: self.peer, write, meter: self.meter })
     }
 }
 
 /// Receiving half of a [`Channel`].
 pub struct ChannelReader {
+    peer: PeerId,
     read: futures::io::ReadHalf<Stream>,
+    meter: Shared<Meter>,
 }
 
 impl ChannelReader {
     /// Next message, or `None` once the peer closed the channel.
     pub async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
-        read_frame(&mut self.read).await
+        let message = read_frame(&mut self.read).await?;
+        count_received(&self.meter, self.peer, &message);
+        Ok(message)
+    }
+}
+
+fn count_received(meter: &Shared<Meter>, peer: PeerId, message: &Option<Vec<u8>>) {
+    if let Some(message) = message {
+        lock(meter).record_received(peer, 4 + message.len());
     }
 }
 

@@ -65,6 +65,13 @@ async fn direct_connection_carries_channels() {
     a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
     assert!(!connected_to(&mut a_events, b.peer_id()).await);
     exchange(&a, &b, &mut b_in).await;
+
+    // status(): the direct connection, and the exchange's traffic (label + 3 messages out, 1 in).
+    let status = a.status().await.unwrap();
+    assert!(status.connections.iter().any(|c| c.peer == b.peer_id() && c.kind == libp2p_rtc::ConnectionKind::Direct));
+    let traffic = status.traffic[&b.peer_id()];
+    assert!(traffic.sent > 1024 * 1024 && traffic.received >= 4 + 3, "{traffic:?}");
+    assert!(status.reservations.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -83,6 +90,7 @@ async fn relayed_connection_carries_channels() {
     let (a, mut a_events, _a_in) = Node::start(config()).await.unwrap();
     timeout(T, a.dial(b.peer_id(), vec![circuit])).await.expect("timed out").unwrap();
     assert!(connected_to(&mut a_events, b.peer_id()).await, "first connection to B goes through the relay");
+    assert_eq!(b.status().await.unwrap().reservations, vec![relay.peer_id()]);
     // On loopback DCUtR always succeeds; it closes the relayed connection, so open channels after.
     loop {
         match timeout(T, a_events.recv()).await.expect("timed out").unwrap() {
