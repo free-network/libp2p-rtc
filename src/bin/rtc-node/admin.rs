@@ -3,6 +3,7 @@
 //!   GET   /admin         config (file, flags, effective), status, credit balances, addresses,
 //!                        hint, sessions
 //!   GET   /admin/graph   a live connection graph of the above (`?token=` for --admin-token)
+//!   GET   /              the admin web UI (ui/index.html), built on these endpoints
 //!   PATCH /admin/config  JSON object of settings to change; `null` removes a key. Written to the
 //!                        config file, then the node restarts with it. Flags still win.
 //!
@@ -20,7 +21,7 @@ use axum::Json;
 use libp2p_rtc::Keypair;
 use serde_json::{json, Map, Value};
 
-use crate::settings::{from_object, load_file, merge, overridden, to_object, write_atomically};
+use crate::settings::{self, from_object, load_file, merge, overridden, to_object, write_atomically};
 use crate::{bearer, origin_allowed, same_secret, App};
 
 fn authorize(app: &App, from: SocketAddr, headers: &HeaderMap) -> Result<(), Response> {
@@ -61,6 +62,7 @@ pub async fn show(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<So
     let bootstrap: Vec<String> = app.node.relay_book().relays.iter().filter(|(_, r)| r.bootstrap).map(|(id, _)| id.to_string()).collect();
     Json(json!({
         "configPath": app.config_path,
+        "options": settings::options(),
         "balances": balances,
         "bootstrapRelays": bootstrap,
         "file": to_object(&file),
@@ -74,9 +76,18 @@ pub async fn show(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<So
     .into_response()
 }
 
-/// The page itself needs no auth: it's static, and fetches /admin like any other client.
+// The pages need no auth: they're static, and fetch /admin like any other client.
+
+pub async fn ui() -> axum::response::Html<&'static str> {
+    axum::response::Html(include_str!("ui/index.html"))
+}
+
 pub async fn graph() -> axum::response::Html<&'static str> {
-    axum::response::Html(include_str!("graph.html"))
+    axum::response::Html(include_str!("ui/graph.html"))
+}
+
+pub async fn graph_js() -> impl IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("ui/graph.js"))
 }
 
 pub async fn change(

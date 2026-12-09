@@ -174,6 +174,8 @@ async fn serve(cli: Settings, effective: Settings, config_path: PathBuf, mut ter
 
     let router = Router::new()
         .route("/v1", get(websocket))
+        .route("/", get(admin::ui))
+        .route("/ui/graph.js", get(admin::graph_js))
         .route("/admin", get(admin::show))
         .route("/admin/graph", get(admin::graph))
         .route("/admin/config", patch(admin::change))
@@ -259,11 +261,25 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// Browsers send an Origin; only listed ones may connect, so web pages can't drive the node.
+/// The node's own pages (same origin) may too, if they were loaded from an IP address or
+/// `localhost`: a DNS name could be rebound to us by a hostile page, which then counts as
+/// same-origin.
 pub fn origin_allowed(app: &App, headers: &HeaderMap) -> bool {
-    match headers.get("origin").and_then(|o| o.to_str().ok()) {
-        None => true,
-        Some(origin) => app.settings.allow_origin.as_ref().is_some_and(|allowed| allowed.iter().any(|a| a == origin)),
+    let Some(origin) = headers.get("origin").and_then(|o| o.to_str().ok()) else { return true };
+    if app.settings.allow_origin.as_ref().is_some_and(|allowed| allowed.iter().any(|a| a == origin)) {
+        return true;
     }
+    let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or_default();
+    origin == format!("http://{host}") && host_is_literal(host)
+}
+
+/// `127.0.0.1:7700`, `[::1]:7700`, `localhost:7700`: a host no DNS answer can redirect.
+fn host_is_literal(host: &str) -> bool {
+    if host.starts_with('[') {
+        return host.split(']').next().is_some_and(|ip| ip[1..].parse::<std::net::Ipv6Addr>().is_ok());
+    }
+    let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+    name == "localhost" || name.parse::<std::net::IpAddr>().is_ok()
 }
 
 async fn websocket(

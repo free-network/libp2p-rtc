@@ -304,6 +304,35 @@ impl Settings {
     }
 }
 
+/// Every option for the admin UI's form, from the clap definitions: `key` (as in the config file),
+/// `help`, and `kind`: `bool`, `number`, `string`, or `list` (of strings).
+pub fn options() -> Vec<serde_json::Value> {
+    use clap::CommandFactory;
+    use std::any::TypeId;
+    Settings::command()
+        .get_arguments()
+        .filter_map(|arg| {
+            let key = arg.get_long()?;
+            if key == "config" {
+                return None; // where the file is can't live in the file
+            }
+            let parser = arg.get_value_parser().type_id();
+            let number = [TypeId::of::<u16>(), TypeId::of::<u64>(), TypeId::of::<usize>()].iter().any(|t| parser == *t);
+            let kind = if matches!(arg.get_action(), clap::ArgAction::Append) {
+                "list"
+            } else if parser == TypeId::of::<bool>() {
+                "bool"
+            } else if number {
+                "number"
+            } else {
+                "string"
+            };
+            let help = arg.get_help().map(ToString::to_string).unwrap_or_default();
+            Some(serde_json::json!({ "key": key, "help": help, "kind": kind }))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +352,31 @@ mod tests {
         let bare = Settings::try_parse_from(["rtc-node", "--is-relay"]).unwrap();
         assert_eq!(bare.is_relay, Some(true));
         assert!(serde_json::from_str::<Settings>(r#"{"no-such-option": 1}"#).is_err());
+    }
+
+    #[test]
+    fn options_describe_every_config_key_with_its_type() {
+        let options = options();
+        let kind = |key: &str| options.iter().find(|o| o["key"] == key).map(|o| o["kind"].as_str().unwrap().to_owned());
+        assert_eq!(kind("is-relay").as_deref(), Some("bool"));
+        assert_eq!(kind("port").as_deref(), Some("number"));
+        assert_eq!(kind("bootstrap").as_deref(), Some("list"));
+        assert_eq!(kind("token").as_deref(), Some("string"));
+        assert_eq!(kind("config"), None);
+        // Every option the form offers is a key the config file accepts, and the other way round.
+        let keys: Vec<String> = options.iter().map(|o| o["key"].as_str().unwrap().to_owned()).collect();
+        let full: Settings = serde_json::from_value(serde_json::json!({ "is-relay": true })).unwrap();
+        assert!(to_object(&full).keys().all(|k| keys.contains(k)));
+        for key in &keys {
+            let value = match kind(key).as_deref() {
+                Some("bool") => serde_json::json!(true),
+                Some("number") => serde_json::json!(1),
+                Some("list") => serde_json::json!([]),
+                _ => serde_json::json!("/tmp/x"),
+            };
+            let result = serde_json::from_value::<Settings>(serde_json::json!({ key: value }));
+            assert!(result.is_ok() || key == "ws-listen", "{key}: {result:?}");
+        }
     }
 
     #[test]

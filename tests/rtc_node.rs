@@ -128,10 +128,16 @@ impl Client {
 
 /// A plain HTTP/1.1 request; returns the status code and JSON body.
 async fn http(addr: SocketAddr, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+    http_as(addr, &addr.to_string(), None, method, path, body).await
+}
+
+/// Like `http`, with a browser's Host and Origin headers.
+async fn http_as(addr: SocketAddr, host: &str, origin: Option<&str>, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let origin = origin.map(|o| format!("Origin: {o}\r\n")).unwrap_or_default();
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{origin}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -194,11 +200,23 @@ async fn apps_talk_through_two_nodes_and_admin_turns_on_relaying() {
     let mut html = String::new();
     page.read_to_string(&mut html).await.unwrap();
     assert!(html.starts_with("HTTP/1.1 200") && html.contains("rtc-node connections"));
+    let mut page = tokio::net::TcpStream::connect(a.ws).await.unwrap();
+    page.write_all(format!("GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", a.ws).as_bytes()).await.unwrap();
+    let mut html = String::new();
+    page.read_to_string(&mut html).await.unwrap();
+    assert!(html.starts_with("HTTP/1.1 200") && html.contains("/ui/graph.js"));
+    assert!(shown["options"].as_array().unwrap().iter().any(|o| o["key"] == "is-relay" && o["kind"] == "bool"));
+    // A page on a name that resolves to us (DNS rebinding) is cross-origin, however it looks.
+    let rebound = format!("evil.example:{}", a.ws.port());
+    let (code, _) = http_as(a.ws, &rebound, Some(&format!("http://{rebound}")), "PATCH", "/admin/config", Some(json!({ "is-relay": true }))).await;
+    assert_eq!(code, 403);
     assert_eq!(shown["effective"]["auto-relay"], false, "flags show up as effective");
     let (code, bad) = http(a.ws, "PATCH", "/admin/config", Some(json!({ "no-such-option": 1 }))).await;
     assert_eq!(code, 400, "{bad}");
     let change = json!({ "is-relay": true, "max-circuits": 7, "token": "s3cret", "auto-relay": true });
-    let (code, changed) = http(a.ws, "PATCH", "/admin/config", Some(change)).await;
+    // The UI's own request: same origin, on an IP address.
+    let own = format!("http://{}", a.ws);
+    let (code, changed) = http_as(a.ws, &a.ws.to_string(), Some(&own), "PATCH", "/admin/config", Some(change)).await;
     assert_eq!(code, 200, "{changed}");
     assert_eq!(changed["overriddenByFlags"], json!(["auto-relay"]));
     let close = wa.next(|m| matches!(m, Message::Close(_))).await;

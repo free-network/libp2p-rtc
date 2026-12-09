@@ -222,11 +222,19 @@ the DHT, and dials what it finds.
 ## Admin API
 
 On the WebSocket's port. With `--admin-token`, requests need `Authorization: Bearer <token>`;
-without one, they must come from loopback. The Origin check applies as for sessions.
+without one, they must come from loopback. The Origin check applies as for sessions. On top of
+that, the node's own pages count as same-origin, but only when loaded from an IP address or
+`localhost`. A DNS name could be rebound to the node by a hostile page.
 
 - `GET /admin` returns the config path, the config file's settings, the flags, the effective
   settings, `status`, credit `balances` per peer, the bootstrap relays, addresses, the hint, and
   the session count.
+- `GET /` is the admin web UI: an overview, the connection graph, peers, known relays,
+  addresses and the hint, a relaying switch, and a form for every setting. It's plain HTML and
+  JavaScript (`src/bin/rtc-node/ui/`) on top of the endpoints here. It asks for the admin token
+  when one is set.
+- `GET /admin` also lists every option (`options`: key, help, kind), which the UI's form is
+  built from.
 - `GET /admin/graph` is a live connection graph (relays with reserved slots and credit, peers by
   how they're reached, traffic), ported from spore. With an admin token, open it as
   `/admin/graph?token=<admin-token>`.
