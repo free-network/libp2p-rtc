@@ -12,10 +12,11 @@ use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::swarm::{ConnectionId, DialError, NetworkBehaviour, SwarmEvent};
 use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport};
-use libp2p::{autonat, core::transport::ListenerId, dcutr, identify, noise, ping, relay, tcp, yamux, Swarm};
+use libp2p::{autonat, floodsub, core::transport::ListenerId, dcutr, identify, noise, ping, relay, tcp, yamux, Swarm};
 use libp2p::{Stream, StreamProtocol};
 use tokio::sync::{mpsc, oneshot};
 
+mod announce;
 pub mod metering;
 use metering::{Ledger, Receipt, Terms};
 
@@ -61,8 +62,8 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Limits a relaying node enforces on circuits it carries for other peers.
-#[derive(Debug, Clone)]
+/// Limits a relaying node enforces on circuits it carries for other peers; relays announce them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RelayLimits {
     pub max_circuit_bytes: u64,
     pub max_circuit_duration: Duration,
@@ -170,6 +171,18 @@ pub enum Event {
     /// AutoNAT tested whether `addr` is reachable from outside.
     Reachability { addr: Multiaddr, reachable: bool },
     ExternalAddrConfirmed { addr: Multiaddr },
+    /// A relay announced itself on the relay topic for the first time, or changed its addresses
+    /// or limits. The announcement is signed by `relay`.
+    RelayAnnounced(AnnouncedRelay),
+}
+
+/// A relay learned from the relay topic (see [`Event::RelayAnnounced`], [`Status::relays`]).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct AnnouncedRelay {
+    pub relay: PeerId,
+    /// Dialable addresses, each ending in `/p2p/<relay>`: pass one to [`Node::reserve`].
+    pub addrs: Vec<Multiaddr>,
+    pub limits: RelayLimits,
 }
 
 #[derive(NetworkBehaviour)]
@@ -184,13 +197,15 @@ struct Behaviour {
     ping: ping::Behaviour,
     stream: libp2p_stream::Behaviour,
     metering: request_response::cbor::Behaviour<metering::Request, metering::Response>,
+    /// Relay announcements; every node subscribes and forwards.
+    floodsub: announce::Floodsub,
 }
 
 enum Command {
     Dial { peer: PeerId, addrs: Vec<Multiaddr>, reply: oneshot::Sender<Result<()>> },
     Reserve { relay_addr: Multiaddr, relay: PeerId, reply: oneshot::Sender<Result<Multiaddr>> },
     ListenAddrs { reply: oneshot::Sender<Vec<Multiaddr>> },
-    Status { reply: oneshot::Sender<(Vec<ConnectionInfo>, Vec<PeerId>)> },
+    Status { reply: oneshot::Sender<(Vec<ConnectionInfo>, Vec<PeerId>, Vec<AnnouncedRelay>)> },
     AddExternalAddr(Multiaddr),
     /// Resolves once `peer` has answered identify (immediately if it already has).
     WaitIdentified { peer: PeerId, reply: oneshot::Sender<()> },
@@ -262,6 +277,8 @@ pub struct Status {
     pub reservations: Vec<PeerId>,
     /// Channel traffic per peer since the node started.
     pub traffic: HashMap<PeerId, Traffic>,
+    /// Relays announced on the relay topic within the last few minutes.
+    pub relays: Vec<AnnouncedRelay>,
 }
 
 /// Handle to a running node. Cheap to clone; the node shuts down when every handle is dropped.
@@ -331,7 +348,7 @@ impl Node {
             epoch: random_u64(),
             requests: HashMap::new(),
         };
-        tokio::spawn(EventLoop::new(swarm, command_rx, events, metering).run());
+        tokio::spawn(EventLoop::new(swarm, command_rx, events, metering, config.relay.clone()).run());
         let incoming = IncomingChannels::spawn(incoming, meter.clone());
         Ok((Node { peer_id, commands, streams, ledger, meter }, event_rx, incoming))
     }
@@ -436,9 +453,9 @@ impl Node {
     pub async fn status(&self) -> Result<Status> {
         let (reply, rx) = oneshot::channel();
         self.command(Command::Status { reply }).await?;
-        let (connections, reservations) = rx.await.map_err(|_| Error::Shutdown)?;
+        let (connections, reservations, relays) = rx.await.map_err(|_| Error::Shutdown)?;
         let traffic = lock(&self.meter).traffic.clone();
-        Ok(Status { peer_id: self.peer_id, connections, reservations, traffic })
+        Ok(Status { peer_id: self.peer_id, connections, reservations, traffic, relays })
     }
 
     pub fn ledger(&self) -> Ledger {
@@ -628,6 +645,11 @@ fn behaviour(
             [(METERING_PROTOCOL, ProtocolSupport::Full)],
             request_response::Config::default(),
         ),
+        floodsub: {
+            let mut floodsub = floodsub::Behaviour::new(peer_id);
+            floodsub.subscribe(announce::topic());
+            announce::Floodsub(floodsub)
+        },
     }
 }
 
@@ -711,6 +733,11 @@ struct EventLoop {
     /// Relay listeners we asked for, and the relays that accepted (active reservations).
     reservation_listeners: HashMap<ListenerId, PeerId>,
     reserved: HashSet<PeerId>,
+    /// Our limits when relaying, which we announce.
+    relay_limits: Option<RelayLimits>,
+    last_announced: Option<tokio::time::Instant>,
+    /// Relays heard on the relay topic, by relay.
+    announced: HashMap<PeerId, announce::Announcement>,
 }
 
 impl EventLoop {
@@ -719,6 +746,7 @@ impl EventLoop {
         commands: mpsc::Receiver<Command>,
         events: mpsc::UnboundedSender<Event>,
         metering: Metering,
+        relay_limits: Option<RelayLimits>,
     ) -> Self {
         Self {
             swarm,
@@ -734,11 +762,15 @@ impl EventLoop {
             connections: HashMap::new(),
             reservation_listeners: HashMap::new(),
             reserved: HashSet::new(),
+            relay_limits,
+            last_announced: None,
+            announced: HashMap::new(),
         }
     }
 
     async fn run(mut self) {
         let mut receipts = tokio::time::interval(RECEIPT_INTERVAL);
+        let mut announcements = tokio::time::interval(announce::INTERVAL);
         loop {
             tokio::select! {
                 command = self.commands.recv() => match command {
@@ -752,6 +784,7 @@ impl EventLoop {
                         self.swarm.behaviour_mut().metering.send_request(&relay, metering::Request::Receipt(signed));
                     }
                 }
+                _ = announcements.tick() => self.announce(),
             }
         }
     }
@@ -820,7 +853,13 @@ impl EventLoop {
             }
             Command::Status { reply } => {
                 let connections = self.connections.values().cloned().collect();
-                let _ = reply.send((connections, self.reserved.iter().copied().collect()));
+                self.announced.retain(|_, a| announce::fresh(a.seq));
+                let relays = self.announced.iter().map(|(relay, a)| AnnouncedRelay {
+                    relay: *relay,
+                    addrs: a.addrs.clone(),
+                    limits: a.limits.clone(),
+                });
+                let _ = reply.send((connections, self.reserved.iter().copied().collect(), relays.collect()));
             }
             Command::ListenAddrs { reply } => {
                 let id = *self.swarm.local_peer_id();
@@ -853,6 +892,8 @@ impl EventLoop {
                 self.connections.insert(connection_id, ConnectionInfo { peer: peer_id, addr: addr.clone(), kind });
                 self.update_route(peer_id, num_established.get());
                 if num_established.get() == 1 {
+                    // Exchange floodsub subscriptions with every peer we're connected to.
+                    self.swarm.behaviour_mut().floodsub.0.add_node_to_partial_view(peer_id);
                     self.emit(Event::Connected { peer: peer_id, relayed, addr });
                 }
             }
@@ -868,6 +909,7 @@ impl EventLoop {
                 if num_established == 0 {
                     self.relayed.remove(&peer_id);
                     self.identified.remove(&peer_id);
+                    self.swarm.behaviour_mut().floodsub.0.remove_node_from_partial_view(&peer_id);
                     self.emit(Event::Disconnected { peer: peer_id });
                 }
             }
@@ -931,6 +973,14 @@ impl EventLoop {
                 }
             }
             BehaviourEvent::Metering(event) => self.on_metering_event(event),
+            BehaviourEvent::Floodsub(floodsub::Event::Message(message)) => self.on_announcement(message),
+            // A newcomer: tell it about us now rather than at the next round.
+            BehaviourEvent::Floodsub(floodsub::Event::Subscribed { topic, .. })
+                if topic == announce::topic()
+                    && self.last_announced.is_none_or(|t| t.elapsed() >= announce::MIN_GAP) =>
+            {
+                self.announce()
+            }
             BehaviourEvent::RelayServer(event) => tracing::debug!(?event, "relay server"),
             _ => {}
         }
@@ -938,6 +988,41 @@ impl EventLoop {
 }
 
 impl EventLoop {
+    /// Floods our addresses and limits on the relay topic, if we relay and know a public address.
+    fn announce(&mut self) {
+        let Some(limits) = &self.relay_limits else { return };
+        if self.swarm.connected_peers().next().is_none() {
+            return; // nobody to tell; don't spend the newcomer throttle on it
+        }
+        let addrs: Vec<Multiaddr> = self.swarm.external_addresses().cloned().collect();
+        let Some(bytes) = announce::encode(&self.metering.keypair, addrs, limits) else { return };
+        self.swarm.behaviour_mut().floodsub.0.publish(announce::topic(), bytes);
+        self.last_announced = Some(tokio::time::Instant::now());
+    }
+
+    fn on_announcement(&mut self, message: floodsub::FloodsubMessage) {
+        let (relay, announcement) = match announce::decode(&message.data) {
+            Ok(decoded) => decoded,
+            Err(why) => {
+                tracing::debug!(from = %message.source, %why, "ignoring relay announcement");
+                return;
+            }
+        };
+        if relay == *self.swarm.local_peer_id() {
+            return;
+        }
+        let changed = match self.announced.get(&relay) {
+            Some(known) if known.seq >= announcement.seq => return, // a replay or reordering
+            Some(known) => known.addrs != announcement.addrs || known.limits != announcement.limits,
+            None => true,
+        };
+        let info = AnnouncedRelay { relay, addrs: announcement.addrs.clone(), limits: announcement.limits.clone() };
+        self.announced.insert(relay, announcement);
+        if changed {
+            self.emit(Event::RelayAnnounced(info));
+        }
+    }
+
     fn on_metering_event(&mut self, event: request_response::Event<metering::Request, metering::Response>) {
         use request_response::{Event as RrEvent, Message};
         match event {

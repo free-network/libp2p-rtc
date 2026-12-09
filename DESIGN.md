@@ -44,6 +44,7 @@ app ── Node (Clone handle) ──commands──▶ swarm task ──▶ libp
                                                            ├ DCUtR          (hole punching)
                                                            ├ identify, AutoNAT v2 client/server
                                                            ├ ping           (keepalive, RTT)
+                                                           ├ floodsub       (relay announcements)
                                                            └ libp2p-stream  (channels)
 ```
 
@@ -66,6 +67,22 @@ plain async methods. Channels bypass the task: `libp2p-stream` hands out streams
    Only the side that *received* the relayed connection drives DCUtR and gets `HolePunchFailed`
    (after three attempts, ~12 s). The dialling side only ever hears of success, so it should
    treat ~15–20 s without `HolePunched` as "staying relayed".
+
+### Relay discovery
+
+Every node subscribes to the floodsub topic `/libp2p-rtc/relays/1` and forwards what it hears,
+so announcements spread across whatever connections exist. A relay with a confirmed external
+address publishes every 60 s, and also when a peer subscribes (at most every 10 s, since each
+announcement floods the whole network). An announcement is a `SignedEnvelope` signed by the relay's
+key: its dialable addresses and its `RelayLimits` (circuit size/duration/count, reservations,
+credit terms). Floodsub messages aren't authenticated, so the signature is what counts; the
+signed timestamp expires after 5 min, so replaying an old one can't keep a dead relay listed.
+Apps get `Event::RelayAnnounced` when a relay is new or changes, and `Status::relays`; picking one
+to `reserve` on is up to them.
+
+rust-libp2p's floodsub only talks to peers in its "partial view" and redials them whenever their
+connection closes. We add every connected peer to the view and drop floodsub's dials, so it never
+undoes idle timeouts or the relay hang-up after hole punching.
 
 ### Channels
 

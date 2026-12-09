@@ -121,7 +121,6 @@ async fn run() -> Result<(), Fail> {
             pow_bytes_per_hash: parsed(&flags, "pow-bytes-per-hash", default_terms.pow_bytes_per_hash)?,
             ..default_terms
         },
-        ..defaults
     };
 
     std::fs::create_dir_all(&state_dir)?;

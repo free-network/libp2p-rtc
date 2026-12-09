@@ -137,3 +137,34 @@ async fn split_channels_send_and_receive_concurrently() {
     a_send.await.unwrap();
     b_send.await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relays_announce_themselves_across_the_network() {
+    let limits = RelayLimits { max_circuits: 1024, ..RelayLimits::default() };
+    let mut relay_config = config();
+    relay_config.relay = Some(limits.clone());
+    let (relay, _relay_events, _relay_in) = Node::start(relay_config).await.unwrap();
+    let relay_addr = tcp_addr(&relay.listen_addrs().await.unwrap());
+    relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
+
+    // B only knows A; A then connects to the relay, which announces itself to the newcomer, and
+    // A forwards the announcement to B.
+    let (a, mut a_events, _a_in) = Node::start(config()).await.unwrap();
+    let (b, mut b_events, _b_in) = Node::start(config()).await.unwrap();
+    b.dial(a.peer_id(), a.listen_addrs().await.unwrap()).await.unwrap();
+    a.dial(relay.peer_id(), vec![relay_addr.clone()]).await.unwrap();
+
+    for events in [&mut a_events, &mut b_events] {
+        let announced = loop {
+            if let Event::RelayAnnounced(r) = timeout(T, events.recv()).await.expect("timed out").unwrap() {
+                break r;
+            }
+        };
+        assert_eq!(announced.relay, relay.peer_id());
+        assert_eq!(announced.addrs, vec![relay_addr.clone()]);
+        assert_eq!(announced.limits, limits);
+    }
+    let relays = b.status().await.unwrap().relays;
+    assert_eq!(relays.len(), 1);
+    assert_eq!(relays[0].relay, relay.peer_id());
+}

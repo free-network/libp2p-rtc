@@ -115,7 +115,7 @@ fn leading_zero_bits(hash: &[u8]) -> u32 {
 }
 
 /// What a peer has to do to be relayed, set by the relay.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Terms {
     /// Credit every peer starts with, so newcomers can connect before they've contributed.
     pub free_allowance: u64,
