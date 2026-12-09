@@ -82,8 +82,8 @@ signed timestamp expires after 5 min, so replaying an old one can't keep a dead 
 Apps get `Event::RelayAnnounced` when a relay is new or changes, and `Status::relays`; picking one
 to `reserve` on is up to them, unless they set `Config::auto_relay`. Then the node keeps a
 `RelayBook`, seeded with `BOOTSTRAP_RELAYS` and filled from announcements, which apps persist like
-the ledger. With it, the node stays connected to 3 relays. While no external address is
-confirmed, it reserves on the best ones: not failing, then most credit left, then lowest RTT.
+the ledger. With it, the node stays connected to 3 relays. While no external IPv4 address is
+confirmed (IPv6 alone leaves out peers without it), it reserves on the best ones: not failing, then most credit left, then lowest RTT.
 Failed relays back off exponentially (30 s to 1 h) and are forgotten after failing for a day,
 even while still announced (bootstrap relays excepted). It buys credit with
 proof-of-work when less than a quarter of a relay's allowance is left, or when a relay refuses

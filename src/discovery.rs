@@ -118,13 +118,34 @@ pub(crate) fn rank(addr: &Multiaddr) -> u8 {
     }
 }
 
-/// The addresses to publish: deduplicated, best first, at most [`MAX_RECORD_ADDRS`].
-pub(crate) fn record_addrs(mut addrs: Vec<Multiaddr>) -> Vec<Multiaddr> {
+/// A confirmed public address every peer can dial: IPv4 or a DNS name. Many networks have no
+/// IPv6, so a node reachable only over IPv6 still needs a relay.
+pub(crate) fn reachable_by_all(addr: &Multiaddr) -> bool {
+    !addr.iter().any(|p| matches!(p, Protocol::Ip6(_) | Protocol::P2pCircuit))
+}
+
+/// The addresses to publish: deduplicated, best first, at most [`MAX_RECORD_ADDRS`]. Within a
+/// rank, IP families and transports take turns, so dozens of IPv6 addresses on one transport
+/// can't crowd out IPv4 or QUIC.
+pub(crate) fn record_addrs(addrs: Vec<Multiaddr>) -> Vec<Multiaddr> {
     let mut seen = std::collections::HashSet::new();
-    addrs.retain(|a| seen.insert(a.clone()));
-    addrs.sort_by_key(rank);
-    addrs.truncate(MAX_RECORD_ADDRS);
-    addrs
+    let mut turns = std::collections::HashMap::new();
+    let mut keyed: Vec<_> = addrs
+        .into_iter()
+        .filter(|a| seen.insert(a.clone()))
+        .map(|a| {
+            let kind = (
+                rank(&a),
+                a.iter().any(|p| matches!(p, Protocol::Ip6(_))),
+                a.iter().any(|p| matches!(p, Protocol::Udp(_))),
+            );
+            let turn = turns.entry(kind).or_insert(0usize);
+            *turn += 1;
+            ((kind.0, *turn, kind.1, kind.2), a)
+        })
+        .collect();
+    keyed.sort_by_key(|(key, _)| *key);
+    keyed.into_iter().map(|(_, a)| a).take(MAX_RECORD_ADDRS).collect()
 }
 
 pub(crate) fn kad_key(peer: &PeerId) -> kad::RecordKey {
@@ -206,6 +227,10 @@ mod tests {
         assert_eq!(picked.len(), MAX_RECORD_ADDRS);
         assert_eq!(rank(&picked[0]), 0, "circuit first");
         assert!(!picked.iter().any(|a| rank(a) == 3), "loopback cut first");
+        let quic = picked.iter().filter(|a| a.iter().any(|p| matches!(p, Protocol::Udp(_)))).count();
+        assert!(quic >= 15 && picked.len() - quic >= 15, "QUIC and TCP share the slots: {quic} QUIC");
+        assert!(reachable_by_all(&"/ip4/1.2.3.4/udp/1/quic-v1".parse().unwrap()));
+        assert!(!reachable_by_all(&"/ip6/2001:db8::1/udp/1/quic-v1".parse().unwrap()));
         let signed = sign(&key, &picked);
         assert!(signed.len() < 8 * 1024, "{} bytes", signed.len());
         assert_eq!(rank(&"/ip4/192.168.1.2/tcp/1".parse().unwrap()), 2);

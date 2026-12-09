@@ -176,8 +176,9 @@ channel stalls right away.
 
 The node makes the reachability decisions itself:
 
-- **Reservations.** While no external address is confirmed (AutoNAT says unreachable, or nothing
-  is known yet), the node holds reservations on 2 relays. It prefers relays where we have credit,
+- **Reservations.** While no public IPv4 address is confirmed (AutoNAT says unreachable, nothing
+  is known yet, or only IPv6 works, which many peers lack), the node holds reservations on 2
+  relays. It prefers relays where we have credit,
   then the lowest RTT. A lost reservation is replaced. The resulting circuit addresses appear in
   `addresses`.
 - **Credit.** When a relay refuses us, or our balance with it runs low, the node buys credit with
@@ -222,8 +223,9 @@ the DHT routing table). If that fails, it takes the cached flooded record or loo
 the DHT, and dials what it finds. Relay circuits are dialled first, then public, private and
 loopback addresses; DCUtR upgrades a relayed connection to a direct one.
 
-A node's record (hint, flood, DHT) names at most 32 of its addresses, in that order: hosts with
-many IPv6 addresses would otherwise exceed Kademlia's 16 KiB messages.
+A node's record (hint, flood, DHT) names at most 32 of its addresses, in that order, with IPv4
+and IPv6, QUIC and TCP taking turns within each class: hosts with many IPv6 addresses would
+otherwise exceed Kademlia's 16 KiB messages. DHT servers keep 8 addresses per peer.
 
 ## Admin API
 

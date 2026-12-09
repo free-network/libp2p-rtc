@@ -1,5 +1,6 @@
 //! Automatic relay use: a book of known relays (bootstrap list + announcements), staying in
-//! touch with a few of them, holding reservations while we aren't publicly reachable, and buying
+//! touch with a few of them, holding reservations while we aren't publicly reachable over IPv4
+//! (IPv6 alone leaves out peers without it), and buying
 //! credit with proof-of-work when it runs low. See PROTOCOL.md, "Node behaviour".
 
 use std::collections::{HashMap, HashSet};
@@ -200,7 +201,7 @@ impl Manager {
                     entry.last_reachable = now();
                 }
             }
-            Event::ExternalAddrConfirmed { .. } => self.reachable = true,
+            Event::ExternalAddrConfirmed { addr } if crate::discovery::reachable_by_all(addr) => self.reachable = true,
             _ => {}
         }
     }

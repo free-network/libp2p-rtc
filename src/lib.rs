@@ -421,8 +421,8 @@ impl Node {
         let event_rx = match config.auto_relay {
             Some(auto_relay) => {
                 let (app, app_rx) = mpsc::unbounded_channel();
-                // A configured public address means we're reachable: no reservations needed.
-                let reachable = !external_addrs.is_empty();
+                // A configured public IPv4 address means we're reachable: no reservations needed.
+                let reachable = external_addrs.iter().any(discovery::reachable_by_all);
                 autorelay::spawn(node.downgrade(), auto_relay, reachable, event_rx, app);
                 app_rx
             }
