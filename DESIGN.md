@@ -61,6 +61,9 @@ plain async methods. Channels bypass the task: `libp2p-stream` hands out streams
    picks a random connection per stream, so leaving them open would keep spending relay quota).
    Channels opened on the relayed connection close with it: open channels after
    `HolePunched` / `HolePunchFailed`, or reopen them. Otherwise traffic stays relayed.
+   Only the side that *received* the relayed connection drives DCUtR and gets `HolePunchFailed`
+   (after three attempts, ~12 s). The dialling side only ever hears of success, so it should
+   treat ~15–20 s without `HolePunched` as "staying relayed".
 
 ### Channels
 

@@ -5,7 +5,7 @@
 #      │
 #   ┌──┴───────────────┬───────────────────┐
 #   routerA .1 (cone)  routerB .2 (cone)   routerC .3 (symmetric)
-#   10.0.2.0/24        10.0.3.0/24         10.0.4.0/24
+#   10.10.2.0/24       10.10.3.0/24        10.10.4.0/24   (not 10.0.2.0/24: QEMU's user network on eth0)
 #   alice .2           bob .2              carol .2
 #
 # Cone: Linux masquerade keeps the source port, so a mapping is reused for every destination
@@ -34,7 +34,7 @@ let
         { address = wan; prefixLength = 24; }
       ];
       networking.interfaces.eth2.ipv4.addresses = lib.mkForce [
-        { address = "10.0.${toString lanVlan}.1"; prefixLength = 24; }
+        { address = "10.10.${toString lanVlan}.1"; prefixLength = 24; }
       ];
       boot.kernel.sysctl."net.ipv4.ip_forward" = 1;
       networking.nftables.enable = true;
@@ -61,10 +61,10 @@ let
       imports = [ common ];
       virtualisation.vlans = [ lanVlan ];
       networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
-        { address = "10.0.${toString lanVlan}.2"; prefixLength = 24; }
+        { address = "10.10.${toString lanVlan}.2"; prefixLength = 24; }
       ];
       networking.defaultGateway = {
-        address = "10.0.${toString lanVlan}.1";
+        address = "10.10.${toString lanVlan}.1";
         interface = "eth1";
       };
       # Started by the test script once the relay is up.
@@ -122,7 +122,7 @@ pkgs.testers.runNixOSTest {
     with subtest("NAT sanity: clients reach out, nothing reaches in"):
         for client in (alice, bob, carol):
             client.wait_until_succeeds("ping -c1 -W1 ${relayIp}")
-        relay.fail("ping -c1 -W1 10.0.2.2")
+        relay.fail("ping -c1 -W1 10.10.2.2")
 
     for client in (bob, carol):
         client.succeed("systemctl start rtc-serve")
@@ -137,6 +137,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("symmetric NAT: hole punching fails, alice reaches carol through the relay"):
         print(send("carol", 1024 * 1024, "relayed"))
+        carol.wait_until_succeeds("journalctl -u rtc-serve | grep -q HolePunchFailed")
 
     with subtest("metered relay: a transfer over the circuit quota is cut off"):
         print(send("carol", 2 * ${toString quota}, "fail"))

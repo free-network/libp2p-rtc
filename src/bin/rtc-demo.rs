@@ -206,14 +206,20 @@ async fn send(flags: &HashMap<String, String>) -> Result<(), Fail> {
     timeout(Duration::from_secs(60), node.dial(peer, addrs)).await??;
 
     // Settle the path before opening the channel: hole punching closes the relayed connection,
-    // which would take a channel opened on it down too.
+    // which would take a channel opened on it down too. Only the side that received the relayed
+    // connection drives DCUtR and learns of failure; as the dialler we only hear of success, so
+    // silence for 20 s (DCUtR gives up after three attempts, ~12 s) means we stay relayed.
     let mut direct = None;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while direct.is_none() {
         let event = match timeout(deadline.saturating_duration_since(Instant::now()), events.recv()).await {
             Ok(Some(event)) => event,
             Ok(None) => return Err("node shut down".into()),
-            Err(_) => return Err("no hole-punch result within 30 s".into()),
+            Err(_) => {
+                println!("send: no hole-punch result within 20 s, staying relayed");
+                direct = Some(false);
+                break;
+            }
         };
         println!("send: {event:?}");
         match event {
