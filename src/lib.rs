@@ -866,6 +866,8 @@ struct EventLoop {
     /// The addresses we last published, and when; when we last flooded our record.
     published: Option<(Vec<Multiaddr>, tokio::time::Instant)>,
     last_flooded: Option<tokio::time::Instant>,
+    /// Peers subscribed to (peers topic, relay topic) since we last flooded there.
+    newcomers: (bool, bool),
     /// Whether a DHT server stored our current record, and whether we know any DHT server.
     dht_stored: bool,
     dht_known: bool,
@@ -904,6 +906,7 @@ impl EventLoop {
             published: None,
             last_flooded: None,
             dht_stored: false,
+            newcomers: (false, false),
             dht_known: false,
             resolving: HashMap::new(),
         }
@@ -932,7 +935,10 @@ impl EventLoop {
                     }
                 }
                 _ = announcements.tick() => self.announce(),
-                _ = records.tick() => self.publish_record(),
+                _ = records.tick() => {
+                    self.publish_record();
+                    self.greet_newcomers();
+                }
             }
         }
     }
@@ -1160,20 +1166,17 @@ impl EventLoop {
                     self.on_announcement(message);
                 }
             }
-            BehaviourEvent::Floodsub(floodsub::Event::Subscribed { topic, .. })
-                if topic == discovery::topic()
-                    && self.last_flooded.is_none_or(|t| t.elapsed() >= discovery::MIN_GAP) =>
-            {
-                self.flood_record()
+            // A newcomer: tell it about us now rather than at the next round, or as soon as the
+            // throttle allows (see `newcomers`).
+            BehaviourEvent::Floodsub(floodsub::Event::Subscribed { topic, .. }) => {
+                if topic == discovery::topic() {
+                    self.newcomers.0 = true;
+                } else if topic == announce::topic() {
+                    self.newcomers.1 = true;
+                }
+                self.greet_newcomers();
             }
             BehaviourEvent::Kad(event) => self.on_kad_event(event),
-            // A newcomer: tell it about us now rather than at the next round.
-            BehaviourEvent::Floodsub(floodsub::Event::Subscribed { topic, .. })
-                if topic == announce::topic()
-                    && self.last_announced.is_none_or(|t| t.elapsed() >= announce::MIN_GAP) =>
-            {
-                self.announce()
-            }
             BehaviourEvent::RelayServer(event) => tracing::debug!(?event, "relay server"),
             BehaviourEvent::Ping(ping::Event { connection, result: Ok(rtt), .. }) => {
                 if let Some(info) = self.connections.get_mut(&connection) {
@@ -1193,7 +1196,11 @@ impl EventLoop {
             return; // nobody to tell; don't spend the newcomer throttle on it
         }
         let addrs: Vec<Multiaddr> = self.swarm.external_addresses().cloned().collect();
-        let Some(bytes) = announce::encode(&self.metering.keypair, addrs, limits) else { return };
+        let Some(bytes) = announce::encode(&self.metering.keypair, addrs, limits) else {
+            tracing::debug!("not announcing: no external address yet");
+            return;
+        };
+        tracing::debug!("announcing ourselves as a relay");
         self.swarm.behaviour_mut().floodsub.0.publish(announce::topic(), bytes);
         self.last_announced = Some(tokio::time::Instant::now());
     }
@@ -1305,6 +1312,19 @@ impl EventLoop {
             && let Err(e) = kad.put_record(kad::Record::new(discovery::kad_key(&us), signed), kad::Quorum::One)
         {
             tracing::warn!(error = %e, "storing our peer record failed");
+        }
+    }
+
+    /// Floods our record and relay announcement for peers that subscribed since, each at most
+    /// every MIN_GAP: every message floods the whole network.
+    fn greet_newcomers(&mut self) {
+        if self.newcomers.0 && self.last_flooded.is_none_or(|t| t.elapsed() >= discovery::MIN_GAP) {
+            self.newcomers.0 = false;
+            self.flood_record();
+        }
+        if self.newcomers.1 && self.last_announced.is_none_or(|t| t.elapsed() >= announce::MIN_GAP) {
+            self.newcomers.1 = false;
+            self.announce();
         }
     }
 

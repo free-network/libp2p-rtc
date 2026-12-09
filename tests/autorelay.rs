@@ -48,3 +48,34 @@ async fn reserves_on_a_bootstrap_relay_and_learns_its_limits() {
     let known = &b.relay_book().relays[&relay.peer_id()];
     assert!(known.bootstrap && known.last_reachable > 0);
 }
+
+/// Two newcomers within the announcement throttle both hear the relay, long before its next round.
+#[tokio::test(flavor = "multi_thread")]
+async fn relays_announce_to_newcomers_arriving_together() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap();
+    let mut relay_config = config();
+    relay_config.listen = vec![addr.clone()];
+    relay_config.external_addrs = vec![addr.clone()];
+    relay_config.relay = Some(RelayLimits::default());
+    let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
+    let bootstrap = addr.with(libp2p::multiaddr::Protocol::P2p(relay.peer_id()));
+
+    let started = tokio::time::Instant::now();
+    let mut nodes = Vec::new();
+    for _ in 0..2 {
+        let mut c = config();
+        c.auto_relay = Some(AutoRelay { bootstrap: vec![bootstrap.clone()], reservations: 1, ..AutoRelay::default() });
+        nodes.push(Node::start(c).await.unwrap());
+    }
+    for (node, events) in &mut nodes {
+        loop {
+            match timeout(T, events.recv()).await.expect("never heard the relay").unwrap() {
+                Event::RelayAnnounced(r) if r.relay == relay.peer_id() => break,
+                _ => {}
+            }
+        }
+        assert_eq!(node.status().await.unwrap().relays.len(), 1);
+    }
+    assert!(started.elapsed() < Duration::from_secs(29), "waited for the 60 s round: {:?}", started.elapsed());
+}
