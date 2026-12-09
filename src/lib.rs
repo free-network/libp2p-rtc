@@ -2,6 +2,7 @@
 //! metered relaying, and message channels. See `DESIGN.md`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::{AsyncReadExt, AsyncWriteExt, StreamExt};
@@ -10,11 +11,13 @@ use libp2p::multiaddr::Protocol;
 use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::swarm::{ConnectionId, DialError, NetworkBehaviour, SwarmEvent};
+use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport};
 use libp2p::{autonat, core::transport::ListenerId, dcutr, identify, noise, ping, relay, tcp, yamux, Swarm};
 use libp2p::{Stream, StreamProtocol};
 use tokio::sync::{mpsc, oneshot};
 
 pub mod metering;
+use metering::{Ledger, Receipt, Terms};
 
 #[cfg(feature = "tor")]
 mod tor;
@@ -26,6 +29,9 @@ pub use libp2p::{Multiaddr, PeerId};
 
 const CHANNEL_PROTOCOL: StreamProtocol = StreamProtocol::new("/libp2p-rtc/channel/1");
 const IDENTIFY_PROTOCOL: &str = "/libp2p-rtc/0.1.0";
+const METERING_PROTOCOL: StreamProtocol = StreamProtocol::new("/libp2p-rtc/metering/1");
+/// How often we send relays a receipt for what we've sent through them (if anything changed).
+const RECEIPT_INTERVAL: Duration = Duration::from_secs(1);
 /// Largest message a channel accepts; bigger frames close the channel with an error.
 pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 /// How long dialling waits for a relay to tell us our public address before using its circuit.
@@ -47,6 +53,8 @@ pub enum Error {
     OpenChannel(String),
     #[error("channel I/O: {0}")]
     Io(#[from] std::io::Error),
+    #[error("metering: {0}")]
+    Metering(String),
     #[error("the node has shut down")]
     Shutdown,
 }
@@ -61,6 +69,9 @@ pub struct RelayLimits {
     pub max_circuits: usize,
     pub max_circuits_per_peer: usize,
     pub max_reservations: usize,
+    /// What peers owe for being relayed: free allowance and proof-of-work price. Reservations and
+    /// circuits from peers whose balance is used up are refused until they repay.
+    pub terms: Terms,
 }
 
 impl Default for RelayLimits {
@@ -72,6 +83,7 @@ impl Default for RelayLimits {
             max_circuits: 16,
             max_circuits_per_peer: 4,
             max_reservations: 128,
+            terms: Terms::default(),
         }
     }
 }
@@ -88,6 +100,10 @@ pub struct Config {
     pub idle_timeout: Duration,
     /// Resolve `/dns*` multiaddrs with the system resolver. Off for IP-only setups without one.
     pub dns: bool,
+    /// Try DCUtR to upgrade relayed connections to direct ones.
+    pub hole_punching: bool,
+    /// Credit balances from a previous run (see [`Node::ledger`]); persist it to keep them.
+    pub ledger: Ledger,
     /// Host an onion service and dial `/onion3` addresses over Tor, as the last resort.
     #[cfg(feature = "tor")]
     pub onion: Option<OnionConfig>,
@@ -109,6 +125,8 @@ impl Config {
             relay: None,
             idle_timeout: Duration::from_secs(60),
             dns: true,
+            hole_punching: true,
+            ledger: Ledger::default(),
             #[cfg(feature = "tor")]
             onion: None,
             #[cfg(feature = "tor")]
@@ -165,6 +183,7 @@ struct Behaviour {
     autonat_server: Toggle<autonat::v2::server::Behaviour>,
     ping: ping::Behaviour,
     stream: libp2p_stream::Behaviour,
+    metering: request_response::cbor::Behaviour<metering::Request, metering::Response>,
 }
 
 enum Command {
@@ -174,6 +193,31 @@ enum Command {
     AddExternalAddr(Multiaddr),
     /// Resolves once `peer` has answered identify (immediately if it already has).
     WaitIdentified { peer: PeerId, reply: oneshot::Sender<()> },
+    Metering { peer: PeerId, request: metering::Request, reply: oneshot::Sender<Result<metering::Response>> },
+    Disconnect(PeerId),
+}
+
+type Shared<T> = Arc<Mutex<T>>;
+
+fn lock<T>(shared: &Shared<T>) -> std::sync::MutexGuard<'_, T> {
+    shared.lock().expect("metering state lock poisoned")
+}
+
+/// Bytes we sent through each relay, counted by channels while their peer was reachable only
+/// through that relay. Payers pay for what they send, so each relayed byte is charged once.
+#[derive(Default)]
+struct Meter {
+    route: HashMap<PeerId, PeerId>,
+    sent: HashMap<PeerId, u64>,
+    receipted: HashMap<PeerId, u64>,
+}
+
+impl Meter {
+    fn record(&mut self, peer: PeerId, bytes: usize) {
+        if let Some(relay) = self.route.get(&peer) {
+            *self.sent.entry(*relay).or_default() += bytes as u64;
+        }
+    }
 }
 
 /// Handle to a running node. Cheap to clone; the node shuts down when every handle is dropped.
@@ -182,11 +226,14 @@ pub struct Node {
     peer_id: PeerId,
     commands: mpsc::Sender<Command>,
     streams: libp2p_stream::Control,
+    ledger: Shared<Ledger>,
+    meter: Shared<Meter>,
 }
 
 impl Node {
     /// Starts the node and returns once it's listening on every `config.listen` address.
     pub async fn start(config: Config) -> Result<(Node, mpsc::UnboundedReceiver<Event>, IncomingChannels)> {
+        let ledger: Shared<Ledger> = Arc::new(Mutex::new(config.ledger.clone()));
         #[cfg(feature = "tor")]
         let (mut swarm, listen) = {
             if config.onion_only {
@@ -198,10 +245,10 @@ impl Node {
             };
             let mut listen = config.listen.clone();
             listen.extend(config.onion.as_ref().map(|o| tor::listen_addr(o.port)));
-            (build_swarm(&config, tor)?, listen)
+            (build_swarm(&config, &ledger, tor)?, listen)
         };
         #[cfg(not(feature = "tor"))]
-        let (mut swarm, listen) = (build_swarm(&config)?, config.listen.clone());
+        let (mut swarm, listen) = (build_swarm(&config, &ledger)?, config.listen.clone());
         let peer_id = *swarm.local_peer_id();
 
         let mut pending: HashMap<ListenerId, Multiaddr> = HashMap::new();
@@ -230,8 +277,18 @@ impl Node {
         let incoming = streams.accept(CHANNEL_PROTOCOL).expect("channel protocol registered once");
         let (commands, command_rx) = mpsc::channel(32);
         let (events, event_rx) = mpsc::unbounded_channel();
-        tokio::spawn(EventLoop::new(swarm, command_rx, events).run());
-        Ok((Node { peer_id, commands, streams }, event_rx, IncomingChannels::spawn(incoming)))
+        let meter: Shared<Meter> = Arc::default();
+        let metering = Metering {
+            keypair: config.keypair.clone(),
+            terms: config.relay.as_ref().map(|r| r.terms.clone()),
+            ledger: ledger.clone(),
+            meter: meter.clone(),
+            epoch: random_u64(),
+            requests: HashMap::new(),
+        };
+        tokio::spawn(EventLoop::new(swarm, command_rx, events, metering).run());
+        let incoming = IncomingChannels::spawn(incoming, meter.clone());
+        Ok((Node { peer_id, commands, streams, ledger, meter }, event_rx, incoming))
     }
 
     pub fn peer_id(&self) -> PeerId {
@@ -314,9 +371,50 @@ impl Node {
             .open_stream(peer, CHANNEL_PROTOCOL)
             .await
             .map_err(|e| Error::OpenChannel(e.to_string()))?;
-        let mut channel = Channel { peer, label: label.to_owned(), stream };
+        let mut channel = Channel { peer, label: label.to_owned(), stream, meter: self.meter.clone() };
         channel.send(label.as_bytes()).await?;
         Ok(channel)
+    }
+
+    /// Closes every connection to `peer`.
+    pub async fn disconnect(&self, peer: PeerId) -> Result<()> {
+        self.command(Command::Disconnect(peer)).await
+    }
+
+    /// Our credit balance with `peer`: positive if it has given us more than we gave it.
+    pub fn balance(&self, peer: &PeerId) -> i128 {
+        lock(&self.ledger).balance(peer)
+    }
+
+    /// A copy of the ledger, to persist and pass back in [`Config::ledger`] next run.
+    pub fn ledger(&self) -> Ledger {
+        lock(&self.ledger).clone()
+    }
+
+    /// Buys about `bytes` of credit from `relay` with proof-of-work (SHA-256 with leading zero
+    /// bits). Returns the credit granted. Solving runs on a blocking thread.
+    pub async fn buy_credit(&self, relay: PeerId, bytes: u64) -> Result<u64> {
+        let challenge = match self.metering(relay, metering::Request::Challenge { bytes }).await? {
+            metering::Response::Challenge(challenge) if challenge.payer == self.peer_id => challenge,
+            other => return Err(Error::Metering(format!("expected a challenge, got {other:?}"))),
+        };
+        let nonce = challenge.nonce;
+        let counter = tokio::task::spawn_blocking(move || challenge.solve())
+            .await
+            .map_err(|e| Error::Metering(format!("proof-of-work task: {e}")))?;
+        match self.metering(relay, metering::Request::Solution { nonce, counter }).await? {
+            metering::Response::Credited { bytes } => Ok(bytes),
+            other => Err(Error::Metering(format!("solution not accepted: {other:?}"))),
+        }
+    }
+
+    async fn metering(&self, peer: PeerId, request: metering::Request) -> Result<metering::Response> {
+        let (reply, rx) = oneshot::channel();
+        self.command(Command::Metering { peer, request, reply }).await?;
+        match rx.await.map_err(|_| Error::Shutdown)?? {
+            metering::Response::Rejected(why) => Err(Error::Metering(why)),
+            response => Ok(response),
+        }
     }
 
     async fn command(&self, command: Command) -> Result<()> {
@@ -340,9 +438,14 @@ fn is_onion(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| matches!(p, Protocol::Onion3(_)))
 }
 
-fn build_swarm(config: &Config, #[cfg(feature = "tor")] tor: Option<tor::TorTransport>) -> Result<Swarm<Behaviour>> {
+fn build_swarm(
+    config: &Config,
+    ledger: &Shared<Ledger>,
+    #[cfg(feature = "tor")] tor: Option<tor::TorTransport>,
+) -> Result<Swarm<Behaviour>> {
     let setup = |e: &dyn std::fmt::Display| Error::Setup(e.to_string());
     let relay_limits = config.relay.clone();
+    let hole_punching = config.hole_punching;
     let idle_timeout = config.idle_timeout;
     // The DNS and no-DNS builders have different types; the rest of the chain is identical.
     macro_rules! finish {
@@ -350,7 +453,9 @@ fn build_swarm(config: &Config, #[cfg(feature = "tor")] tor: Option<tor::TorTran
             $builder
                 .with_relay_client(noise::Config::new, yamux::Config::default)
                 .map_err(|e| setup(&e))?
-                .with_behaviour(|key, relay_client| behaviour(key, Some(relay_client), relay_limits.as_ref()))
+                .with_behaviour(|key, relay_client| {
+                    behaviour(key, Some(relay_client), relay_limits.as_ref(), ledger, hole_punching)
+                })
                 .map_err(|e| setup(&e))?
                 .with_swarm_config(|c| c.with_idle_connection_timeout(idle_timeout))
                 .build()
@@ -374,7 +479,7 @@ fn build_swarm(config: &Config, #[cfg(feature = "tor")] tor: Option<tor::TorTran
             .with_tokio()
             .with_other_transport(|key| upgrade_tor(tor, key))
             .map_err(|e| setup(&e))?
-            .with_behaviour(|key| behaviour(key, None, None))
+            .with_behaviour(|key| behaviour(key, None, None, ledger, false))
             .map_err(|e| setup(&e))?
             .with_swarm_config(|c| c.with_idle_connection_timeout(idle_timeout))
             .build());
@@ -411,32 +516,112 @@ fn upgrade_tor(
 }
 
 /// `relay_client` is `None` in onion-only mode, which also turns off DCUtR and AutoNAT.
-fn behaviour(key: &Keypair, relay_client: Option<relay::client::Behaviour>, relay_limits: Option<&RelayLimits>) -> Behaviour {
+fn behaviour(
+    key: &Keypair,
+    relay_client: Option<relay::client::Behaviour>,
+    relay_limits: Option<&RelayLimits>,
+    ledger: &Shared<Ledger>,
+    hole_punching: bool,
+) -> Behaviour {
     let peer_id = key.public().to_peer_id();
     let clearnet = relay_client.is_some();
+    // Admission: refuse reservations and circuits from peers past their allowance.
+    let gate = |terms: Terms| {
+        let ledger = ledger.clone();
+        Box::new(move |peer: PeerId, _: &Multiaddr, _: web_time::Instant| {
+            let allowed = lock(&ledger).may_relay_for(&peer, &terms);
+            if !allowed {
+                tracing::info!(%peer, "refusing to relay: credit used up");
+            }
+            allowed
+        })
+    };
     Behaviour {
         relay_client: relay_client.into(),
         relay_server: relay_limits
             .map(|l| {
-                relay::Behaviour::new(
-                    peer_id,
-                    relay::Config {
-                        max_circuit_bytes: l.max_circuit_bytes,
-                        max_circuit_duration: l.max_circuit_duration,
-                        max_circuits: l.max_circuits,
-                        max_circuits_per_peer: l.max_circuits_per_peer,
-                        max_reservations: l.max_reservations,
-                        ..Default::default()
-                    },
-                )
+                let mut config = relay::Config {
+                    max_circuit_bytes: l.max_circuit_bytes,
+                    max_circuit_duration: l.max_circuit_duration,
+                    max_circuits: l.max_circuits,
+                    max_circuits_per_peer: l.max_circuits_per_peer,
+                    max_reservations: l.max_reservations,
+                    ..Default::default()
+                };
+                config.reservation_rate_limiters.push(gate(l.terms.clone()));
+                config.circuit_src_rate_limiters.push(gate(l.terms.clone()));
+                relay::Behaviour::new(peer_id, config)
             })
             .into(),
-        dcutr: clearnet.then(|| dcutr::Behaviour::new(peer_id)).into(),
+        dcutr: (clearnet && hole_punching).then(|| dcutr::Behaviour::new(peer_id)).into(),
         identify: identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), key.public())),
         autonat_client: clearnet.then(autonat::v2::client::Behaviour::default).into(),
         autonat_server: relay_limits.map(|_| autonat::v2::server::Behaviour::default()).into(),
         ping: ping::Behaviour::default(),
         stream: libp2p_stream::Behaviour::new(),
+        metering: request_response::cbor::Behaviour::new(
+            [(METERING_PROTOCOL, ProtocolSupport::Full)],
+            request_response::Config::default(),
+        ),
+    }
+}
+
+fn random_u64() -> u64 {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).expect("OS randomness");
+    u64::from_le_bytes(bytes)
+}
+
+/// The event loop's half of metering: issuing receipts as a payer, answering as a relay.
+struct Metering {
+    keypair: Keypair,
+    /// `Some` if we relay for others.
+    terms: Option<Terms>,
+    ledger: Shared<Ledger>,
+    meter: Shared<Meter>,
+    /// Our receipts' epoch for this run.
+    epoch: u64,
+    requests: HashMap<OutboundRequestId, oneshot::Sender<Result<metering::Response>>>,
+}
+
+impl Metering {
+    /// Receipts for relays we've sent more through since the last one.
+    fn due_receipts(&mut self) -> Vec<metering::SignedReceipt> {
+        let payer = self.keypair.public().to_peer_id();
+        let due: Vec<(PeerId, u64)> = {
+            let mut meter = lock(&self.meter);
+            let due: Vec<_> = meter
+                .sent
+                .iter()
+                .filter(|(relay, sent)| meter.receipted.get(relay) != Some(sent))
+                .map(|(relay, sent)| (*relay, *sent))
+                .collect();
+            meter.receipted.extend(due.iter().copied());
+            due
+        };
+        due.into_iter()
+            .map(|(relay, bytes)| {
+                let receipt = Receipt { relay, payer, epoch: self.epoch, bytes };
+                lock(&self.ledger).record_issued(&receipt);
+                receipt.sign(&self.keypair)
+            })
+            .collect()
+    }
+
+    fn answer(&self, us: PeerId, peer: PeerId, request: metering::Request) -> metering::Response {
+        use metering::Response;
+        let mut ledger = lock(&self.ledger);
+        let result = match request {
+            metering::Request::Receipt(signed) => ledger.apply_receipt(us, peer, &signed).map(|_| Response::Accepted),
+            metering::Request::Challenge { bytes } => match &self.terms {
+                Some(terms) => ledger.issue_challenge(us, peer, bytes, terms).map(Response::Challenge),
+                None => return Response::Rejected("not a relay".into()),
+            },
+            metering::Request::Solution { nonce, counter } => {
+                ledger.redeem(peer, nonce, counter).map(|bytes| Response::Credited { bytes })
+            }
+        };
+        result.unwrap_or_else(|e| Response::Rejected(e.to_string()))
     }
 }
 
@@ -448,17 +633,23 @@ struct EventLoop {
     reservations: HashMap<PeerId, (ListenerId, Multiaddr, oneshot::Sender<Result<Multiaddr>>)>,
     /// Relayed connections per peer, closed once DCUtR finds a direct path: libp2p-stream picks a
     /// random connection per stream, so leaving them open would keep sending through the relay.
-    relayed: HashMap<PeerId, Vec<ConnectionId>>,
+    relayed: HashMap<PeerId, Vec<(ConnectionId, PeerId)>>,
     /// Hole-punched peers whose relayed connections are still closing; `HolePunched` is emitted
     /// once they're gone, so channels opened after it can't land on a dying connection.
     punched: HashSet<PeerId>,
     /// Peers that answered identify on a live connection, and callers waiting for that.
     identified: HashSet<PeerId>,
     identify_waiters: HashMap<PeerId, Vec<oneshot::Sender<()>>>,
+    metering: Metering,
 }
 
 impl EventLoop {
-    fn new(swarm: Swarm<Behaviour>, commands: mpsc::Receiver<Command>, events: mpsc::UnboundedSender<Event>) -> Self {
+    fn new(
+        swarm: Swarm<Behaviour>,
+        commands: mpsc::Receiver<Command>,
+        events: mpsc::UnboundedSender<Event>,
+        metering: Metering,
+    ) -> Self {
         Self {
             swarm,
             commands,
@@ -469,10 +660,12 @@ impl EventLoop {
             punched: HashSet::new(),
             identified: HashSet::new(),
             identify_waiters: HashMap::new(),
+            metering,
         }
     }
 
     async fn run(mut self) {
+        let mut receipts = tokio::time::interval(RECEIPT_INTERVAL);
         loop {
             tokio::select! {
                 command = self.commands.recv() => match command {
@@ -480,8 +673,24 @@ impl EventLoop {
                     None => return, // every Node handle dropped
                 },
                 event = self.swarm.select_next_some() => self.on_swarm_event(event),
+                _ = receipts.tick() => {
+                    for signed in self.metering.due_receipts() {
+                        let relay = signed.receipt.relay;
+                        self.swarm.behaviour_mut().metering.send_request(&relay, metering::Request::Receipt(signed));
+                    }
+                }
             }
         }
+    }
+
+    /// Which relay (if any) `peer` is reachable through only, for charging channel traffic.
+    fn update_route(&mut self, peer: PeerId, connections: u32) {
+        let relayed = self.relayed.get(&peer).map_or(&[][..], Vec::as_slice);
+        let mut meter = lock(&self.metering.meter);
+        match relayed.first() {
+            Some((_, relay)) if relayed.len() as u32 == connections => meter.route.insert(peer, *relay),
+            _ => meter.route.remove(&peer),
+        };
     }
 
     fn emit(&self, event: Event) {
@@ -528,6 +737,13 @@ impl EventLoop {
                     self.identify_waiters.entry(peer).or_default().push(reply);
                 }
             }
+            Command::Metering { peer, request, reply } => {
+                let id = self.swarm.behaviour_mut().metering.send_request(&peer, request);
+                self.metering.requests.insert(id, reply);
+            }
+            Command::Disconnect(peer) => {
+                let _ = self.swarm.disconnect_peer_id(peer); // Err just means not connected
+            }
             Command::ListenAddrs { reply } => {
                 let id = *self.swarm.local_peer_id();
                 let addrs = self.swarm.listeners().map(|a| a.clone().with(Protocol::P2p(id))).collect();
@@ -542,13 +758,15 @@ impl EventLoop {
                 for reply in self.dials.remove(&peer_id).unwrap_or_default() {
                     let _ = reply.send(Ok(()));
                 }
-                let relayed = match &endpoint {
-                    ConnectedPoint::Dialer { address, .. } => address.iter().any(|p| p == Protocol::P2pCircuit),
-                    ConnectedPoint::Listener { local_addr, .. } => local_addr.iter().any(|p| p == Protocol::P2pCircuit),
+                let via = match &endpoint {
+                    ConnectedPoint::Dialer { address, .. } => relay_of(address),
+                    ConnectedPoint::Listener { local_addr, .. } => relay_of(local_addr),
                 };
-                if relayed {
-                    self.relayed.entry(peer_id).or_default().push(connection_id);
+                let relayed = via.is_some();
+                if let Some((relay, _)) = via {
+                    self.relayed.entry(peer_id).or_default().push((connection_id, relay));
                 }
+                self.update_route(peer_id, num_established.get());
                 if num_established.get() == 1 {
                     let addr = endpoint.get_remote_address().clone();
                     self.emit(Event::Connected { peer: peer_id, relayed, addr });
@@ -556,8 +774,9 @@ impl EventLoop {
             }
             SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
                 if let Some(ids) = self.relayed.get_mut(&peer_id) {
-                    ids.retain(|id| *id != connection_id);
+                    ids.retain(|(id, _)| *id != connection_id);
                 }
+                self.update_route(peer_id, num_established);
                 if self.relayed.get(&peer_id).is_none_or(Vec::is_empty) && self.punched.remove(&peer_id) {
                     self.emit(Event::HolePunched { peer: peer_id });
                 }
@@ -606,7 +825,7 @@ impl EventLoop {
                         self.emit(Event::HolePunched { peer: remote_peer_id });
                     } else {
                         self.punched.insert(remote_peer_id);
-                        for id in relayed {
+                        for (id, _) in relayed {
                             self.swarm.close_connection(id);
                         }
                     }
@@ -622,8 +841,46 @@ impl EventLoop {
                     let _ = reply.send(());
                 }
             }
+            BehaviourEvent::Metering(event) => self.on_metering_event(event),
             BehaviourEvent::RelayServer(event) => tracing::debug!(?event, "relay server"),
             _ => {}
+        }
+    }
+}
+
+impl EventLoop {
+    fn on_metering_event(&mut self, event: request_response::Event<metering::Request, metering::Response>) {
+        use request_response::{Event as RrEvent, Message};
+        match event {
+            RrEvent::Message { peer, message: Message::Request { request, channel, .. }, .. } => {
+                let us = *self.swarm.local_peer_id();
+                let response = self.metering.answer(us, peer, request);
+                if let metering::Response::Rejected(why) = &response {
+                    tracing::info!(%peer, %why, "rejected metering request");
+                }
+                let _ = self.swarm.behaviour_mut().metering.send_response(channel, response);
+            }
+            RrEvent::Message { peer, message: Message::Response { request_id, response }, .. } => {
+                match self.metering.requests.remove(&request_id) {
+                    Some(reply) => {
+                        let _ = reply.send(Ok(response));
+                    }
+                    // A periodic receipt; nobody waits for it, but a rejection is worth knowing.
+                    None => {
+                        if let metering::Response::Rejected(why) = response {
+                            tracing::warn!(%peer, %why, "relay rejected our receipt");
+                        }
+                    }
+                }
+            }
+            RrEvent::OutboundFailure { peer, request_id, error, .. } => match self.metering.requests.remove(&request_id) {
+                Some(reply) => {
+                    let _ = reply.send(Err(Error::Metering(format!("request to {peer} failed: {error}"))));
+                }
+                None => tracing::debug!(%peer, %error, "sending a receipt failed"),
+            },
+            RrEvent::InboundFailure { peer, error, .. } => tracing::debug!(%peer, %error, "metering request from peer failed"),
+            RrEvent::ResponseSent { .. } => {}
         }
     }
 }
@@ -633,6 +890,7 @@ pub struct Channel {
     peer: PeerId,
     label: String,
     stream: Stream,
+    meter: Shared<Meter>,
 }
 
 impl Channel {
@@ -652,6 +910,7 @@ impl Channel {
         self.stream.write_all(&(message.len() as u32).to_be_bytes()).await?;
         self.stream.write_all(message).await?;
         self.stream.flush().await?;
+        lock(&self.meter).record(self.peer, 4 + message.len());
         Ok(())
     }
 
@@ -688,11 +947,12 @@ pub struct IncomingChannels {
 }
 
 impl IncomingChannels {
-    fn spawn(mut streams: libp2p_stream::IncomingStreams) -> Self {
+    fn spawn(mut streams: libp2p_stream::IncomingStreams, meter: Shared<Meter>) -> Self {
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
             while let Some((peer, mut stream)) = streams.next().await {
                 let tx = tx.clone();
+                let meter = meter.clone();
                 // Read each label on its own task so one silent peer can't hold up the others.
                 tokio::spawn(async move {
                     let label = match tokio::time::timeout(LABEL_TIMEOUT, read_frame(&mut stream)).await {
@@ -702,7 +962,7 @@ impl IncomingChannels {
                             return;
                         }
                     };
-                    let _ = tx.send(Channel { peer, label, stream }).await;
+                    let _ = tx.send(Channel { peer, label, stream, meter }).await;
                 });
             }
         });

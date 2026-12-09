@@ -22,6 +22,7 @@ tor-hsservice = { version = "0.49", optional = true }
 tor-proto = { version = "0.49", optional = true }
 tor-rtcompat = { version = "0.49", optional = true }
 tracing = "0.1.44"
+web-time = "1"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

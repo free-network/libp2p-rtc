@@ -46,7 +46,12 @@ pub enum MeteringError {
     BadSolution,
     #[error("asked for {0} bytes of credit; the limit per challenge is {1}")]
     TooMuchCredit(u64, u64),
+    #[error("too many open proof-of-work challenges; solve or let some expire first")]
+    TooManyChallenges,
 }
+
+/// Open challenges per payer; bounds what a peer can make a relay remember.
+const MAX_OPEN_CHALLENGES: usize = 8;
 
 fn encode<T: Serialize>(value: &T) -> Vec<u8> {
     serde_json::to_vec(value).expect("metering types serialize")
@@ -215,6 +220,9 @@ impl Ledger {
         let challenge = Challenge { issuer: us, payer, nonce, difficulty, bytes: granted };
         let now = Instant::now();
         self.challenges.retain(|_, (_, expires)| expires.is_none_or(|e| e > now));
+        if self.challenges.values().filter(|(c, _)| c.payer == payer).count() >= MAX_OPEN_CHALLENGES {
+            return Err(MeteringError::TooManyChallenges);
+        }
         self.challenges.insert(nonce, (challenge.clone(), now.checked_add(terms.challenge_ttl)));
         Ok(challenge)
     }
@@ -310,6 +318,10 @@ mod tests {
         let wrong = (0..).find(|&c| !challenge.is_solved_by(c)).unwrap();
         assert_eq!(ledger.redeem(payer_id, challenge.nonce, wrong), Err(MeteringError::BadSolution));
         assert!(ledger.issue_challenge(relay, payer_id, terms.max_pow_bytes + 1, &terms).is_err());
+        for _ in 1..MAX_OPEN_CHALLENGES {
+            ledger.issue_challenge(relay, payer_id, 1, &terms).unwrap();
+        }
+        assert_eq!(ledger.issue_challenge(relay, payer_id, 1, &terms), Err(MeteringError::TooManyChallenges));
     }
 
     #[test]
