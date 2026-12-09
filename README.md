@@ -16,3 +16,7 @@ nix flake check                   # NixOS VM test: real cone/symmetric NATs, rel
 ```
 
 `rtc-demo` (`src/bin/rtc-demo.rs`) runs a tiny signalling server, a relay, and echo peers.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
