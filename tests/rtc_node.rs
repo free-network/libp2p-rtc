@@ -188,6 +188,12 @@ async fn apps_talk_through_two_nodes_and_admin_turns_on_relaying() {
     // Admin: turn on relaying and require a token. The node restarts; sessions are told so.
     let (code, shown) = http(a.ws, "GET", "/admin", None).await;
     assert_eq!(code, 200);
+    assert!(shown["balances"].is_object() && shown["status"]["connections"].is_array());
+    let mut page = tokio::net::TcpStream::connect(a.ws).await.unwrap();
+    page.write_all(format!("GET /admin/graph HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", a.ws).as_bytes()).await.unwrap();
+    let mut html = String::new();
+    page.read_to_string(&mut html).await.unwrap();
+    assert!(html.starts_with("HTTP/1.1 200") && html.contains("rtc-node connections"));
     assert_eq!(shown["effective"]["auto-relay"], false, "flags show up as effective");
     let (code, bad) = http(a.ws, "PATCH", "/admin/config", Some(json!({ "no-such-option": 1 }))).await;
     assert_eq!(code, 400, "{bad}");

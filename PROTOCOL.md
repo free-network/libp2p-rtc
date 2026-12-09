@@ -225,7 +225,11 @@ On the WebSocket's port. With `--admin-token`, requests need `Authorization: Bea
 without one, they must come from loopback. The Origin check applies as for sessions.
 
 - `GET /admin` returns the config path, the config file's settings, the flags, the effective
-  settings, `status`, addresses, the hint, and the session count.
+  settings, `status`, credit `balances` per peer, the bootstrap relays, addresses, the hint, and
+  the session count.
+- `GET /admin/graph` is a live connection graph (relays with reserved slots and credit, peers by
+  how they're reached, traffic), ported from spore. With an admin token, open it as
+  `/admin/graph?token=<admin-token>`.
 - `PATCH /admin/config` takes a JSON object of settings to change (`null` removes a key). They're
   validated and written to the config file, then the node restarts with them: sessions close
   with `1012` and reconnect. The reply lists keys that flags override, since those don't change.

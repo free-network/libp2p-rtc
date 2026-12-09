@@ -1,6 +1,8 @@
 //! Admin API, next to the WebSocket: show the config and node, change the config file.
 //!
-//!   GET   /admin         config (file, flags, effective), status, addresses, sessions
+//!   GET   /admin         config (file, flags, effective), status, credit balances, addresses,
+//!                        hint, sessions
+//!   GET   /admin/graph   a live connection graph of the above (`?token=` for --admin-token)
 //!   PATCH /admin/config  JSON object of settings to change; `null` removes a key. Written to the
 //!                        config file, then the node restarts with it. Flags still win.
 //!
@@ -52,8 +54,15 @@ pub async fn show(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<So
         Ok(status) => serde_json::to_value(status).expect("status serializes"),
         Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, e),
     };
+    let ledger = app.node.ledger();
+    // Positive: the peer (mostly a relay) gave us more than we gave it.
+    let balances: serde_json::Map<String, Value> =
+        ledger.accounts.keys().map(|peer| (peer.to_string(), json!(ledger.balance(peer) as f64))).collect();
+    let bootstrap: Vec<String> = app.node.relay_book().relays.iter().filter(|(_, r)| r.bootstrap).map(|(id, _)| id.to_string()).collect();
     Json(json!({
         "configPath": app.config_path,
+        "balances": balances,
+        "bootstrapRelays": bootstrap,
         "file": to_object(&file),
         "cli": to_object(&app.cli),
         "effective": to_object(&app.settings),
@@ -63,6 +72,11 @@ pub async fn show(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<So
         "sessions": app.sessions.load(Ordering::Relaxed),
     }))
     .into_response()
+}
+
+/// The page itself needs no auth: it's static, and fetches /admin like any other client.
+pub async fn graph() -> axum::response::Html<&'static str> {
+    axum::response::Html(include_str!("graph.html"))
 }
 
 pub async fn change(
