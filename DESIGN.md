@@ -1,0 +1,124 @@
+# libp2p-rtc design
+
+A peer-to-peer link layer on rust-libp2p that can stand in for WebRTC in apps like spore:
+direct encrypted connections between two peers, NAT hole punching, relaying through other
+peers with metered bandwidth, message channels, and (later) live audio.
+
+Discovery and signalling are **not** part of this crate. The app publishes each peer's
+`PeerId` and addresses somewhere both sides can read (spore: its Freenet directory contract)
+and hands them to `Node::dial`.
+
+## Why libp2p and not WebRTC or the Freenet transport
+
+- WebRTC needs STUN/TURN servers we don't run, SDP plumbing, and isn't available in every
+  webview (WebKitGTK).
+- Freenet's transport is internal to the node: it has no relay fallback, no unreliable path,
+  an unauthenticated dialler, and pulls in the whole node.
+- libp2p ships, as a library, the pieces WebRTC gets from ICE/DTLS/SCTP: authenticated
+  encryption (Noise / TLS 1.3), address discovery (identify, AutoNAT), hole punching (DCUtR),
+  relaying (Circuit Relay v2), and multiplexed streams (QUIC, yamux).
+
+## Mapping from WebRTC
+
+| WebRTC | libp2p-rtc |
+|---|---|
+| `RTCPeerConnection` | a libp2p connection to a `PeerId` (QUIC or TCP, possibly relayed) |
+| SDP offer/answer | the peer's `PeerId` + multiaddrs, exchanged by the app |
+| ICE host / srflx candidates | listen addrs + external addrs confirmed by AutoNAT |
+| STUN | `identify` (observed address) + AutoNAT v2 (reachability check) |
+| TURN | Circuit Relay v2 on volunteer peers, metered |
+| ICE connectivity checks | direct dial; otherwise dial via relay, then DCUtR upgrades to direct |
+| DTLS | Noise (TCP) / TLS 1.3 (QUIC); `PeerId` is the public key, so both sides are authenticated |
+| `RTCDataChannel` (reliable, ordered) | `Channel`: one stream per channel, length-prefixed messages |
+| `bufferedAmount` backpressure | `Channel::send` awaits stream flow control |
+| Audio track | phase 3: a dedicated stream per listener; datagrams later (see below) |
+
+## Architecture
+
+```
+app ── Node (Clone handle) ──commands──▶ swarm task ──▶ libp2p Swarm
+     ◀── Event receiver ◀──────events───┘                 ├ TCP + Noise + yamux
+     ◀── IncomingChannels                                  ├ QUIC
+                                                           ├ relay client (dial/listen via /p2p-circuit)
+                                                           ├ relay server   (optional, metered)
+                                                           ├ DCUtR          (hole punching)
+                                                           ├ identify, AutoNAT v2 client/server
+                                                           ├ ping           (keepalive, RTT)
+                                                           └ libp2p-stream  (channels)
+```
+
+One task owns the `Swarm`; the `Node` handle talks to it over a command channel, so the API is
+plain async methods. Channels bypass the task: `libp2p-stream` hands out streams directly.
+
+### Connecting
+
+1. The callee is reachable directly → `dial(peer, addrs)` succeeds on its listen/external addrs.
+2. Otherwise the callee holds a **reservation** on a relay (`reserve(relay_addr)`) and publishes
+   the returned circuit address `/…/p2p/<relay>/p2p-circuit/p2p/<callee>`.
+3. The caller dials that address. Once the relayed connection is up, DCUtR on both sides
+   exchanges observed addresses over it and dials simultaneously. On success the app gets
+   `Event::HolePunched` and new streams use the direct connection; otherwise traffic stays relayed.
+
+### Channels
+
+- One libp2p stream per channel on protocol `/libp2p-rtc/channel/1`.
+- The first frame carries the channel label; after that each frame is one message:
+  `u32 big-endian length | payload`, max 16 MiB.
+- Reliable and ordered (a stream). Per-message reliability options from WebRTC
+  (`maxRetransmits`, unordered) are not offered; streams on QUIC don't block each other,
+  which covers the reason those options usually exist.
+
+### Relays and metering
+
+Relay v2's defaults are sized for hole-punch coordination only (2 min, 128 KiB per circuit).
+A node opts in as a relay with `Config::relay = Some(RelayLimits { … })`, which sets:
+
+- bytes and duration per circuit, circuits in total and per peer;
+- the relay only activates once it has a **confirmed external address** (set
+  `Config::external_addrs` on public hosts, or let AutoNAT confirm one).
+
+That is the enforcement half of "metered". The accounting half is phase 4:
+
+- **Receipts.** Every N MiB the relayed peer signs `(relay, circuit id, cumulative bytes)` with
+  its libp2p key. The relay closes the circuit if receipts stop arriving. Cumulative counters
+  make receipts idempotent and replay-safe.
+- **Ledger.** Each node keeps a bilateral credit ledger per peer: bytes relayed for them minus
+  bytes they relayed for us. Relays serve peers in credit order, new identities get a small
+  free allowance. Bilateral only: a global score built from published receipts is open to
+  Sybil peers vouching for each other.
+- **Hook point.** libp2p-relay's rate limiters are a `RateLimiter` trait checked on every
+  reservation/circuit; the ledger plugs in there. Byte counting needs a wrapper around the relay
+  behaviour (circuit bytes aren't exposed), or a fork of `libp2p-relay`.
+
+### Audio (phase 3)
+
+libp2p's QUIC transport doesn't expose datagrams, so there is no unreliable path.
+
+- First: one stream per listener carrying Opus frames with timestamps; the receiver keeps a
+  jitter buffer and drops late frames (spore's PLC conceals them). Separate QUIC streams don't
+  block each other, so file transfer can't stall audio; a lost packet still delays the audio
+  stream itself (~1 RTT).
+- Later: QUIC datagram support in `libp2p-quic` (upstream patch) and a datagram channel type.
+- Radio fan-out through relays (one upload, many listeners) fits the relay model once metering exists.
+
+## Phases
+
+1. **Core (this commit).** Node, direct + relayed dialling, reservations, DCUtR, AutoNAT,
+   channels, relay limits. Tested on localhost.
+2. **Spore backend.** Tauri commands wrapping `Node`, a third backend behind the
+   `RTCPeerConnection` shim (`src/lib/rtc.ts`), `PeerInfo` in the directory contract gains
+   `peer_id`, addrs and relay offer. Keypair persisted in app data.
+3. **Audio** over streams as above.
+4. **Metering**: receipts, ledger, relay selection by credit and RTT.
+5. **Datagrams** upstream.
+
+## Risks and open questions
+
+- rust-libp2p breaks APIs between releases; `libp2p-stream` is still alpha.
+- Relays carry most traffic when hole punching fails (published DCUtR measurements put success
+  around 70%), so relay supply decides whether this works.
+- A second network stack next to the Freenet node: separate port and NAT mappings, separate
+  identity unless the libp2p key is bound to the spore identity in the directory contract.
+- Browsers can't join without libp2p's WebRTC/WebTransport transports, which only reach public
+  nodes; WebRTC stays the fallback for browser peers.
+- Is "metered" reciprocity (assumed here) or payment? Payment changes phase 4.
