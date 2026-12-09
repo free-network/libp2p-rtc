@@ -13,32 +13,40 @@
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
-      packages = forAll (pkgs: rec {
-        # With the Tor fallback transport and onion-only mode (Arti, bundled SQLite).
-        tor = default.overrideAttrs (old: {
-          pname = "libp2p-rtc-tor";
-          buildFeatures = [ "tor" ];
-          checkFeatures = [ "tor" ];
-        });
-        default = pkgs.rustPlatform.buildRustPackage {
-          pname = "libp2p-rtc";
-          version = "0.1.0";
-          src = pkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = pkgs.lib.fileset.unions [
-              ./Cargo.toml
-              ./Cargo.lock
-              ./src
-              ./tests
-            ];
-          };
-          cargoLock.lockFile = ./Cargo.lock;
-          # nixpkgs sets AWS_LC_SYS_USE_SYSTEM=1; rustls (QUIC) links this instead of a vendored build.
-          nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs = [ pkgs.aws-lc ];
-          meta.mainProgram = "rtc-demo";
-        };
-      });
+      packages = forAll (
+        pkgs:
+        let
+          build =
+            pname: features:
+            pkgs.rustPlatform.buildRustPackage {
+              inherit pname;
+              version = "0.1.0";
+              src = pkgs.lib.fileset.toSource {
+                root = ./.;
+                fileset = pkgs.lib.fileset.unions [
+                  ./Cargo.toml
+                  ./Cargo.lock
+                  ./src
+                  ./tests
+                ];
+              };
+              cargoLock.lockFile = ./Cargo.lock;
+              # Features must go in here: buildRustPackage turns them into other attributes,
+              # so overrideAttrs { buildFeatures = …; } has no effect.
+              buildFeatures = features;
+              checkFeatures = features;
+              # nixpkgs sets AWS_LC_SYS_USE_SYSTEM=1; rustls (QUIC) links this instead of a vendored build.
+              nativeBuildInputs = [ pkgs.pkg-config ];
+              buildInputs = [ pkgs.aws-lc ];
+              meta.mainProgram = "rtc-demo";
+            };
+        in
+        {
+          default = build "libp2p-rtc" [ ];
+          # With the Tor fallback transport and onion-only mode (Arti, bundled SQLite).
+          tor = build "libp2p-rtc-tor" [ "tor" ];
+        }
+      );
 
       checks = forAll (pkgs: {
         vm = import ./nix/vm-test.nix {
