@@ -5,6 +5,7 @@
   fetchFromGitLab,
   makeWrapper,
   tor,
+  bash,
 }:
 python3Packages.buildPythonApplication {
   pname = "chutney";
@@ -35,7 +36,8 @@ python3Packages.buildPythonApplication {
   postFixup = ''
     wrapProgram $out/bin/chutney \
       --set-default CHUTNEY_TOR ${lib.getExe' tor "tor"} \
-      --set-default CHUTNEY_TOR_GENCERT ${lib.getExe' tor "tor-gencert"}
+      --set-default CHUTNEY_TOR_GENCERT ${lib.getExe' tor "tor-gencert"} \
+      --prefix PATH : ${lib.makeBinPath [ bash ]} # runs `sh -c kill -0 <pid>` to check on tor
   '';
 
   meta = {
