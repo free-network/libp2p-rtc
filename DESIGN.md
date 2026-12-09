@@ -85,7 +85,8 @@ A node opts in as a relay with `Config::relay = Some(RelayLimits { … })`, whic
 - the relay only activates once it has a **confirmed external address** (set
   `Config::external_addrs` on public hosts, or let AutoNAT confirm one).
 
-That is the enforcement half of "metered". The accounting half is phase 4:
+That is the enforcement half of "metered". The accounting half is phase 4. "Metered" means
+**reciprocity** (bandwidth for bandwidth), not payment:
 
 - **Receipts.** Every N MiB the relayed peer signs `(relay, circuit id, cumulative bytes)` with
   its libp2p key. The relay closes the circuit if receipts stop arriving. Cumulative counters
@@ -94,6 +95,14 @@ That is the enforcement half of "metered". The accounting half is phase 4:
   bytes they relayed for us. Relays serve peers in credit order, new identities get a small
   free allowance. Bilateral only: a global score built from published receipts is open to
   Sybil peers vouching for each other.
+- **Cross-peer credit (later, only if needed).** If "I relayed for A, so B should relay for me"
+  turns out to matter, gossip receipts and compute a peer's credit as the max-flow from us to
+  them over receipt edges (BarterCast-style). Sybils can't mint credit beyond what honest peers
+  actually gave them, and there's no global score to capture.
+- **Rejected: global reputation from ratings** (EigenTrust, PowerTrust). Ratings are
+  unverifiable where receipts are proof; free identities and colluding "power nodes" capture
+  the global score; and it needs a DHT of score managers we don't have.
+- **Relay choice:** relays where we have credit first, then lowest RTT.
 - **Hook point.** libp2p-relay's rate limiters are a `RateLimiter` trait checked on every
   reservation/circuit; the ledger plugs in there. Byte counting needs a wrapper around the relay
   behaviour (circuit bytes aren't exposed), or a fork of `libp2p-relay`.
@@ -163,4 +172,4 @@ libp2p 0.53 / Arti 0.24, so we don't build on it.
   identity unless the libp2p key is bound to the spore identity in the directory contract.
 - Browsers can't join without libp2p's WebRTC/WebTransport transports, which only reach public
   nodes; WebRTC stays the fallback for browser peers.
-- Is "metered" reciprocity (assumed here) or payment? Payment changes phase 4.
+- Decided: "metered" is reciprocity, not payment (no payment channels in phase 4).
