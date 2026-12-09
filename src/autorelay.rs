@@ -20,6 +20,13 @@ pub const BOOTSTRAP_RELAYS: &[&str] =
 
 /// Relays we haven't heard of or reached for this long are forgotten (bootstrap ones never are).
 const FORGET_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Relays we've failed to reach for this long, without a success in between, are forgotten even
+/// while they're still announced (bootstrap ones never are).
+const GIVE_UP_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+/// After a failed dial or reservation a relay is left alone for this long, doubling per further
+/// failure up to `BACKOFF_MAX`.
+const BACKOFF_FIRST: Duration = Duration::from_secs(30);
+const BACKOFF_MAX: Duration = Duration::from_secs(60 * 60);
 /// How many relays to stay connected to, to hear announcements and have reservations ready.
 const STAY_CONNECTED: usize = 3;
 const TICK: Duration = Duration::from_secs(10);
@@ -63,6 +70,35 @@ pub struct KnownRelay {
     pub last_reachable: u64,
     #[serde(default)]
     pub bootstrap: bool,
+    /// Failed dials or reservations since the last successful one; Unix seconds of the latest
+    /// failure and of the first in this run.
+    #[serde(default)]
+    pub failures: u32,
+    #[serde(default)]
+    pub last_failed: u64,
+    #[serde(default)]
+    pub failing_since: u64,
+}
+
+impl KnownRelay {
+    fn failed(&mut self, at: u64) {
+        if self.failures == 0 {
+            self.failing_since = at;
+        }
+        self.failures += 1;
+        self.last_failed = at;
+    }
+
+    fn succeeded(&mut self, at: u64) {
+        self.last_reachable = at;
+        self.failures = 0;
+        self.failing_since = 0;
+    }
+
+    fn backing_off(&self, at: u64) -> bool {
+        let backoff = (BACKOFF_FIRST.as_secs() << (self.failures.saturating_sub(1)).min(16)).min(BACKOFF_MAX.as_secs());
+        self.failures > 0 && at < self.last_failed + backoff
+    }
 }
 
 fn now() -> u64 {
@@ -83,8 +119,11 @@ impl RelayBook {
     }
 
     fn forget_stale(&mut self) {
-        let cutoff = now().saturating_sub(FORGET_AFTER.as_secs());
-        self.relays.retain(|_, r| r.bootstrap || r.last_seen.max(r.last_reachable) >= cutoff);
+        let now = now();
+        let (cutoff, give_up) = (now.saturating_sub(FORGET_AFTER.as_secs()), now.saturating_sub(GIVE_UP_AFTER.as_secs()));
+        self.relays.retain(|_, r| {
+            r.bootstrap || (r.last_seen.max(r.last_reachable) >= cutoff && !(r.failures > 0 && r.failing_since <= give_up))
+        });
     }
 }
 
@@ -171,6 +210,7 @@ impl Manager {
         let connected: HashSet<PeerId> = status.connections.iter().map(|c| c.peer).collect();
         let rtt: HashMap<PeerId, u64> = status.connections.iter().filter_map(|c| Some((c.peer, c.rtt_ms?))).collect();
         let reserved: HashSet<PeerId> = status.reservations.iter().copied().collect();
+        let now = now();
         let candidates = {
             let mut book = lock(&self.node.relay_book);
             book.forget_stale();
@@ -180,19 +220,19 @@ impl Manager {
         // Reserve first: reserving dials the relay itself, and a dial of ours racing it makes the
         // relay client give up on the reservation.
         if !self.reachable && reserved.len() < self.target {
-            let wanted = candidates.iter().filter(|(r, _)| !reserved.contains(r) && self.idle(r));
+            let wanted = candidates.iter().filter(|(r, k)| !reserved.contains(r) && self.idle(r) && !k.backing_off(now));
             for (relay, known) in wanted.take(self.target - reserved.len()).collect::<Vec<_>>() {
                 let known = known.clone();
-                self.attempt(node, *relay, |node, relay| async move { reserve(&node, relay, &known).await });
+                self.attempt(node, *relay, true, |node, relay| async move { reserve(&node, relay, &known).await });
             }
         }
 
         // Stay in touch with a few relays: announcements reach us through them.
         let in_touch = candidates.iter().filter(|(r, _)| connected.contains(r) || !self.idle(r)).count();
-        let unreached = candidates.iter().filter(|(r, _)| !connected.contains(r) && self.idle(r));
+        let unreached = candidates.iter().filter(|(r, k)| !connected.contains(r) && self.idle(r) && !k.backing_off(now));
         for (relay, known) in unreached.take(STAY_CONNECTED.saturating_sub(in_touch)).collect::<Vec<_>>() {
             let addrs = known.addrs.clone();
-            self.attempt(node, *relay, |node, relay| async move { node.dial(relay, addrs).await });
+            self.attempt(node, *relay, true, |node, relay| async move { node.dial(relay, addrs).await });
         }
 
         // Top up credit with the relays we're reserved on.
@@ -200,7 +240,7 @@ impl Manager {
         for relay in reserved.iter().filter(|r| self.idle(r)) {
             let terms = candidates.iter().find(|(r, _)| r == relay).and_then(|(_, k)| Some(k.limits.as_ref()?.terms.clone()));
             if let Some(terms) = terms.filter(|t| ledger.credit_low(relay, t)) {
-                self.attempt(node, *relay, |node, relay| async move { buy(&node, relay, &terms).await });
+                self.attempt(node, *relay, false, |node, relay| async move { buy(&node, relay, &terms).await });
             }
         }
         Ok(())
@@ -210,31 +250,42 @@ impl Manager {
         !lock(&self.busy).contains(relay)
     }
 
-    /// Runs `work` for `relay` in the background, one thing per relay at a time.
-    fn attempt<F, Fut>(&self, node: &Node, relay: PeerId, work: F)
+    /// Runs `work` for `relay` in the background, one thing per relay at a time. With `reach`,
+    /// its outcome tells whether the relay is reachable and usable (a dial or reservation).
+    fn attempt<F, Fut>(&self, node: &Node, relay: PeerId, reach: bool, work: F)
     where
         F: FnOnce(Node, PeerId) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = crate::Result<()>> + Send,
     {
         lock(&self.busy).insert(relay);
-        let (node, busy) = (node.clone(), self.busy.clone());
+        let (node, book, busy) = (node.clone(), node.relay_book.clone(), self.busy.clone());
         tokio::spawn(async move {
-            match tokio::time::timeout(ATTEMPT_TIMEOUT * 2, work(node, relay)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::debug!(%relay, error = %e, "relay attempt failed"),
-                Err(_) => tracing::debug!(%relay, "relay attempt timed out"),
+            let ok = match tokio::time::timeout(ATTEMPT_TIMEOUT * 2, work(node, relay)).await {
+                Ok(Ok(())) => true,
+                Ok(Err(e)) => {
+                    tracing::debug!(%relay, error = %e, "relay attempt failed");
+                    false
+                }
+                Err(_) => {
+                    tracing::debug!(%relay, "relay attempt timed out");
+                    false
+                }
+            };
+            if let Some(known) = lock(&book).relays.get_mut(&relay).filter(|_| reach) {
+                if ok { known.succeeded(now()) } else { known.failed(now()) }
             }
             lock(&busy).remove(&relay);
         });
     }
 }
 
-/// Relays to use, best first: most credit left, then lowest RTT, then most recently reachable.
+/// Relays to use, best first: those not currently failing, then most credit left, then lowest RTT,
+/// then most recently reachable.
 fn rank(book: &RelayBook, ledger: &crate::metering::Ledger, rtt: &HashMap<PeerId, u64>, us: PeerId) -> Vec<(PeerId, KnownRelay)> {
     let mut ranked: Vec<_> = book.relays.iter().filter(|(r, k)| **r != us && !k.addrs.is_empty()).map(|(r, k)| (*r, k.clone())).collect();
     ranked.sort_by_key(|(relay, known)| {
         let credit = known.limits.as_ref().map_or(0, |l| ledger.credit_left(relay, &l.terms));
-        (std::cmp::Reverse(credit), rtt.get(relay).copied().unwrap_or(u64::MAX), std::cmp::Reverse(known.last_reachable))
+        (known.failures > 0, std::cmp::Reverse(credit), rtt.get(relay).copied().unwrap_or(u64::MAX), std::cmp::Reverse(known.last_reachable))
     });
     ranked
 }
@@ -308,6 +359,42 @@ mod tests {
         assert!(book.relays.values().any(|r| r.bootstrap));
         let json = serde_json::to_string(&book).unwrap();
         assert_eq!(serde_json::from_str::<RelayBook>(&json).unwrap().relays.len(), 2);
+    }
+
+    #[test]
+    fn failing_relays_back_off_rank_last_and_are_given_up() {
+        let addr: Multiaddr = "/ip4/1.2.3.4/tcp/1".parse().unwrap();
+        let (t, day) = (now(), GIVE_UP_AFTER.as_secs());
+        let mut flaky = KnownRelay { addrs: vec![addr.clone()], last_seen: t, ..KnownRelay::default() };
+        flaky.failed(t);
+        assert!(flaky.backing_off(t + 29) && !flaky.backing_off(t + 30));
+        flaky.failed(t + 30);
+        assert!(flaky.backing_off(t + 89) && !flaky.backing_off(t + 90));
+        for _ in 0..40 {
+            flaky.failed(t);
+        }
+        assert!(flaky.backing_off(t + BACKOFF_MAX.as_secs() - 1) && !flaky.backing_off(t + BACKOFF_MAX.as_secs()));
+
+        // Failing, even with credit, ranks after a healthy relay.
+        let (failing, healthy) = (PeerId::random(), PeerId::random());
+        let mut book = RelayBook::default();
+        let terms = Terms::default();
+        book.relays.insert(failing, KnownRelay { limits: Some(RelayLimits { terms, ..RelayLimits::default() }), ..flaky.clone() });
+        book.relays.insert(healthy, KnownRelay { addrs: vec![addr.clone()], last_seen: t, ..KnownRelay::default() });
+        let order: Vec<PeerId> = rank(&book, &Ledger::default(), &HashMap::new(), PeerId::random()).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(order, vec![healthy, failing]);
+
+        // Still announced but failing for a day: forgotten, unless it's a bootstrap relay.
+        let (gone, kept) = (PeerId::random(), PeerId::random());
+        let since_yesterday = KnownRelay { failing_since: t - day, ..flaky.clone() };
+        book.relays.insert(gone, since_yesterday.clone());
+        book.relays.insert(kept, KnownRelay { bootstrap: true, ..since_yesterday });
+        book.forget_stale();
+        assert!(!book.relays.contains_key(&gone) && book.relays.contains_key(&kept) && book.relays.contains_key(&failing));
+
+        // A success clears the record.
+        flaky.succeeded(t);
+        assert!(flaky.failures == 0 && !flaky.backing_off(t));
     }
 
     #[test]

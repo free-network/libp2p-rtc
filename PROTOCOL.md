@@ -187,8 +187,10 @@ The node makes the reachability decisions itself:
   resume on the direct one.
 - **Relay list.** `relays.json` in the state dir starts from the built-in bootstrap relays and
   grows from relay announcements. At startup the node connects to a few of them, which is also
-  how it joins the announcement topic. A relay that hasn't announced or been reachable for 7
-  days is dropped; built-in relays are never dropped.
+  how it joins the announcement topic. After a failed dial or reservation a relay is left alone
+  for 30 s, doubling per further failure up to an hour, and ranks after relays that aren't
+  failing. A relay that hasn't announced or been reachable for 7 days, or has failed for a day
+  without a success, is dropped; built-in relays are never dropped.
 - **Discovery**, below.
 
 Bootstrap relays:
@@ -267,7 +269,7 @@ lists them all:
 | `config.json` | settings (see *Configuration*), also written by the admin API |
 | `identity.key` | protobuf-encoded libp2p keypair |
 | `ledger.json` | credit balances (`Ledger`), saved on change and on shutdown |
-| `relays.json` | known relays: addrs, limits, last seen, last reachable |
+| `relays.json` | known relays: addrs, limits, last seen, last reachable, recent failures |
 | `addrs` | with public addresses: dialable addresses, one per line (for relay operators) |
 | `tor/` | Arti state, with `--features tor` |
 
