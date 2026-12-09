@@ -2,9 +2,17 @@
   description = "libp2p-rtc: a WebRTC-like peer link on rust-libp2p";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs.rust-overlay = {
+    url = "github:oxalica/rust-overlay";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+    }:
     let
       systems = [
         "x86_64-linux"
@@ -51,6 +59,9 @@
           default = build "libp2p-rtc" [ ];
           # With the Tor fallback transport and onion-only mode (Arti, bundled SQLite).
           tor = build "libp2p-rtc-tor" [ "tor" ];
+          # Unpacked macOS SDK (a plain fetchurl, no darwin stdenv needed): SDKROOT for
+          # cargo-zigbuild's Apple targets, which link -framework SystemConfiguration etc.
+          macosx-sdk = (import nixpkgs { system = "aarch64-darwin"; }).apple-sdk_26.src;
         }
       );
 
@@ -86,6 +97,24 @@
           PLAYWRIGHT_BROWSERS_PATH = pkgs.playwright-driver.browsers;
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
           PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
+        };
+
+        # Release cross-builds: `nix develop .#cross -c cargo zigbuild --target <triple>`
+        # (see .github/workflows/build.yml).
+        cross = pkgs.mkShell {
+          packages = [
+            ((rust-overlay.lib.mkRustBin { } pkgs).stable.latest.minimal.override {
+              targets = [
+                "x86_64-unknown-linux-gnu"
+                "aarch64-unknown-linux-gnu"
+                "aarch64-apple-darwin"
+                "x86_64-pc-windows-gnu"
+              ];
+            })
+            # zig 0.16's lld rejects aws-lc-sys objects ("undefined symbol: "); 0.15 links them.
+            (pkgs.cargo-zigbuild.override { zig = pkgs.zig_0_15; })
+          ];
+          SDKROOT = self.packages.${pkgs.stdenv.hostPlatform.system}.macosx-sdk;
         };
       });
     };

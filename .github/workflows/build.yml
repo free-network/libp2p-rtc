@@ -1,0 +1,56 @@
+name: Build binary
+
+on:
+  push:
+
+jobs:
+  # Cross-compiles rtc-node with cargo-zigbuild from the flake's `cross` dev shell
+  # (Rust with all four targets, zig, macOS SDK as SDKROOT).
+  zigbuild:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            name: rtc-node-linux-x86_64
+          - target: aarch64-unknown-linux-gnu
+            name: rtc-node-linux-aarch64
+          - target: aarch64-apple-darwin
+            name: rtc-node-macos-aarch64
+          - target: x86_64-pc-windows-gnu
+            name: rtc-node-windows-x86_64.exe
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v30
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+
+      - name: Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: zigbuild-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: zigbuild-${{ matrix.target }}-
+
+      - name: Build
+        run: |
+          nix develop .#cross -c cargo zigbuild --locked --release --bin rtc-node --target ${{ matrix.target }}
+          bin=target/${{ matrix.target }}/release/rtc-node
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          mkdir -p dist && cp "$bin" "dist/${{ matrix.name }}"
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/${{ matrix.name }}
