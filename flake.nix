@@ -77,6 +77,9 @@
           packages = [
             pkgs.clippy
             pkgs.rustfmt
+            # Procfile: `overmind start` runs rtc-node under cargo watch.
+            pkgs.cargo-watch
+            pkgs.overmind
           ];
         };
       });
