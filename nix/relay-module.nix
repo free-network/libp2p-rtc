@@ -48,6 +48,11 @@ in
       default = null;
       description = "How long one circuit may stay open, in seconds.";
     };
+    maxCircuits = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = "Circuits the relay carries at once, across all peers.";
+    };
     freeAllowance = lib.mkOption {
       type = lib.types.nullOr lib.types.ints.unsigned;
       default = null;
@@ -85,6 +90,7 @@ in
           ]
           ++ optionalFlag "max-circuit-bytes" cfg.maxCircuitBytes
           ++ optionalFlag "max-circuit-secs" cfg.maxCircuitSecs
+          ++ optionalFlag "max-circuits" cfg.maxCircuits
           ++ optionalFlag "free-allowance" cfg.freeAllowance
           ++ optionalFlag "pow-bytes-per-hash" cfg.powBytesPerHash
         );
