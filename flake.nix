@@ -114,6 +114,9 @@
             pkgs.cargo-zigbuild
           ];
           SDKROOT = self.packages.${pkgs.stdenv.hostPlatform.system}.macosx-sdk;
+          # Build Arti's liblzma from source: for the native target lzma-sys would otherwise link
+          # the CI runner's system liblzma, which needs a newer glibc than zig links against.
+          LZMA_API_STATIC = "1";
           # Rust's std links -lsynchronization (WaitOnAddress) on windows-gnu; zig's mingw only has
           # the api-ms-win-core-synch-l1-2-0 apiset, so build that import library under the name.
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = "-L ${
