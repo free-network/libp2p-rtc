@@ -1,0 +1,323 @@
+//! Automatic relay use: a book of known relays (bootstrap list + announcements), staying in
+//! touch with a few of them, holding reservations while we aren't publicly reachable, and buying
+//! credit with proof-of-work when it runs low. See PROTOCOL.md, "Node behaviour".
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use libp2p::multiaddr::Protocol;
+use libp2p::{Multiaddr, PeerId};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use crate::{lock, Event, Node, RelayLimits, Shared, WeakNode};
+
+/// Relays the node starts from: the free-network public relay (freenet-prod-mkg). Its identity is
+/// persistent, so the address is stable. Kept in every [`RelayBook`] for good.
+pub const BOOTSTRAP_RELAYS: &[&str] =
+    &["/ip4/65.21.82.174/udp/4001/quic-v1/p2p/12D3KooWSmjaPQihdewZJfqxdDP2GMBmgSZrWw3SVwX2yKdy7USt"];
+
+/// Relays we haven't heard of or reached for this long are forgotten (bootstrap ones never are).
+const FORGET_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// How many relays to stay connected to, to hear announcements and have reservations ready.
+const STAY_CONNECTED: usize = 3;
+const TICK: Duration = Duration::from_secs(10);
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Settings for [`crate::Config::auto_relay`].
+#[derive(Debug, Clone)]
+pub struct AutoRelay {
+    /// Relay addresses to start from, each ending in `/p2p/<relay id>`.
+    pub bootstrap: Vec<Multiaddr>,
+    /// Relays from a previous run (see [`Node::relay_book`]); persist it to keep them.
+    pub book: RelayBook,
+    /// Reservations to hold while we aren't publicly reachable.
+    pub reservations: usize,
+}
+
+impl Default for AutoRelay {
+    fn default() -> Self {
+        Self {
+            bootstrap: BOOTSTRAP_RELAYS.iter().map(|a| a.parse().expect("valid bootstrap address")).collect(),
+            book: RelayBook::default(),
+            reservations: 2,
+        }
+    }
+}
+
+/// Relays we know of.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RelayBook {
+    pub relays: HashMap<PeerId, KnownRelay>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KnownRelay {
+    /// Dialable addresses, each ending in `/p2p/<relay id>`.
+    pub addrs: Vec<Multiaddr>,
+    /// From its latest announcement.
+    pub limits: Option<RelayLimits>,
+    /// Unix seconds of its latest announcement, and of our latest connection to it.
+    pub last_seen: u64,
+    pub last_reachable: u64,
+    #[serde(default)]
+    pub bootstrap: bool,
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl RelayBook {
+    fn add_bootstrap(&mut self, addr: &Multiaddr) {
+        let Some(Protocol::P2p(relay)) = addr.iter().last() else {
+            tracing::warn!(%addr, "ignoring a bootstrap relay without /p2p/<id>");
+            return;
+        };
+        let entry = self.relays.entry(relay).or_default();
+        entry.bootstrap = true;
+        if !entry.addrs.contains(addr) {
+            entry.addrs.push(addr.clone());
+        }
+    }
+
+    fn forget_stale(&mut self) {
+        let cutoff = now().saturating_sub(FORGET_AFTER.as_secs());
+        self.relays.retain(|_, r| r.bootstrap || r.last_seen.max(r.last_reachable) >= cutoff);
+    }
+}
+
+impl Node {
+    /// The relays this node knows, to persist and pass back in [`AutoRelay::book`] next run.
+    /// Empty without [`crate::Config::auto_relay`].
+    pub fn relay_book(&self) -> RelayBook {
+        lock(&self.relay_book).clone()
+    }
+}
+
+/// Runs the manager between the event loop and the app: it watches every event, then forwards it.
+pub(crate) fn spawn(
+    node: WeakNode,
+    config: AutoRelay,
+    events: mpsc::UnboundedReceiver<Event>,
+    app: mpsc::UnboundedSender<Event>,
+) {
+    {
+        let mut book = lock(&node.relay_book);
+        *book = config.book;
+        for addr in &config.bootstrap {
+            book.add_bootstrap(addr);
+        }
+    }
+    let manager =
+        Manager { node, target: config.reservations, reachable: false, busy: Arc::default() };
+    tokio::spawn(manager.run(events, app));
+}
+
+struct Manager {
+    node: WeakNode,
+    target: usize,
+    /// An external address is confirmed: peers can dial us without a relay.
+    reachable: bool,
+    /// Relays with a dial, reservation or purchase in flight.
+    busy: Shared<HashSet<PeerId>>,
+}
+
+impl Manager {
+    async fn run(mut self, mut events: mpsc::UnboundedReceiver<Event>, app: mpsc::UnboundedSender<Event>) {
+        let mut tick = tokio::time::interval(TICK);
+        loop {
+            tokio::select! {
+                event = events.recv() => match event {
+                    Some(event) => {
+                        self.observe(&event);
+                        let _ = app.send(event); // the app may not want events
+                    }
+                    None => return, // the node shut down
+                },
+                _ = tick.tick() => {
+                    let Some(node) = self.node.upgrade() else { return };
+                    if let Err(e) = self.maintain(&node).await {
+                        tracing::debug!(error = %e, "relay upkeep failed");
+                    }
+                }
+            }
+        }
+    }
+
+    fn observe(&mut self, event: &Event) {
+        let mut book = lock(&self.node.relay_book);
+        match event {
+            Event::RelayAnnounced(announced) => {
+                let entry = book.relays.entry(announced.relay).or_default();
+                entry.addrs.clone_from(&announced.addrs);
+                entry.limits = Some(announced.limits.clone());
+                entry.last_seen = now();
+            }
+            Event::Connected { peer, .. } | Event::Reserved { relay: peer, .. } => {
+                if let Some(entry) = book.relays.get_mut(peer) {
+                    entry.last_reachable = now();
+                }
+            }
+            Event::ExternalAddrConfirmed { .. } => self.reachable = true,
+            _ => {}
+        }
+    }
+
+    async fn maintain(&mut self, node: &Node) -> crate::Result<()> {
+        let status = node.status().await?;
+        let connected: HashSet<PeerId> = status.connections.iter().map(|c| c.peer).collect();
+        let rtt: HashMap<PeerId, u64> = status.connections.iter().filter_map(|c| Some((c.peer, c.rtt_ms?))).collect();
+        let reserved: HashSet<PeerId> = status.reservations.iter().copied().collect();
+        let candidates = {
+            let mut book = lock(&self.node.relay_book);
+            book.forget_stale();
+            let ledger = lock(&self.node.ledger);
+            rank(&book, &ledger, &rtt, node.peer_id())
+        };
+        // Reserve first: reserving dials the relay itself, and a dial of ours racing it makes the
+        // relay client give up on the reservation.
+        if !self.reachable && reserved.len() < self.target {
+            let wanted = candidates.iter().filter(|(r, _)| !reserved.contains(r) && self.idle(r));
+            for (relay, known) in wanted.take(self.target - reserved.len()).collect::<Vec<_>>() {
+                let known = known.clone();
+                self.attempt(node, *relay, |node, relay| async move { reserve(&node, relay, &known).await });
+            }
+        }
+
+        // Stay in touch with a few relays: announcements reach us through them.
+        let in_touch = candidates.iter().filter(|(r, _)| connected.contains(r) || !self.idle(r)).count();
+        let unreached = candidates.iter().filter(|(r, _)| !connected.contains(r) && self.idle(r));
+        for (relay, known) in unreached.take(STAY_CONNECTED.saturating_sub(in_touch)).collect::<Vec<_>>() {
+            let addrs = known.addrs.clone();
+            self.attempt(node, *relay, |node, relay| async move { node.dial(relay, addrs).await });
+        }
+
+        // Top up credit with the relays we're reserved on.
+        let ledger = lock(&self.node.ledger).clone();
+        for relay in reserved.iter().filter(|r| self.idle(r)) {
+            let terms = candidates.iter().find(|(r, _)| r == relay).and_then(|(_, k)| Some(k.limits.as_ref()?.terms.clone()));
+            if let Some(terms) = terms.filter(|t| ledger.credit_low(relay, t)) {
+                self.attempt(node, *relay, |node, relay| async move { buy(&node, relay, &terms).await });
+            }
+        }
+        Ok(())
+    }
+
+    fn idle(&self, relay: &PeerId) -> bool {
+        !lock(&self.busy).contains(relay)
+    }
+
+    /// Runs `work` for `relay` in the background, one thing per relay at a time.
+    fn attempt<F, Fut>(&self, node: &Node, relay: PeerId, work: F)
+    where
+        F: FnOnce(Node, PeerId) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = crate::Result<()>> + Send,
+    {
+        lock(&self.busy).insert(relay);
+        let (node, busy) = (node.clone(), self.busy.clone());
+        tokio::spawn(async move {
+            match tokio::time::timeout(ATTEMPT_TIMEOUT * 2, work(node, relay)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::debug!(%relay, error = %e, "relay attempt failed"),
+                Err(_) => tracing::debug!(%relay, "relay attempt timed out"),
+            }
+            lock(&busy).remove(&relay);
+        });
+    }
+}
+
+/// Relays to use, best first: most credit left, then lowest RTT, then most recently reachable.
+fn rank(book: &RelayBook, ledger: &crate::metering::Ledger, rtt: &HashMap<PeerId, u64>, us: PeerId) -> Vec<(PeerId, KnownRelay)> {
+    let mut ranked: Vec<_> = book.relays.iter().filter(|(r, k)| **r != us && !k.addrs.is_empty()).map(|(r, k)| (*r, k.clone())).collect();
+    ranked.sort_by_key(|(relay, known)| {
+        let credit = known.limits.as_ref().map_or(0, |l| ledger.credit_left(relay, &l.terms));
+        (std::cmp::Reverse(credit), rtt.get(relay).copied().unwrap_or(u64::MAX), std::cmp::Reverse(known.last_reachable))
+    });
+    ranked
+}
+
+/// Reserves on `relay`, trying its addresses in turn. If it refuses and charges, we may owe it:
+/// pay with proof-of-work and try once more.
+async fn reserve(node: &Node, relay: PeerId, known: &KnownRelay) -> crate::Result<()> {
+    let try_all = || async {
+        let mut last = crate::Error::Reservation("no addresses".into());
+        for addr in &known.addrs {
+            match tokio::time::timeout(ATTEMPT_TIMEOUT, node.reserve(addr.clone())).await {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(e)) => last = e,
+                Err(_) => last = crate::Error::Reservation(format!("{addr} timed out")),
+            }
+        }
+        Err(last)
+    };
+    match (try_all().await, &known.limits) {
+        (Ok(()), _) => Ok(()),
+        (Err(e), Some(limits)) if node.status().await?.connections.iter().any(|c| c.peer == relay) => {
+            tracing::info!(%relay, error = %e, "relay refused a reservation; paying with proof-of-work");
+            buy(node, relay, &limits.terms).await?;
+            try_all().await
+        }
+        (Err(e), _) => Err(e),
+    }
+}
+
+/// Buys a free allowance's worth of credit, within what one challenge may buy.
+async fn buy(node: &Node, relay: PeerId, terms: &crate::metering::Terms) -> crate::Result<()> {
+    let bytes = terms.free_allowance.max(1024 * 1024).min(terms.max_pow_bytes);
+    let granted = node.buy_credit(relay, bytes).await?;
+    tracing::info!(%relay, granted, "bought relay credit with proof-of-work");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metering::{Ledger, Terms};
+
+    #[test]
+    fn ranks_by_credit_then_rtt_and_skips_us() {
+        let (rich, fast, slow, us) = (PeerId::random(), PeerId::random(), PeerId::random(), PeerId::random());
+        let addr: Multiaddr = "/ip4/1.2.3.4/tcp/1".parse().unwrap();
+        let known = |terms: Option<Terms>| KnownRelay {
+            addrs: vec![addr.clone()],
+            limits: terms.map(|terms| RelayLimits { terms, ..RelayLimits::default() }),
+            ..KnownRelay::default()
+        };
+        let mut book = RelayBook::default();
+        book.relays.insert(slow, known(None));
+        book.relays.insert(fast, known(None));
+        book.relays.insert(rich, known(Some(Terms::default())));
+        book.relays.insert(us, known(None));
+        book.relays.insert(PeerId::random(), KnownRelay::default()); // no addresses
+        let rtt = HashMap::from([(fast, 5), (slow, 50)]);
+        let order: Vec<PeerId> = rank(&book, &Ledger::default(), &rtt, us).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(order, vec![rich, fast, slow]);
+    }
+
+    #[test]
+    fn bootstrap_relays_are_never_forgotten() {
+        let mut book = RelayBook::default();
+        book.add_bootstrap(&BOOTSTRAP_RELAYS[0].parse().unwrap());
+        book.relays.insert(PeerId::random(), KnownRelay { addrs: vec!["/ip4/1.2.3.4/tcp/1".parse().unwrap()], ..KnownRelay::default() });
+        book.relays.insert(PeerId::random(), KnownRelay { last_seen: now(), ..KnownRelay::default() });
+        book.forget_stale();
+        assert_eq!(book.relays.len(), 2);
+        assert!(book.relays.values().any(|r| r.bootstrap));
+        let json = serde_json::to_string(&book).unwrap();
+        assert_eq!(serde_json::from_str::<RelayBook>(&json).unwrap().relays.len(), 2);
+    }
+
+    #[test]
+    fn credit_runs_low_after_three_quarters_of_the_allowance() {
+        let relay = PeerId::random();
+        let terms = Terms { free_allowance: 100, ..Terms::default() };
+        let mut ledger = Ledger::default();
+        assert!(!ledger.credit_low(&relay, &terms));
+        ledger.record_issued(&crate::metering::Receipt { relay, payer: PeerId::random(), epoch: 1, bytes: 80 });
+        assert!(ledger.credit_low(&relay, &terms));
+        ledger.record_paid(relay, 100);
+        assert!(!ledger.credit_low(&relay, &terms));
+    }
+}

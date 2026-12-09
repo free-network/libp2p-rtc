@@ -17,6 +17,8 @@ use libp2p::StreamProtocol;
 use tokio::sync::{mpsc, oneshot};
 
 mod announce;
+mod autorelay;
+pub use autorelay::{AutoRelay, KnownRelay, RelayBook, BOOTSTRAP_RELAYS};
 mod channel;
 pub use channel::{
     Channel, ChannelReader, ChannelState, ChannelWriter, CloseReason, IncomingChannels, IncomingStreams, RawStream,
@@ -115,6 +117,9 @@ pub struct Config {
     pub hole_punching: bool,
     /// Credit balances from a previous run (see [`Node::ledger`]); persist it to keep them.
     pub ledger: Ledger,
+    /// `Some` lets the node pick relays, reserve on them while it isn't publicly reachable, and
+    /// pay them with proof-of-work, instead of the app calling `reserve` and `buy_credit`.
+    pub auto_relay: Option<AutoRelay>,
     /// Host an onion service and dial `/onion3` addresses over Tor, as the last resort.
     #[cfg(feature = "tor")]
     pub onion: Option<OnionConfig>,
@@ -138,6 +143,7 @@ impl Config {
             dns: true,
             hole_punching: true,
             ledger: Ledger::default(),
+            auto_relay: None,
             #[cfg(feature = "tor")]
             onion: None,
             #[cfg(feature = "tor")]
@@ -214,7 +220,8 @@ struct Behaviour {
 enum Command {
     Dial { peer: PeerId, addrs: Vec<Multiaddr>, reply: oneshot::Sender<Result<()>> },
     Reserve { relay_addr: Multiaddr, relay: PeerId, reply: oneshot::Sender<Result<Multiaddr>> },
-    ListenAddrs { reply: oneshot::Sender<Vec<Multiaddr>> },
+    /// Listen addresses and confirmed external ones, with `/p2p/<our id>`.
+    ListenAddrs { reply: oneshot::Sender<(Vec<Multiaddr>, Vec<Multiaddr>)> },
     Status { reply: oneshot::Sender<(Vec<ConnectionInfo>, Vec<PeerId>, Vec<AnnouncedRelay>)> },
     AddExternalAddr(Multiaddr),
     /// Resolves once `peer` has answered identify (immediately if it already has).
@@ -275,6 +282,8 @@ pub struct ConnectionInfo {
     /// The peer's address as seen from here.
     pub addr: Multiaddr,
     pub kind: ConnectionKind,
+    /// Round-trip time from the latest ping, in milliseconds.
+    pub rtt_ms: Option<u64>,
 }
 
 /// A snapshot of the node, e.g. for drawing its connections.
@@ -301,6 +310,7 @@ pub struct Node {
     meter: Shared<Meter>,
     protocols: Shared<channel::Protocols>,
     resumable: Shared<channel::Resumable>,
+    relay_book: Shared<RelayBook>,
 }
 
 /// A [`Node`] that doesn't keep the node running, for background tasks.
@@ -313,6 +323,7 @@ struct WeakNode {
     meter: Shared<Meter>,
     protocols: Shared<channel::Protocols>,
     resumable: Shared<channel::Resumable>,
+    relay_book: Shared<RelayBook>,
 }
 
 impl WeakNode {
@@ -325,6 +336,7 @@ impl WeakNode {
             meter: self.meter.clone(),
             protocols: self.protocols.clone(),
             resumable: self.resumable.clone(),
+            relay_book: self.relay_book.clone(),
         })
     }
 }
@@ -388,7 +400,15 @@ impl Node {
         let resumable: Shared<channel::Resumable> = Arc::default();
         let closed = lock(&resumable).closed.clone();
         tokio::spawn(EventLoop::new(swarm, command_rx, events, metering, config.relay.clone(), closed).run());
-        let node = Node { peer_id, commands, streams, ledger, meter, protocols: Arc::default(), resumable };
+        let node = Node { peer_id, commands, streams, ledger, meter, protocols: Arc::default(), resumable, relay_book: Arc::default() };
+        let event_rx = match config.auto_relay {
+            Some(auto_relay) => {
+                let (app, app_rx) = mpsc::unbounded_channel();
+                autorelay::spawn(node.downgrade(), auto_relay, event_rx, app);
+                app_rx
+            }
+            None => event_rx,
+        };
         Ok((node, event_rx))
     }
 
@@ -401,6 +421,7 @@ impl Node {
             meter: self.meter.clone(),
             protocols: self.protocols.clone(),
             resumable: self.resumable.clone(),
+            relay_book: self.relay_book.clone(),
         }
     }
 
@@ -412,7 +433,21 @@ impl Node {
     pub async fn listen_addrs(&self) -> Result<Vec<Multiaddr>> {
         let (reply, rx) = oneshot::channel();
         self.command(Command::ListenAddrs { reply }).await?;
-        rx.await.map_err(|_| Error::Shutdown)
+        Ok(rx.await.map_err(|_| Error::Shutdown)?.0)
+    }
+
+    /// Everything to publish so peers can dial us: listen addresses (relay circuits and onion
+    /// included) and confirmed external addresses, each ending in `/p2p/<our id>`.
+    pub async fn addresses(&self) -> Result<Vec<Multiaddr>> {
+        let (reply, rx) = oneshot::channel();
+        self.command(Command::ListenAddrs { reply }).await?;
+        let (mut addrs, external) = rx.await.map_err(|_| Error::Shutdown)?;
+        for addr in external {
+            if !addrs.contains(&addr) {
+                addrs.push(addr);
+            }
+        }
+        Ok(addrs)
     }
 
     /// Declares `addr` publicly reachable, e.g. after the app learned it from a port mapping.
@@ -518,7 +553,10 @@ impl Node {
             .await
             .map_err(|e| Error::Metering(format!("proof-of-work task: {e}")))?;
         match self.metering(relay, metering::Request::Solution { nonce, counter }).await? {
-            metering::Response::Credited { bytes } => Ok(bytes),
+            metering::Response::Credited { bytes } => {
+                lock(&self.ledger).record_paid(relay, bytes);
+                Ok(bytes)
+            }
             other => Err(Error::Metering(format!("solution not accepted: {other:?}"))),
         }
     }
@@ -911,8 +949,14 @@ impl EventLoop {
             }
             Command::ListenAddrs { reply } => {
                 let id = *self.swarm.local_peer_id();
-                let addrs = self.swarm.listeners().map(|a| a.clone().with(Protocol::P2p(id))).collect();
-                let _ = reply.send(addrs);
+                // Relay circuit listen addresses already end in our id.
+                let with_id = |a: &Multiaddr| match a.iter().last() {
+                    Some(Protocol::P2p(p)) if p == id => a.clone(),
+                    _ => a.clone().with(Protocol::P2p(id)),
+                };
+                let listen = self.swarm.listeners().map(with_id).collect();
+                let external = self.swarm.external_addresses().map(with_id).collect();
+                let _ = reply.send((listen, external));
             }
         }
     }
@@ -937,7 +981,7 @@ impl EventLoop {
                     None if is_onion(&addr) => ConnectionKind::Tor,
                     None => ConnectionKind::Direct,
                 };
-                self.connections.insert(connection_id, ConnectionInfo { peer: peer_id, addr: addr.clone(), kind });
+                self.connections.insert(connection_id, ConnectionInfo { peer: peer_id, addr: addr.clone(), kind, rtt_ms: None });
                 self.update_route(peer_id, num_established.get());
                 if num_established.get() == 1 {
                     // Exchange floodsub subscriptions with every peer we're connected to.
@@ -1031,6 +1075,11 @@ impl EventLoop {
                 self.announce()
             }
             BehaviourEvent::RelayServer(event) => tracing::debug!(?event, "relay server"),
+            BehaviourEvent::Ping(ping::Event { connection, result: Ok(rtt), .. }) => {
+                if let Some(info) = self.connections.get_mut(&connection) {
+                    info.rtt_ms = Some(rtt.as_millis() as u64);
+                }
+            }
             _ => {}
         }
     }

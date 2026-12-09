@@ -78,7 +78,12 @@ key: its dialable addresses and its `RelayLimits` (circuit size/duration/count, 
 credit terms). Floodsub messages aren't authenticated, so the signature is what counts; the
 signed timestamp expires after 5 min, so replaying an old one can't keep a dead relay listed.
 Apps get `Event::RelayAnnounced` when a relay is new or changes, and `Status::relays`; picking one
-to `reserve` on is up to them.
+to `reserve` on is up to them, unless they set `Config::auto_relay`. Then the node keeps a
+`RelayBook`, seeded with `BOOTSTRAP_RELAYS` and filled from announcements, which apps persist like
+the ledger. With it, the node stays connected to 3 relays. While no external address is
+confirmed, it reserves on the best ones: most credit left, then lowest RTT. It buys credit with
+proof-of-work when less than a quarter of a relay's allowance is left, or when a relay refuses
+it.
 
 rust-libp2p's floodsub only talks to peers in its "partial view" and redials them whenever their
 connection closes. We add every connected peer to the view and drop floodsub's dials, so it never

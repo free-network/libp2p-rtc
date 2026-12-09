@@ -1,0 +1,50 @@
+//! The node picks relays and reserves on them without the app asking.
+
+use std::time::Duration;
+
+use libp2p_rtc::{AutoRelay, Config, Event, Keypair, Multiaddr, Node, RelayLimits};
+use tokio::time::timeout;
+
+const T: Duration = Duration::from_secs(30);
+
+fn config() -> Config {
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
+    let mut config = Config::new(Keypair::generate_ed25519());
+    config.dns = false;
+    config.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+    config
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reserves_on_a_bootstrap_relay_and_learns_its_limits() {
+    let limits = RelayLimits { max_circuits: 99, ..RelayLimits::default() };
+    let mut relay_config = config();
+    relay_config.relay = Some(limits.clone());
+    let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
+    let relay_addr: Multiaddr = relay.listen_addrs().await.unwrap().remove(0);
+    relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
+
+    let mut b_config = config();
+    b_config.auto_relay = Some(AutoRelay { bootstrap: vec![relay_addr], reservations: 1, ..AutoRelay::default() });
+    let (b, mut b_events) = Node::start(b_config).await.unwrap();
+    loop {
+        match timeout(T, b_events.recv()).await.expect("never reserved").unwrap() {
+            Event::Reserved { relay: r, .. } if r == relay.peer_id() => break,
+            _ => {}
+        }
+    }
+    let circuit = format!("/p2p/{}/p2p-circuit/p2p/{}", relay.peer_id(), b.peer_id());
+    let addrs = b.addresses().await.unwrap();
+    assert!(addrs.iter().any(|a| a.to_string().ends_with(&circuit)), "circuit address published: {addrs:?}");
+
+    // The relay announces itself to newcomers; the book keeps its limits.
+    timeout(T, async {
+        while b.relay_book().relays.get(&relay.peer_id()).and_then(|r| r.limits.clone()) != Some(limits.clone()) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("relay limits never reached the book");
+    let known = &b.relay_book().relays[&relay.peer_id()];
+    assert!(known.bootstrap && known.last_reachable > 0);
+}

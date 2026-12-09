@@ -161,13 +161,16 @@ pub struct Account {
     pub relayed_for_us: HashMap<u64, u64>,
     /// Credit they bought from us with proof-of-work.
     pub pow_credit: u64,
+    /// Credit we bought from them with proof-of-work.
+    #[serde(default)]
+    pub pow_paid: u64,
 }
 
 impl Account {
     /// Positive: they've given us more than we've given them.
     pub fn balance(&self) -> i128 {
         let given: u64 = self.relayed_for_us.values().sum::<u64>().saturating_add(self.pow_credit);
-        let taken: u64 = self.relayed_for_them.values().sum();
+        let taken: u64 = self.relayed_for_them.values().sum::<u64>().saturating_add(self.pow_paid);
         i128::from(given) - i128::from(taken)
     }
 }
@@ -225,6 +228,22 @@ impl Ledger {
         }
         self.challenges.insert(nonce, (challenge.clone(), now.checked_add(terms.challenge_ttl)));
         Ok(challenge)
+    }
+
+    /// Records credit we bought from `relay` with proof-of-work.
+    pub fn record_paid(&mut self, relay: PeerId, bytes: u64) {
+        self.accounts.entry(relay).or_default().pow_paid += bytes;
+    }
+
+    /// Whether our credit with a relay offering `terms` has run low: we've used more than three
+    /// quarters of what its free allowance plus our payments cover.
+    pub fn credit_low(&self, relay: &PeerId, terms: &Terms) -> bool {
+        self.credit_left(relay, terms) < i128::from(terms.free_allowance / 4)
+    }
+
+    /// Our remaining credit with a relay offering `terms`, as far as our receipts tell.
+    pub fn credit_left(&self, relay: &PeerId, terms: &Terms) -> i128 {
+        i128::from(terms.free_allowance) - self.balance(relay)
     }
 
     /// Checks a solution and credits the payer. Each challenge pays out once.
