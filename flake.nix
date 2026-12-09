@@ -54,6 +54,16 @@
         }
       );
 
+      # services.libp2p-rtc-relay (nix/relay-module.nix), defaulting to this flake's package.
+      nixosModules.relay =
+        { lib, pkgs, ... }:
+        {
+          imports = [ ./nix/relay-module.nix ];
+          services.libp2p-rtc-relay.package =
+            lib.mkDefault
+              self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+        };
+
       checks = forAll (pkgs: {
         vm = import ./nix/vm-test.nix {
           inherit pkgs;

@@ -1,8 +1,8 @@
 //! Demo and test driver for libp2p-rtc, with a minimal signalling server.
 //!
 //!   rtc-demo signal --listen 0.0.0.0:7000
-//!   rtc-demo relay  --signal HOST:7000 --port 4001 --external 1.2.3.4 [--max-circuit-bytes N]
-//!   rtc-demo serve  --signal HOST:7000 --name bob [--relay]
+//!   rtc-demo serve  --signal HOST:7000 --name bob [--relay]   (relay address published as "relay";
+//!                                                             run one with rtc-relay)
 //!   rtc-demo send   --signal HOST:7000 --to bob --bytes N [--expect direct|relayed|tor|fail]
 //!
 //! With `--features tor`, `serve` and `send` also take `--onion-dir DIR` (host an onion service
@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use libp2p::multiaddr::Protocol;
-use libp2p_rtc::{Config, Event, Keypair, Multiaddr, Node, PeerId, RelayLimits};
+use libp2p_rtc::{Config, Event, Keypair, Multiaddr, Node, PeerId};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{timeout, Instant};
@@ -29,13 +29,12 @@ type Fail = Box<dyn std::error::Error>;
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((command, rest)) = args.split_first() else {
-        eprintln!("usage: rtc-demo signal|relay|serve|send [--flag value]...");
+        eprintln!("usage: rtc-demo signal|serve|send [--flag value]...");
         return ExitCode::from(2);
     };
     let flags = parse_flags(rest);
     let result = match command.as_str() {
         "signal" => signal_server(&flags).await,
-        "relay" => relay(&flags).await,
         "serve" => serve(&flags).await,
         "send" => send(&flags).await,
         other => Err(format!("unknown command {other}").into()),
@@ -180,27 +179,6 @@ fn node_config(flags: &HashMap<String, String>, name: &str) -> Result<Config, Fa
             Err("built without Tor support; rebuild with --features tor".into())
         }
     }
-}
-
-async fn relay(flags: &HashMap<String, String>) -> Result<(), Fail> {
-    let signal = flag(flags, "signal")?;
-    let port: u16 = flag(flags, "port")?.parse()?;
-    let external = flag(flags, "external")?;
-    let mut limits = RelayLimits::default();
-    if let Some(bytes) = flags.get("max-circuit-bytes") {
-        limits.max_circuit_bytes = bytes.parse()?;
-    }
-    let mut config = Config::new(Keypair::generate_ed25519());
-    config.listen = vec![format!("/ip4/0.0.0.0/udp/{port}/quic-v1").parse()?, format!("/ip4/0.0.0.0/tcp/{port}").parse()?];
-    let quic: Multiaddr = format!("/ip4/{external}/udp/{port}/quic-v1").parse()?;
-    config.external_addrs = vec![quic.clone(), format!("/ip4/{external}/tcp/{port}").parse()?];
-    config.relay = Some(limits.clone());
-    let (node, events, _incoming) = Node::start(config).await?;
-    log_events(events, "relay");
-    // QUIC: dialling out from the listening UDP socket keeps NAT mappings that DCUtR can reuse.
-    signal_put(signal, "relay", &[quic.with(Protocol::P2p(node.peer_id()))]).await?;
-    println!("relay: {} up, max {} bytes per circuit", node.peer_id(), limits.max_circuit_bytes);
-    std::future::pending().await
 }
 
 async fn serve(flags: &HashMap<String, String>) -> Result<(), Fail> {

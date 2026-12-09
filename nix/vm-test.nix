@@ -1,7 +1,7 @@
 # End-to-end scenarios over real NATs.
 #
 #                 "internet" vlan 1, 198.51.100.0/24
-#   relay .10 (signal server, relay with a 4 MiB circuit quota, public peer)
+#   relay .10 (signal server, rtc-relay via the NixOS module with a 4 MiB circuit quota, public peer)
 #      │
 #   ┌──┴───────────────┬───────────────────┐
 #   routerA .1 (cone)  routerB .2 (cone)   routerC .3 (symmetric)
@@ -133,8 +133,17 @@ pkgs.testers.runNixOSTest {
         };
       in
       {
-        imports = [ common ];
+        imports = [
+          common
+          ./relay-module.nix
+        ];
         virtualisation.vlans = [ 1 ];
+        services.libp2p-rtc-relay = {
+          enable = true;
+          inherit package;
+          externalAddress = relayIp;
+          maxCircuitBytes = quota;
+        };
         networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
           {
             address = relayIp;
@@ -165,9 +174,6 @@ pkgs.testers.runNixOSTest {
           };
         };
         systemd.services.rtc-signal = service [ ] "signal --listen 0.0.0.0:7000";
-        systemd.services.rtc-relay =
-          service [ "rtc-signal.service" ]
-            "relay --signal ${signal} --port 4001 --external ${relayIp} --max-circuit-bytes ${toString quota}";
         systemd.services.rtc-public = service [
           "rtc-signal.service"
         ] "serve --signal ${signal} --name public";
@@ -209,7 +215,12 @@ pkgs.testers.runNixOSTest {
 
     start_all()
     relay.wait_for_unit("rtc-public.service")
-    relay.wait_until_succeeds("journalctl -u rtc-relay | grep -q 'relay: .* up'")
+    # The relay module writes its dialable addresses (QUIC first); publish that one as "relay".
+    relay.wait_until_succeeds("test -s /var/lib/libp2p-rtc-relay/addrs")
+    relay.wait_for_unit("rtc-signal.service")
+    relay.wait_until_succeeds(
+        "exec 3<>/dev/tcp/127.0.0.1/7000; echo \"PUT relay $(head -1 /var/lib/libp2p-rtc-relay/addrs)\" >&3; head -1 <&3 | grep -q OK"
+    )
     relay.wait_until_succeeds("journalctl -u rtc-public | grep -q 'published as public'")
 
     with subtest("NAT sanity: clients reach out, nothing reaches in"):
