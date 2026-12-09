@@ -54,3 +54,37 @@ jobs:
         with:
           name: ${{ matrix.name }}
           path: dist/${{ matrix.name }}
+
+  # Rolling release: every push to the default branch moves the `nightly` tag to that commit and
+  # replaces the release's binaries.
+  nightly:
+    needs: zigbuild
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: nightly-release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A newer push may have finished first; don't move the tag back to an older commit.
+          head=$(git ls-remote origin "refs/heads/$GITHUB_REF_NAME" | cut -f1)
+          if [ "$head" != "$GITHUB_SHA" ]; then echo "skipping: $GITHUB_REF_NAME is at $head"; exit 0; fi
+          git tag -f nightly
+          git push -f origin refs/tags/nightly
+          notes="Rolling build of $GITHUB_SHA."
+          gh release view nightly >/dev/null 2>&1 \
+            || gh release create nightly --prerelease --title Nightly --notes "$notes"
+          gh release edit nightly --prerelease --notes "$notes"
+          gh release upload nightly dist/* --clobber
