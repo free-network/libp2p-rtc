@@ -15,7 +15,13 @@ nix flake check                   # NixOS VM test: real cone/symmetric NATs, rel
                                   # and a private Tor network (chutney)
 ```
 
-`rtc-demo` (`src/bin/rtc-demo.rs`) runs a tiny signalling server, a relay, and echo peers.
+`rtc-node` is the library as a standalone node that apps drive over a WebSocket
+([PROTOCOL.md](PROTOCOL.md)). Apps open channels to peers by id; the node finds them (floodsub +
+DHT), picks relays and keeps channels running. `--is-relay` makes it a public relay (NixOS module:
+`nixosModules.relay`). Its admin API and a live connection graph are on the same port:
+`http://127.0.0.1:7700/admin/graph`. For development, `overmind start` runs it under `cargo watch`.
+
+`rtc-demo` (`src/bin/rtc-demo.rs`) runs a tiny signalling server and echo peers for the NixOS VM test.
 
 ## License
 
