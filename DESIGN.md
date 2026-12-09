@@ -93,6 +93,18 @@ undoes idle timeouts or the relay hang-up after hole punching.
   (`maxRetransmits`, unordered) are not offered; streams on QUIC don't block each other,
   which covers the reason those options usually exist.
 
+Planned (see [PROTOCOL.md](PROTOCOL.md)): labels go away. Channels run on app-registered
+protocols (`Node::accept(protocol)`, `open_channel(peer, protocol)`), in either `raw` framing or
+`messages` framing. `messages` channels resume across connection loss and hole punching.
+Spore then moves to its own protocols (`/spore/radio/1`, plus a data channel protocol whose
+first message is the RTCDataChannel label).
+
+### rtc-node (planned)
+
+A standalone node that apps drive over a WebSocket: register protocols, open channels. It
+manages reservations, credit and its relay list (`relays.json`, seeded with bootstrap relays)
+on its own. Spec: [PROTOCOL.md](PROTOCOL.md).
+
 ### Relays and metering
 
 Relay v2's defaults are sized for hole-punch coordination only (2 min, 128 KiB per circuit).
