@@ -2,3 +2,6 @@
 result
 result-*
 /.dev
+/examples/call/node_modules
+/examples/call/test-results
+/examples/call/playwright-report

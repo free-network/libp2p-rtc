@@ -80,7 +80,12 @@
             # Procfile: `overmind start` runs rtc-node under cargo watch.
             pkgs.cargo-watch
             pkgs.overmind
+            # examples/call's Playwright tests; @playwright/test there matches playwright-driver.
+            pkgs.nodejs
           ];
+          PLAYWRIGHT_BROWSERS_PATH = pkgs.playwright-driver.browsers;
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
+          PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
         };
       });
     };
