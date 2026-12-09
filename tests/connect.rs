@@ -93,3 +93,39 @@ async fn relayed_connection_carries_channels() {
     }
     exchange(&a, &b, &mut b_in).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn split_channels_send_and_receive_concurrently() {
+    let (a, _a_events, _a_in) = Node::start(config()).await.unwrap();
+    let (b, _b_events, mut b_in) = Node::start(config()).await.unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let (a_read, mut a_write) = a.open_channel(b.peer_id(), "duplex").await.unwrap().split();
+    let (b_read, mut b_write) = timeout(T, b_in.next()).await.unwrap().unwrap().split();
+
+    // Both sides send 2 MiB at once while reading: with one half each this would deadlock.
+    let chunk = vec![9u8; 256 * 1024];
+    let (c1, c2) = (chunk.clone(), chunk.clone());
+    let a_send = tokio::spawn(async move {
+        for _ in 0..8 {
+            a_write.send(&c1).await.unwrap();
+        }
+        a_write.close().await.unwrap();
+    });
+    let b_send = tokio::spawn(async move {
+        for _ in 0..8 {
+            b_write.send(&c2).await.unwrap();
+        }
+        b_write.close().await.unwrap();
+    });
+    let count = |mut r: libp2p_rtc::ChannelReader| async move {
+        let mut n = 0;
+        while let Some(m) = r.recv().await.unwrap() {
+            n += m.len();
+        }
+        n
+    };
+    let (got_a, got_b) = timeout(T, async { tokio::join!(count(a_read), count(b_read)) }).await.unwrap();
+    assert_eq!((got_a, got_b), (8 * chunk.len(), 8 * chunk.len()));
+    a_send.await.unwrap();
+    b_send.await.unwrap();
+}

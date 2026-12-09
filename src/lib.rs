@@ -904,14 +904,7 @@ impl Channel {
 
     /// Sends one message; waits while the peer's receive window is full.
     pub async fn send(&mut self, message: &[u8]) -> Result<()> {
-        if message.len() > MAX_MESSAGE {
-            return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "message too large")));
-        }
-        self.stream.write_all(&(message.len() as u32).to_be_bytes()).await?;
-        self.stream.write_all(message).await?;
-        self.stream.flush().await?;
-        lock(&self.meter).record(self.peer, 4 + message.len());
-        Ok(())
+        write_frame(&mut self.stream, message, self.peer, &self.meter).await
     }
 
     /// Next message, or `None` once the peer closed the channel.
@@ -923,9 +916,63 @@ impl Channel {
         self.stream.close().await?;
         Ok(())
     }
+
+    /// Separate halves, so one task can receive while another sends.
+    pub fn split(self) -> (ChannelReader, ChannelWriter) {
+        let (read, write) = self.stream.split();
+        (ChannelReader { read }, ChannelWriter { peer: self.peer, write, meter: self.meter })
+    }
 }
 
-async fn read_frame(stream: &mut Stream) -> Result<Option<Vec<u8>>> {
+/// Receiving half of a [`Channel`].
+pub struct ChannelReader {
+    read: futures::io::ReadHalf<Stream>,
+}
+
+impl ChannelReader {
+    /// Next message, or `None` once the peer closed the channel.
+    pub async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
+        read_frame(&mut self.read).await
+    }
+}
+
+/// Sending half of a [`Channel`].
+pub struct ChannelWriter {
+    peer: PeerId,
+    write: futures::io::WriteHalf<Stream>,
+    meter: Shared<Meter>,
+}
+
+impl ChannelWriter {
+    /// Sends one message; waits while the peer's receive window is full.
+    pub async fn send(&mut self, message: &[u8]) -> Result<()> {
+        write_frame(&mut self.write, message, self.peer, &self.meter).await
+    }
+
+    /// Closes our sending side; the peer's `recv` returns `None`.
+    pub async fn close(mut self) -> Result<()> {
+        self.write.close().await?;
+        Ok(())
+    }
+}
+
+async fn write_frame(
+    stream: &mut (impl futures::AsyncWrite + Unpin),
+    message: &[u8],
+    peer: PeerId,
+    meter: &Shared<Meter>,
+) -> Result<()> {
+    if message.len() > MAX_MESSAGE {
+        return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "message too large")));
+    }
+    stream.write_all(&(message.len() as u32).to_be_bytes()).await?;
+    stream.write_all(message).await?;
+    stream.flush().await?;
+    lock(meter).record(peer, 4 + message.len());
+    Ok(())
+}
+
+async fn read_frame(stream: &mut (impl futures::AsyncRead + Unpin)) -> Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
     match stream.read_exact(&mut len).await {
         Ok(()) => {}
