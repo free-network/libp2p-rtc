@@ -10,7 +10,7 @@ use tokio::time::timeout;
 
 fn onion_config(name: &str) -> OnionConfig {
     let dir: PathBuf = std::env::temp_dir().join(format!("libp2p-rtc-test-{}-{name}", std::process::id()));
-    OnionConfig { state_dir: dir.join("state"), cache_dir: dir.join("cache"), nickname: name.into(), port: 4001 }
+    OnionConfig { state_dir: dir.join("state"), cache_dir: dir.join("cache"), nickname: name.into(), port: 4001, config_file: None }
 }
 
 #[tokio::test]

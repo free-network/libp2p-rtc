@@ -3,10 +3,11 @@
 //!   rtc-demo signal --listen 0.0.0.0:7000
 //!   rtc-demo relay  --signal HOST:7000 --port 4001 --external 1.2.3.4 [--max-circuit-bytes N]
 //!   rtc-demo serve  --signal HOST:7000 --name bob [--relay]
-//!   rtc-demo send   --signal HOST:7000 --to bob --bytes N [--expect direct|relayed|fail]
+//!   rtc-demo send   --signal HOST:7000 --to bob --bytes N [--expect direct|relayed|tor|fail]
 //!
 //! With `--features tor`, `serve` and `send` also take `--onion-dir DIR` (host an onion service
-//! and dial onion addresses as a last resort) and `--onion-only` (privacy mode: Tor only).
+//! and dial onion addresses as a last resort), `--onion-only` (privacy mode: Tor only) and
+//! `--tor-config FILE` (extra Arti config, e.g. a private test network).
 //!
 //! Signalling is a line protocol over TCP: `PUT <name> <value>...` → `OK`, `GET <name>` → the
 //! values (empty line if unknown). It stands in for spore's Freenet directory contract.
@@ -162,6 +163,8 @@ fn node_config(flags: &HashMap<String, String>, name: &str) -> Result<Config, Fa
                 cache_dir: dir.join("cache"),
                 nickname: name.to_owned(),
                 port: 4001,
+                // e.g. a private test network's authorities (see nix/vm-test.nix)
+                config_file: flags.get("tor-config").map(std::path::PathBuf::from),
             };
             if flags.contains_key("onion-only") {
                 Ok(Config::onion_only(keypair, onion))
@@ -244,6 +247,7 @@ async fn send(flags: &HashMap<String, String>) -> Result<(), Fail> {
     // connection drives DCUtR and learns of failure; as the dialler we only hear of success, so
     // silence for 20 s (DCUtR gives up after three attempts, ~12 s) means we stay relayed.
     let mut direct = None;
+    let mut over_tor = false;
     let deadline = Instant::now() + Duration::from_secs(20);
     while direct.is_none() {
         let event = match timeout(deadline.saturating_duration_since(Instant::now()), events.recv()).await {
@@ -257,13 +261,20 @@ async fn send(flags: &HashMap<String, String>) -> Result<(), Fail> {
         };
         println!("send: {event:?}");
         match event {
-            Event::Connected { peer: p, relayed: false } if p == peer => direct = Some(true),
+            Event::Connected { peer: p, relayed: false, addr } if p == peer => {
+                over_tor = addr.iter().any(|p| matches!(p, Protocol::Onion3(_)));
+                direct = Some(true);
+            }
             Event::HolePunched { peer: p } if p == peer => direct = Some(true),
             Event::HolePunchFailed { peer: p, .. } if p == peer => direct = Some(false),
             _ => {}
         }
     }
-    let path = if direct == Some(true) { "direct" } else { "relayed" };
+    let path = match direct {
+        _ if over_tor => "tor",
+        Some(true) => "direct",
+        _ => "relayed",
+    };
     println!("send: path {path}");
 
     let transfer = echo(&node, peer, bytes).await;

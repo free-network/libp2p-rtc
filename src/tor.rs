@@ -33,6 +33,9 @@ pub struct OnionConfig {
     pub nickname: String,
     /// Virtual port peers dial on the onion address.
     pub port: u16,
+    /// Extra Arti configuration (TOML), e.g. the authorities of a private test network.
+    /// `state_dir` and `cache_dir` above override whatever storage it sets.
+    pub config_file: Option<PathBuf>,
 }
 
 /// Placeholder listen address: the real onion address only exists once the service is launched.
@@ -54,9 +57,25 @@ impl TorTransport {
     /// Connects to the Tor network; this takes a while on first run (directory download).
     pub async fn bootstrap(config: &OnionConfig) -> io::Result<Self> {
         let nickname = config.nickname.parse::<HsNickname>().map_err(io::Error::other)?;
-        let tor_config = TorClientConfigBuilder::from_directories(&config.state_dir, &config.cache_dir)
-            .build()
-            .map_err(io::Error::other)?;
+        let tor_config = match &config.config_file {
+            None => TorClientConfigBuilder::from_directories(&config.state_dir, &config.cache_dir)
+                .build()
+                .map_err(io::Error::other)?,
+            Some(file) => {
+                use tor_config::sources::{ConfigurationSource, MustRead};
+                let mut sources = tor_config::ConfigurationSources::new_empty();
+                sources.push_source(ConfigurationSource::from_path(file), MustRead::MustRead);
+                // Later sources win: our storage directories over the file's.
+                let storage = format!(
+                    "[storage]\nstate_dir = {:?}\ncache_dir = {:?}\n",
+                    config.state_dir.display().to_string(),
+                    config.cache_dir.display().to_string(),
+                );
+                sources.push_source(ConfigurationSource::from_verbatim(storage), MustRead::MustRead);
+                let tree = sources.load().map_err(io::Error::other)?;
+                tor_config::resolve::<arti_client::TorClientConfig>(&tree).map_err(io::Error::other)?
+            }
+        };
         let client = TorClient::create_bootstrapped(tor_config).await.map_err(io::Error::other)?;
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         Ok(Self { client, nickname, events_tx, events_rx, listeners: HashMap::new() })

@@ -55,7 +55,9 @@ plain async methods. Channels bypass the task: `libp2p-stream` hands out streams
 1. The callee is reachable directly → `dial(peer, addrs)` succeeds on its listen/external addrs.
 2. Otherwise the callee holds a **reservation** on a relay (`reserve(relay_addr)`) and publishes
    the returned circuit address `/…/p2p/<relay>/p2p-circuit/p2p/<callee>`.
-3. The caller dials that address. Once the relayed connection is up, DCUtR on both sides
+3. The caller dials that address. `dial` first connects to the relay and waits for `identify`,
+   so the caller knows its own public address before DCUtR asks for it; dialling the circuit
+   cold loses that race and the punch fails. Once the relayed connection is up, DCUtR on both sides
    exchanges observed addresses over it and dials simultaneously. On success the app gets
    `Event::HolePunched` and the node closes the relayed connections to that peer (libp2p-stream
    picks a random connection per stream, so leaving them open would keep spending relay quota).
@@ -107,7 +109,7 @@ libp2p's QUIC transport doesn't expose datagrams, so there is no unreliable path
 - Later: QUIC datagram support in `libp2p-quic` (upstream patch) and a datagram channel type.
 - Radio fan-out through relays (one upload, many listeners) fits the relay model once metering exists.
 
-### Tor fallback (phase 6)
+### Tor fallback (phase 6, built: feature `tor`)
 
 A libp2p transport of our own on `arti-client` (the Tor Project's Rust client), so the crate
 needs no tor binary. The published `libp2p-community-tor` (0.4.1) is dial-only and pinned to
@@ -117,28 +119,40 @@ libp2p 0.53 / Arti 0.24, so we don't build on it.
   same Noise + yamux upgrade as TCP. Channels work unchanged.
 - **Listen:** each node can host an onion service (`tor-hsservice`) and accept its streams.
   The onion address is published next to the clearnet and circuit addresses.
-- **Order:** last resort, after direct, DCUtR and relayed. It needs no relay quota, and it
+- **Order:** last resort: `Node::dial` tries onion addresses only after every clearnet address
+  (direct and circuit) failed. It needs no relay quota, and it
   works when both peers are behind symmetric NAT and no relay is reachable.
 - **Relays and discovery:** relays may also publish an onion address, so they stay reachable
   when their IP is blocked; signalling lookups can go over Tor too.
 - **Limits:** six hops and high latency, so it's fine for files but poor for live audio. No
   hole punching over Tor (DCUtR needs direct paths, and would expose real IPs anyway).
-- **Onion-only privacy mode (optional):** reachability is the default goal, not anonymity. For
-  anonymity the node must not leak clearnet addresses: strip them from `identify` and the
-  directory entry, and disable DCUtR, AutoNAT and the clearnet transports.
+- **Onion-only privacy mode:** `Config::onion_only(keypair, onion)`. Reachability is the default
+  goal, not anonymity; this mode is for anonymity. Only the Tor transport exists (no TCP, QUIC
+  or DNS, so nothing can be dialled or resolved outside Tor), and the relay client, relay server,
+  DCUtR and AutoNAT are off. `identify` then only ever sees onion addresses. Settings that would
+  leak the IP (clearnet listen or external addresses, relaying, DNS) make `Node::start` fail
+  instead of being ignored. The app must also publish only the onion address to the directory.
+- **State:** Arti keeps keys and guard state in `OnionConfig::state_dir`; the onion address is
+  derived from the stored key, so keep the directory to keep the address. SQLite is bundled
+  (`static-sqlite`) so Windows and macOS need no system library.
+- **Tests:** `tests/tor.rs` checks onion-only refuses leaking settings offline; a live test
+  (`--ignored`, needs the Tor network) connects two onion-only nodes and exchanges messages.
+  The NixOS VM test has no Tor network, so it doesn't cover Tor.
 - **Risk:** Arti's onion-service hosting is younger than C tor's.
 
 ## Phases
 
-1. **Core (this commit).** Node, direct + relayed dialling, reservations, DCUtR, AutoNAT,
-   channels, relay limits. Tested on localhost.
+1. **Core (built).** Node, direct + relayed dialling, reservations, DCUtR, AutoNAT,
+   channels, relay limits. Tested on loopback and in a NixOS VM test over real cone and
+   symmetric NATs (`nix/vm-test.nix`): direct, hole punch, relay fallback, relay quota.
 2. **Spore backend.** Tauri commands wrapping `Node`, a third backend behind the
    `RTCPeerConnection` shim (`src/lib/rtc.ts`), `PeerInfo` in the directory contract gains
    `peer_id`, addrs and relay offer. Keypair persisted in app data.
 3. **Audio** over streams as above.
 4. **Metering**: receipts, ledger, relay selection by credit and RTT.
 5. **Datagrams** upstream.
-6. **Tor fallback** on `arti-client`, then the optional onion-only mode.
+6. **Tor fallback (built)** on `arti-client`, with onion-only mode. Open: relays publishing
+   onion addresses, signalling over Tor.
 
 ## Risks and open questions
 

@@ -139,7 +139,8 @@ impl Config {
 
 #[derive(Debug, Clone)]
 pub enum Event {
-    Connected { peer: PeerId, relayed: bool },
+    /// First connection to `peer`; `addr` is its address as seen from here (`/onion3/…` over Tor).
+    Connected { peer: PeerId, relayed: bool, addr: Multiaddr },
     Disconnected { peer: PeerId },
     /// DCUtR replaced a relayed connection with a direct one.
     HolePunched { peer: PeerId },
@@ -547,7 +548,8 @@ impl EventLoop {
                     self.relayed.entry(peer_id).or_default().push(connection_id);
                 }
                 if num_established.get() == 1 {
-                    self.emit(Event::Connected { peer: peer_id, relayed });
+                    let addr = endpoint.get_remote_address().clone();
+                    self.emit(Event::Connected { peer: peer_id, relayed, addr });
                 }
             }
             SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {

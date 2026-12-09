@@ -2990,6 +2990,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tor-cell",
+ "tor-config",
  "tor-hsservice",
  "tor-proto",
  "tor-rtcompat",

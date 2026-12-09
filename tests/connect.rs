@@ -24,7 +24,7 @@ fn tcp_addr(addrs: &[Multiaddr]) -> Multiaddr {
 async fn connected_to(events: &mut UnboundedReceiver<Event>, peer: libp2p_rtc::PeerId) -> bool {
     loop {
         match timeout(T, events.recv()).await.expect("timed out").expect("node gone") {
-            Event::Connected { peer: p, relayed } if p == peer => return relayed,
+            Event::Connected { peer: p, relayed, .. } if p == peer => return relayed,
             _ => {}
         }
     }
