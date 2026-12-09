@@ -174,7 +174,9 @@ impl Config {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Serializes as `{"type": "connected", "peer": …}` and so on.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
 pub enum Event {
     /// First connection to `peer`; `addr` is its address as seen from here (`/onion3/…` over Tor).
     Connected { peer: PeerId, relayed: bool, addr: Multiaddr },
@@ -228,6 +230,8 @@ enum Command {
     WaitIdentified { peer: PeerId, reply: oneshot::Sender<()> },
     Metering { peer: PeerId, request: metering::Request, reply: oneshot::Sender<Result<metering::Response>> },
     Disconnect(PeerId),
+    /// Stops the swarm; replies once its listeners are closed.
+    Shutdown(oneshot::Sender<()>),
 }
 
 type Shared<T> = Arc<Mutex<T>>;
@@ -381,7 +385,8 @@ impl Node {
                 _ => {}
             }
         }
-        for addr in config.external_addrs {
+        let external_addrs = config.external_addrs;
+        for addr in external_addrs.iter().cloned() {
             swarm.add_external_address(addr);
         }
 
@@ -404,7 +409,9 @@ impl Node {
         let event_rx = match config.auto_relay {
             Some(auto_relay) => {
                 let (app, app_rx) = mpsc::unbounded_channel();
-                autorelay::spawn(node.downgrade(), auto_relay, event_rx, app);
+                // A configured public address means we're reachable: no reservations needed.
+                let reachable = !external_addrs.is_empty();
+                autorelay::spawn(node.downgrade(), auto_relay, reachable, event_rx, app);
                 app_rx
             }
             None => event_rx,
@@ -515,6 +522,15 @@ impl Node {
         let (reply, rx) = oneshot::channel();
         self.command(Command::Reserve { relay_addr, relay, reply }).await?;
         rx.await.map_err(|_| Error::Shutdown)?
+    }
+
+    /// Stops the node now, even while other handles or channels hold it: every connection and
+    /// listener closes, and later calls fail with [`Error::Shutdown`]. Resolves once the ports are free.
+    pub async fn shutdown(&self) {
+        let (reply, rx) = oneshot::channel();
+        if self.command(Command::Shutdown(reply)).await.is_ok() {
+            let _ = rx.await;
+        }
     }
 
     /// Closes every connection to `peer`.
@@ -860,6 +876,11 @@ impl EventLoop {
         loop {
             tokio::select! {
                 command = self.commands.recv() => match command {
+                    Some(Command::Shutdown(reply)) => {
+                        drop(self); // closes every listener and connection
+                        let _ = reply.send(());
+                        return;
+                    }
                     Some(command) => self.on_command(command),
                     None => return, // every Node handle dropped
                 },
@@ -934,6 +955,7 @@ impl EventLoop {
                 let id = self.swarm.behaviour_mut().metering.send_request(&peer, request);
                 self.metering.requests.insert(id, reply);
             }
+            Command::Shutdown(_) => unreachable!("handled in run"),
             Command::Disconnect(peer) => {
                 let _ = self.swarm.disconnect_peer_id(peer); // Err just means not connected
             }

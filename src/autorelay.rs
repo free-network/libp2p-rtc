@@ -100,6 +100,7 @@ impl Node {
 pub(crate) fn spawn(
     node: WeakNode,
     config: AutoRelay,
+    reachable: bool,
     events: mpsc::UnboundedReceiver<Event>,
     app: mpsc::UnboundedSender<Event>,
 ) {
@@ -111,7 +112,7 @@ pub(crate) fn spawn(
         }
     }
     let manager =
-        Manager { node, target: config.reservations, reachable: false, busy: Arc::default() };
+        Manager { node, target: config.reservations, reachable, busy: Arc::default() };
     tokio::spawn(manager.run(events, app));
 }
 

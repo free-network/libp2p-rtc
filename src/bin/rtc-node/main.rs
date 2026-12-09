@@ -1,0 +1,289 @@
+//! rtc-node: a standalone libp2p-rtc node that apps drive over a WebSocket (PROTOCOL.md), with an
+//! admin API on the same port. With `--is-relay` it also relays for other peers.
+//!
+//!   rtc-node [--state-dir DIR] [--ws-listen 127.0.0.1:7700] [--is-relay --port 4001 --external-ip IP] …
+//!
+//! Every option is also a key in `<state-dir>/config.json`; flags override the file. `rtc-node
+//! --help` lists them. The state dir holds `identity.key`, `ledger.json`, `relays.json`, and for
+//! nodes with public addresses `addrs`: their dialable addresses, one per line.
+
+mod admin;
+mod session;
+mod settings;
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch};
+use axum::Router;
+use clap::Parser;
+use libp2p_rtc::{Keypair, Node, MAX_MESSAGE};
+use serde_json::json;
+use tokio::sync::{broadcast, mpsc, watch};
+
+use settings::Settings;
+
+pub type Fail = Box<dyn std::error::Error + Send + Sync>;
+
+const SAVE_INTERVAL: Duration = Duration::from_secs(60);
+const ADDRESS_POLL: Duration = Duration::from_secs(5);
+
+/// What every request handler and session shares while one node runs.
+pub struct App {
+    pub node: Node,
+    /// Flags and file merged: what this run uses.
+    pub settings: Settings,
+    pub cli: Settings,
+    pub config_path: PathBuf,
+    /// Node events and address changes, as JSON for sessions.
+    pub events: broadcast::Sender<Arc<str>>,
+    pub addrs: watch::Receiver<Vec<String>>,
+    /// Flips to true when the node stops or restarts; sessions close then.
+    pub stop: watch::Receiver<bool>,
+    pub restart: mpsc::UnboundedSender<()>,
+    pub sessions: AtomicUsize,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,libp2p_rtc=debug")),
+        )
+        .init();
+    let cli = Settings::parse();
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("rtc-node: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Settings) -> Result<(), Fail> {
+    let (terminate_tx, terminate) = watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = terminate_tx.send(true);
+    });
+    loop {
+        let config_path = settings::config_path(&cli);
+        let file = settings::load_file(&config_path)?;
+        let effective = settings::merge(&file, &cli);
+        serve(cli.clone(), effective, config_path, terminate.clone()).await?;
+        if *terminate.borrow() {
+            tracing::info!("stopped");
+            return Ok(());
+        }
+        tracing::info!("restarting with the new config");
+    }
+}
+
+/// Runs one node until shutdown or an admin restart.
+async fn serve(cli: Settings, effective: Settings, config_path: PathBuf, mut terminate: watch::Receiver<bool>) -> Result<(), Fail> {
+    let state_dir = effective.state_dir.clone().unwrap_or_else(|| settings::state_dir(&cli));
+    std::fs::create_dir_all(&state_dir)?;
+    let (ledger_path, relays_path) = (state_dir.join("ledger.json"), state_dir.join("relays.json"));
+    let mut config = effective.node_config(load_or_create_keypair(&state_dir.join("identity.key"))?)?;
+    config.ledger = load_json(&ledger_path)?;
+    if let Some(auto_relay) = &mut config.auto_relay {
+        auto_relay.book = load_json(&relays_path)?;
+    }
+    if let Some(limits) = &config.relay {
+        tracing::info!(?limits, "relaying for other peers");
+    }
+    let (node, mut node_events) = Node::start(config).await?;
+    tracing::info!(peer_id = %node.peer_id(), "node started");
+
+    // For operators: the addresses clients put in their relay settings (as rtc-relay did).
+    let external = effective.external_addrs()?;
+    if !external.is_empty() {
+        let dialable: Vec<String> = external.iter().map(|a| format!("{a}/p2p/{}", node.peer_id())).collect();
+        for addr in &dialable {
+            tracing::info!(%addr, "public address");
+        }
+        settings::write_atomically(&state_dir.join("addrs"), (dialable.join("\n") + "\n").as_bytes())?;
+    }
+
+    let (events, _) = broadcast::channel(256);
+    let (addrs_tx, addrs) = watch::channel(strings(&node.addresses().await?));
+    let (stop_tx, stop) = watch::channel(false);
+    let (restart, mut restart_rx) = mpsc::unbounded_channel();
+    let app = Arc::new(App {
+        node: node.clone(),
+        settings: effective.clone(),
+        cli,
+        config_path,
+        events: events.clone(),
+        addrs,
+        stop,
+        restart,
+        sessions: AtomicUsize::new(0),
+    });
+
+    // Node events go to every session; any of them may change our addresses.
+    let pump = {
+        let (node, events) = (node.clone(), events.clone());
+        tokio::spawn(async move {
+            let mut poll = tokio::time::interval(ADDRESS_POLL);
+            loop {
+                tokio::select! {
+                    event = node_events.recv() => match event {
+                        Some(event) => {
+                            tracing::debug!(?event);
+                            let _ = events.send(json!({ "ev": "node", "event": event }).to_string().into());
+                        }
+                        None => return,
+                    },
+                    _ = poll.tick() => {}
+                }
+                if let Ok(current) = node.addresses().await.map(|a| strings(&a))
+                    && *addrs_tx.borrow() != current
+                {
+                    let _ = events.send(json!({ "ev": "addresses", "addrs": current }).to_string().into());
+                    addrs_tx.send_replace(current);
+                }
+            }
+        })
+    };
+    let saver = {
+        let (node, ledger_path, relays_path) = (node.clone(), ledger_path.clone(), relays_path.clone());
+        tokio::spawn(async move {
+            let mut save = tokio::time::interval(SAVE_INTERVAL);
+            save.tick().await;
+            loop {
+                save.tick().await;
+                persist(&node, &ledger_path, &relays_path);
+            }
+        })
+    };
+
+    let router = Router::new()
+        .route("/v1", get(websocket))
+        .route("/admin", get(admin::show))
+        .route("/admin/config", patch(admin::change))
+        .with_state(app.clone());
+    let listener = tokio::net::TcpListener::bind(effective.ws_listen()).await.map_err(|e| format!("{}: {e}", effective.ws_listen()))?;
+    tracing::info!(addr = %listener.local_addr()?, "WebSocket and admin API listening");
+    let stopping = async move {
+        tokio::select! {
+            _ = terminate.wait_for(|t| *t) => {}
+            _ = restart_rx.recv() => {}
+        }
+        let _ = stop_tx.send(true);
+    };
+    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(stopping)
+        .await?;
+
+    pump.abort();
+    saver.abort();
+    persist(&node, &ledger_path, &relays_path);
+    node.shutdown().await;
+    Ok(())
+}
+
+fn strings(addrs: &[libp2p_rtc::Multiaddr]) -> Vec<String> {
+    addrs.iter().map(ToString::to_string).collect()
+}
+
+fn persist(node: &Node, ledger_path: &Path, relays_path: &Path) {
+    let save = |path: &Path, json: serde_json::Result<Vec<u8>>| {
+        if let Err(e) = json.map_err(|e| e.to_string()).and_then(|j| settings::write_atomically(path, &j).map_err(|e| e.to_string())) {
+            tracing::error!(path = %path.display(), error = %e, "saving state failed");
+        }
+    };
+    save(ledger_path, serde_json::to_vec(&node.ledger()));
+    let book = node.relay_book();
+    if !book.relays.is_empty() {
+        save(relays_path, serde_json::to_vec_pretty(&book));
+    }
+}
+
+fn load_or_create_keypair(path: &Path) -> Result<Keypair, Fail> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Keypair::from_protobuf_encoding(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let keypair = Keypair::generate_ed25519();
+            settings::write_atomically(path, &keypair.to_protobuf_encoding()?)?;
+            tracing::info!(path = %path.display(), "created a new identity");
+            Ok(keypair)
+        }
+        Err(e) => Err(format!("reading {}: {e}", path.display()).into()),
+    }
+}
+
+fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, Fail> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{} is unreadable: {e}", path.display()).into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(format!("reading {}: {e}", path.display()).into()),
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Equal-time comparison, so a token can't be guessed byte by byte from response times.
+pub fn same_secret(given: &str, expected: &str) -> bool {
+    given.len() == expected.len() && given.bytes().zip(expected.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
+pub fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")
+}
+
+/// Browsers send an Origin; only listed ones may connect, so web pages can't drive the node.
+pub fn origin_allowed(app: &App, headers: &HeaderMap) -> bool {
+    match headers.get("origin").and_then(|o| o.to_str().ok()) {
+        None => true,
+        Some(origin) => app.settings.allow_origin.as_ref().is_some_and(|allowed| allowed.iter().any(|a| a == origin)),
+    }
+}
+
+async fn websocket(
+    State(app): State<Arc<App>>,
+    ConnectInfo(_from): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    if !origin_allowed(&app, &headers) {
+        return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
+    }
+    if let Some(token) = &app.settings.token {
+        let given = bearer(&headers).or(query.get("token").map(String::as_str));
+        if !given.is_some_and(|g| same_secret(g, token)) {
+            return (StatusCode::UNAUTHORIZED, "missing or wrong token").into_response();
+        }
+    }
+    upgrade
+        .protocols(["libp2p-rtc.v1"])
+        .max_message_size(4 + MAX_MESSAGE)
+        .max_frame_size(4 + MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            app.sessions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            session::run(socket, app.clone()).await;
+            app.sessions.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        })
+}

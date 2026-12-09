@@ -295,3 +295,15 @@ async fn channels_survive_hole_punching() {
     let status = a.status().await.unwrap();
     assert!(status.connections.iter().all(|c| c.kind == libp2p_rtc::ConnectionKind::Direct || c.peer != b.peer_id()));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_frees_the_ports_while_handles_remain() {
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let addr = tcp_addr(&a.listen_addrs().await.unwrap());
+    let keep = a.clone();
+    a.shutdown().await;
+    assert!(matches!(keep.status().await, Err(libp2p_rtc::Error::Shutdown)));
+    let mut again = config();
+    again.listen = vec![addr.iter().take(2).collect()];
+    Node::start(again).await.expect("port is free again");
+}
