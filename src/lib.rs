@@ -1,7 +1,7 @@
 //! A WebRTC-like peer link on rust-libp2p: direct or relayed connections, hole punching (DCUtR),
 //! metered relaying, and message channels. See `DESIGN.md`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use futures::{AsyncReadExt, AsyncWriteExt, StreamExt};
@@ -77,6 +77,8 @@ pub struct Config {
     /// `Some` makes this node relay (and answer AutoNAT probes) for other peers.
     pub relay: Option<RelayLimits>,
     pub idle_timeout: Duration,
+    /// Resolve `/dns*` multiaddrs with the system resolver. Off for IP-only setups without one.
+    pub dns: bool,
 }
 
 impl Config {
@@ -90,6 +92,7 @@ impl Config {
             external_addrs: Vec::new(),
             relay: None,
             idle_timeout: Duration::from_secs(60),
+            dns: true,
         }
     }
 }
@@ -228,43 +231,58 @@ impl Node {
 fn build_swarm(config: &Config) -> Result<Swarm<Behaviour>> {
     let setup = |e: &dyn std::fmt::Display| Error::Setup(e.to_string());
     let relay_limits = config.relay.clone();
-    Ok(libp2p::SwarmBuilder::with_existing_identity(config.keypair.clone())
+    let idle_timeout = config.idle_timeout;
+    // The DNS and no-DNS builders have different types; the rest of the chain is identical.
+    macro_rules! finish {
+        ($builder:expr) => {
+            $builder
+                .with_relay_client(noise::Config::new, yamux::Config::default)
+                .map_err(|e| setup(&e))?
+                .with_behaviour(|key, relay_client| behaviour(key, relay_client, relay_limits.as_ref()))
+                .map_err(|e| setup(&e))?
+                .with_swarm_config(|c| c.with_idle_connection_timeout(idle_timeout))
+                .build()
+        };
+    }
+    let builder = libp2p::SwarmBuilder::with_existing_identity(config.keypair.clone())
         .with_tokio()
         .with_tcp(tcp::Config::default().nodelay(true), noise::Config::new, yamux::Config::default)
         .map_err(|e| setup(&e))?
-        .with_quic()
-        .with_dns()
-        .map_err(|e| setup(&e))?
-        .with_relay_client(noise::Config::new, yamux::Config::default)
-        .map_err(|e| setup(&e))?
-        .with_behaviour(|key, relay_client| Behaviour {
-            relay_client,
-            relay_server: relay_limits
-                .as_ref()
-                .map(|l| {
-                    relay::Behaviour::new(
-                        key.public().to_peer_id(),
-                        relay::Config {
-                            max_circuit_bytes: l.max_circuit_bytes,
-                            max_circuit_duration: l.max_circuit_duration,
-                            max_circuits: l.max_circuits,
-                            max_circuits_per_peer: l.max_circuits_per_peer,
-                            max_reservations: l.max_reservations,
-                            ..Default::default()
-                        },
-                    )
-                })
-                .into(),
-            dcutr: dcutr::Behaviour::new(key.public().to_peer_id()),
-            identify: identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), key.public())),
-            autonat_client: autonat::v2::client::Behaviour::default(),
-            autonat_server: relay_limits.as_ref().map(|_| autonat::v2::server::Behaviour::default()).into(),
-            ping: ping::Behaviour::default(),
-            stream: libp2p_stream::Behaviour::new(),
-        })
-        .map_err(|e| setup(&e))?
-        .with_swarm_config(|c| c.with_idle_connection_timeout(config.idle_timeout))
-        .build())
+        .with_quic();
+    Ok(if config.dns {
+        // Reads the system resolver config; fails where there is none (e.g. the Nix build sandbox).
+        finish!(builder.with_dns().map_err(|e| setup(&e))?)
+    } else {
+        finish!(builder)
+    })
+}
+
+fn behaviour(key: &Keypair, relay_client: relay::client::Behaviour, relay_limits: Option<&RelayLimits>) -> Behaviour {
+    let peer_id = key.public().to_peer_id();
+    Behaviour {
+        relay_client,
+        relay_server: relay_limits
+            .map(|l| {
+                relay::Behaviour::new(
+                    peer_id,
+                    relay::Config {
+                        max_circuit_bytes: l.max_circuit_bytes,
+                        max_circuit_duration: l.max_circuit_duration,
+                        max_circuits: l.max_circuits,
+                        max_circuits_per_peer: l.max_circuits_per_peer,
+                        max_reservations: l.max_reservations,
+                        ..Default::default()
+                    },
+                )
+            })
+            .into(),
+        dcutr: dcutr::Behaviour::new(peer_id),
+        identify: identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), key.public())),
+        autonat_client: autonat::v2::client::Behaviour::default(),
+        autonat_server: relay_limits.map(|_| autonat::v2::server::Behaviour::default()).into(),
+        ping: ping::Behaviour::default(),
+        stream: libp2p_stream::Behaviour::new(),
+    }
 }
 
 struct EventLoop {
@@ -276,11 +294,14 @@ struct EventLoop {
     /// Relayed connections per peer, closed once DCUtR finds a direct path: libp2p-stream picks a
     /// random connection per stream, so leaving them open would keep sending through the relay.
     relayed: HashMap<PeerId, Vec<ConnectionId>>,
+    /// Hole-punched peers whose relayed connections are still closing; `HolePunched` is emitted
+    /// once they're gone, so channels opened after it can't land on a dying connection.
+    punched: HashSet<PeerId>,
 }
 
 impl EventLoop {
     fn new(swarm: Swarm<Behaviour>, commands: mpsc::Receiver<Command>, events: mpsc::UnboundedSender<Event>) -> Self {
-        Self { swarm, commands, events, dials: HashMap::new(), reservations: HashMap::new(), relayed: HashMap::new() }
+        Self { swarm, commands, events, dials: HashMap::new(), reservations: HashMap::new(), relayed: HashMap::new(), punched: HashSet::new() }
     }
 
     async fn run(mut self) {
@@ -361,6 +382,9 @@ impl EventLoop {
                 if let Some(ids) = self.relayed.get_mut(&peer_id) {
                     ids.retain(|id| *id != connection_id);
                 }
+                if self.relayed.get(&peer_id).is_none_or(Vec::is_empty) && self.punched.remove(&peer_id) {
+                    self.emit(Event::HolePunched { peer: peer_id });
+                }
                 if num_established == 0 {
                     self.relayed.remove(&peer_id);
                     self.emit(Event::Disconnected { peer: peer_id });
@@ -400,10 +424,15 @@ impl EventLoop {
             }
             BehaviourEvent::Dcutr(dcutr::Event { remote_peer_id, result }) => match result {
                 Ok(_) => {
-                    for id in self.relayed.remove(&remote_peer_id).unwrap_or_default() {
-                        self.swarm.close_connection(id);
+                    let relayed = self.relayed.get(&remote_peer_id).cloned().unwrap_or_default();
+                    if relayed.is_empty() {
+                        self.emit(Event::HolePunched { peer: remote_peer_id });
+                    } else {
+                        self.punched.insert(remote_peer_id);
+                        for id in relayed {
+                            self.swarm.close_connection(id);
+                        }
                     }
-                    self.emit(Event::HolePunched { peer: remote_peer_id });
                 }
                 Err(e) => self.emit(Event::HolePunchFailed { peer: remote_peer_id, error: e.to_string() }),
             },

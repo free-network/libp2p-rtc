@@ -11,6 +11,7 @@ const T: Duration = Duration::from_secs(20);
 fn config() -> Config {
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
     let mut config = Config::new(Keypair::generate_ed25519());
+    config.dns = false; // only IP addresses here, and the Nix sandbox has no resolv.conf
     config.listen = vec!["/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap(), "/ip4/127.0.0.1/tcp/0".parse().unwrap()];
     config
 }
