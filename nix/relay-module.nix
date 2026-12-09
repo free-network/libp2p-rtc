@@ -53,6 +53,16 @@ in
       default = null;
       description = "Circuits the relay carries at once, across all peers.";
     };
+    maxCircuitsPerPeer = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = "Circuits one peer may have open through the relay at once.";
+    };
+    maxReservations = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = "Peers that may hold a reservation (be reachable through the relay) at once.";
+    };
     freeAllowance = lib.mkOption {
       type = lib.types.nullOr lib.types.ints.unsigned;
       default = null;
@@ -91,6 +101,8 @@ in
           ++ optionalFlag "max-circuit-bytes" cfg.maxCircuitBytes
           ++ optionalFlag "max-circuit-secs" cfg.maxCircuitSecs
           ++ optionalFlag "max-circuits" cfg.maxCircuits
+          ++ optionalFlag "max-circuits-per-peer" cfg.maxCircuitsPerPeer
+          ++ optionalFlag "max-reservations" cfg.maxReservations
           ++ optionalFlag "free-allowance" cfg.freeAllowance
           ++ optionalFlag "pow-bytes-per-hash" cfg.powBytesPerHash
         );

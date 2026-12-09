@@ -3,7 +3,8 @@
 //! probes. Its identity and credit ledger live in the state directory, so its address is stable.
 //!
 //!   rtc-relay --state-dir /var/lib/libp2p-rtc-relay --external-ip 203.0.113.7 [--port 4001]
-//!             [--max-circuit-bytes N] [--max-circuit-secs N] [--max-circuits N] [--free-allowance N] [--pow-bytes-per-hash N]
+//!             [--max-circuit-bytes N] [--max-circuit-secs N] [--max-circuits N]
+//!             [--max-circuits-per-peer N] [--max-reservations N] [--free-allowance N] [--pow-bytes-per-hash N]
 //!
 //! On start it writes its dialable addresses (`/ip4/…/udp/…/quic-v1/p2p/<id>`, TCP likewise) to
 //! `<state-dir>/addrs`, one per line: that's what clients put in their relay settings.
@@ -113,6 +114,8 @@ async fn run() -> Result<(), Fail> {
         max_circuit_bytes: parsed(&flags, "max-circuit-bytes", defaults.max_circuit_bytes)?,
         max_circuit_duration: Duration::from_secs(parsed(&flags, "max-circuit-secs", defaults.max_circuit_duration.as_secs())?),
         max_circuits: parsed(&flags, "max-circuits", defaults.max_circuits)?,
+        max_circuits_per_peer: parsed(&flags, "max-circuits-per-peer", defaults.max_circuits_per_peer)?,
+        max_reservations: parsed(&flags, "max-reservations", defaults.max_reservations)?,
         terms: Terms {
             free_allowance: parsed(&flags, "free-allowance", default_terms.free_allowance)?,
             pow_bytes_per_hash: parsed(&flags, "pow-bytes-per-hash", default_terms.pow_bytes_per_hash)?,
