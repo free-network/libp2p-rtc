@@ -21,6 +21,8 @@ let
 
   common = {
     networking.firewall.enable = false;
+    # libp2p's DNS transport refuses a resolver config without nameservers; never queried here.
+    networking.nameservers = [ relayIp ];
     environment.systemPackages = [ package ];
     virtualisation.memorySize = 512;
   };
