@@ -207,3 +207,91 @@ async fn raw_streams_carry_bytes_as_they_are() {
     assert_eq!(got, b"no framing here");
     assert!(a.status().await.unwrap().traffic[&b.peer_id()].sent >= 15);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channels_resume_after_the_connection_breaks() {
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let (mut a_read, mut a_write) = a.open_channel(b.peer_id(), FILES).await.unwrap().split();
+    let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+    let mut a_state = a_write.state();
+
+    // B echoes everything; A sends 200 numbered messages and kills the connection halfway.
+    let echo = tokio::spawn(async move {
+        while let Some(m) = b_ch.recv().await.unwrap() {
+            b_ch.send(&m).await.unwrap();
+        }
+        b_ch.close().await.unwrap();
+    });
+    let sending = async {
+        for i in 0u32..200 {
+            a_write.send(&i.to_be_bytes()).await.unwrap();
+            if i == 100 {
+                a.disconnect(b.peer_id()).await.unwrap();
+            }
+        }
+        a_write.close().await.unwrap();
+    };
+    let receiving = async {
+        for i in 0u32..200 {
+            assert_eq!(a_read.recv().await.unwrap().unwrap(), i.to_be_bytes(), "message {i}");
+        }
+        assert_eq!(a_read.recv().await.unwrap(), None);
+    };
+    let watching = async {
+        timeout(T, a_state.wait_for(|s| *s == libp2p_rtc::ChannelState::Stalled)).await.expect("never stalled").unwrap();
+    };
+    timeout(T, async { tokio::join!(sending, receiving, watching) }).await.expect("timed out");
+    timeout(T, echo).await.unwrap().unwrap();
+    let end = timeout(T, a_state.wait_for(|s| matches!(s, libp2p_rtc::ChannelState::Closed(_)))).await.unwrap().unwrap().clone();
+    assert_eq!(end, libp2p_rtc::ChannelState::Closed(None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_reaches_the_peer() {
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+    a_ch.reset();
+    let got = timeout(T, b_ch.recv()).await.unwrap();
+    assert!(matches!(got, Err(libp2p_rtc::Error::Channel(libp2p_rtc::CloseReason::Reset))), "{got:?}");
+    assert!(b_ch.send(b"x").await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channels_survive_hole_punching() {
+    let mut relay_config = config();
+    relay_config.relay = Some(RelayLimits::default());
+    let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
+    let relay_addr = tcp_addr(&relay.listen_addrs().await.unwrap());
+    relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    let circuit = timeout(T, b.reserve(relay_addr)).await.unwrap().unwrap();
+    let (a, mut a_events) = Node::start(config()).await.unwrap();
+    timeout(T, a.dial(b.peer_id(), vec![circuit])).await.unwrap().unwrap();
+
+    // Opened on the relayed connection, which DCUtR replaces on loopback.
+    let mut a_ch = timeout(T, a.open_channel(b.peer_id(), FILES)).await.unwrap().unwrap();
+    let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+    a_ch.send(b"before").await.unwrap();
+    assert_eq!(timeout(T, b_ch.recv()).await.unwrap().unwrap().unwrap(), b"before");
+    loop {
+        match timeout(T, a_events.recv()).await.expect("timed out").unwrap() {
+            Event::HolePunched { peer } if peer == b.peer_id() => break,
+            Event::HolePunchFailed { error, .. } => panic!("hole punch failed: {error}"),
+            _ => {}
+        }
+    }
+    a_ch.send(b"after").await.unwrap();
+    assert_eq!(timeout(T, b_ch.recv()).await.unwrap().unwrap().unwrap(), b"after");
+    b_ch.send(b"back").await.unwrap();
+    assert_eq!(timeout(T, a_ch.recv()).await.unwrap().unwrap().unwrap(), b"back");
+    let status = a.status().await.unwrap();
+    assert!(status.connections.iter().all(|c| c.kind == libp2p_rtc::ConnectionKind::Direct || c.peer != b.peer_id()));
+}

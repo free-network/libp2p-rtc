@@ -120,33 +120,43 @@ The stream carries frames of the form `u8 type | u32 BE length | body`:
 
 | type | body |
 |---|---|
-| `0` HELLO | `[u8; 16] channel id | u64 BE messages received` |
+| `0` HELLO | `[u8; 16] channel id | u64 BE frames received` |
 | `1` DATA | one message, at most 16 MiB |
-| `2` ACK | `u64 BE` count of messages received so far |
+| `2` ACK | `u64 BE` count of frames the receiving app has read |
 | `3` FIN | empty: the sender sends no more DATA on this channel |
+| `4` RESET | empty: abort the channel |
 
 - Both sides send HELLO first. The opener picks a random channel id and starts its count at 0.
-- Messages are numbered implicitly per direction from 0, and the numbering continues across
-  streams.
-- The receiver sends ACK at least every `window / 2` messages, and within 200 ms of receiving
-  any unacknowledged message.
-- The sender keeps every unacknowledged DATA message.
-- The channel ends cleanly once both sides have sent FIN and FIN has been acknowledged. The stream
-  is then closed. An abort is a stream reset with no FIN.
+  An acceptor answers RESET if the protocol isn't accepted any more.
+- DATA and FIN frames are numbered implicitly per direction from 0. FIN counts as a frame. The
+  numbering continues across streams.
+- The sender keeps every DATA and FIN frame until it's acknowledged, and has at most `window`
+  unacknowledged DATA frames.
+- The receiver acknowledges frames once its app has *read* them, not on arrival. That way the
+  sender's window also bounds what waits unread at the receiver. It sends ACK at least every
+  `window / 2` frames, and as soon as its app has read everything that arrived.
+- The channel ends cleanly once both sides have sent FIN and had it acknowledged, and have
+  acknowledged the other's FIN. Each side then closes its half of the stream.
+- Like TCP, DATA that arrives after the app dropped its reader is answered with RESET.
 
 ### Resumption
 
 When the stream breaks (connection lost, or the relayed connection is closed after hole
 punching), both sides keep the channel state for 60 s and tell their sessions `stalled`.
 
-1. Each side redials the other if it has addresses for it: addresses given to `dial`/`open`, or
-   the circuit addresses of relays the peer was reached through.
+1. Each side redials the other if it has addresses for it: those given to `dial`/`open`.
 2. Only the side that originally opened the channel opens a new stream. Its HELLO carries the same
-   channel id and its count of messages received.
-3. The acceptor matches the id, replies with its own HELLO, and both sides retransmit every
-   message after the other's count. Sessions are told `resumed`.
-4. A HELLO with an unknown id and a non-zero count is answered with a reset.
+   channel id and its count of frames received.
+3. The acceptor matches the id (and the peer), replies with its own HELLO, and both sides resend
+   every frame after the other's count. Sessions are told `resumed`.
+4. A HELLO with an unknown id and a non-zero count is answered with RESET, and the channel closes
+   with `reset`. This happens when the peer restarted or the channel already ended there.
 5. After 60 s without resuming, the channel closes with `resume_timeout`.
+
+yamux doesn't wake the streams of a connection the local node closed itself, which is what
+happens to the relayed connection after a hole punch. So whenever a connection to a peer closes,
+each channel to that peer writes a repeated ACK. On a dead stream that write fails, and the
+channel stalls right away.
 
 ## Node behaviour
 

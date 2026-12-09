@@ -18,7 +18,10 @@ use tokio::sync::{mpsc, oneshot};
 
 mod announce;
 mod channel;
-pub use channel::{Channel, ChannelReader, ChannelWriter, IncomingChannels, IncomingStreams, RawStream};
+pub use channel::{
+    Channel, ChannelReader, ChannelState, ChannelWriter, CloseReason, IncomingChannels, IncomingStreams, RawStream,
+    RESUME_TIMEOUT, WINDOW,
+};
 pub mod metering;
 use metering::{Ledger, Receipt, Terms};
 
@@ -57,6 +60,8 @@ pub enum Error {
     BadProtocol(String),
     #[error("{0} is already accepted by another handle")]
     ProtocolTaken(String),
+    #[error("channel: {0}")]
+    Channel(#[from] CloseReason),
     #[error("channel I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("metering: {0}")]
@@ -295,6 +300,7 @@ pub struct Node {
     ledger: Shared<Ledger>,
     meter: Shared<Meter>,
     protocols: Shared<channel::Protocols>,
+    resumable: Shared<channel::Resumable>,
 }
 
 /// A [`Node`] that doesn't keep the node running, for background tasks.
@@ -306,6 +312,7 @@ struct WeakNode {
     ledger: Shared<Ledger>,
     meter: Shared<Meter>,
     protocols: Shared<channel::Protocols>,
+    resumable: Shared<channel::Resumable>,
 }
 
 impl WeakNode {
@@ -317,6 +324,7 @@ impl WeakNode {
             ledger: self.ledger.clone(),
             meter: self.meter.clone(),
             protocols: self.protocols.clone(),
+            resumable: self.resumable.clone(),
         })
     }
 }
@@ -377,8 +385,10 @@ impl Node {
             epoch: random_u64(),
             requests: HashMap::new(),
         };
-        tokio::spawn(EventLoop::new(swarm, command_rx, events, metering, config.relay.clone()).run());
-        let node = Node { peer_id, commands, streams, ledger, meter, protocols: Arc::default() };
+        let resumable: Shared<channel::Resumable> = Arc::default();
+        let closed = lock(&resumable).closed.clone();
+        tokio::spawn(EventLoop::new(swarm, command_rx, events, metering, config.relay.clone(), closed).run());
+        let node = Node { peer_id, commands, streams, ledger, meter, protocols: Arc::default(), resumable };
         Ok((node, event_rx))
     }
 
@@ -390,6 +400,7 @@ impl Node {
             ledger: self.ledger.clone(),
             meter: self.meter.clone(),
             protocols: self.protocols.clone(),
+            resumable: self.resumable.clone(),
         }
     }
 
@@ -413,7 +424,13 @@ impl Node {
     /// Connects to `peer` over any of `addrs` (direct or `/p2p-circuit`). Resolves once connected;
     /// succeeds immediately if a connection already exists.
     /// Onion addresses are tried only after every other address failed: Tor is the slow last resort.
+    /// The addresses are remembered, to redial `peer` when a channel to it breaks.
     pub async fn dial(&self, peer: PeerId, addrs: Vec<Multiaddr>) -> Result<()> {
+        {
+            let mut resumable = lock(&self.resumable);
+            let known = resumable.addrs.entry(peer).or_default();
+            known.extend(addrs.iter().filter(|a| !known.contains(a)).cloned().collect::<Vec<_>>());
+        }
         let (onion, clear): (Vec<_>, Vec<_>) = addrs.into_iter().partition(is_onion);
         if clear.is_empty() {
             return self.dial_once(peer, onion).await;
@@ -743,6 +760,8 @@ struct EventLoop {
     swarm: Swarm<Behaviour>,
     commands: mpsc::Receiver<Command>,
     events: mpsc::UnboundedSender<Event>,
+    /// Tells channels a connection to a peer closed (see `channel::Resumable::closed`).
+    closed: tokio::sync::broadcast::Sender<PeerId>,
     dials: HashMap<PeerId, Vec<oneshot::Sender<Result<()>>>>,
     reservations: HashMap<PeerId, (ListenerId, Multiaddr, oneshot::Sender<Result<Multiaddr>>)>,
     /// Relayed connections per peer, closed once DCUtR finds a direct path: libp2p-stream picks a
@@ -774,11 +793,13 @@ impl EventLoop {
         events: mpsc::UnboundedSender<Event>,
         metering: Metering,
         relay_limits: Option<RelayLimits>,
+        closed: tokio::sync::broadcast::Sender<PeerId>,
     ) -> Self {
         Self {
             swarm,
             commands,
             events,
+            closed,
             dials: HashMap::new(),
             reservations: HashMap::new(),
             relayed: HashMap::new(),
@@ -925,6 +946,7 @@ impl EventLoop {
                 }
             }
             SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
+                let _ = self.closed.send(peer_id); // Err: no channels listening
                 self.connections.remove(&connection_id);
                 if let Some(ids) = self.relayed.get_mut(&peer_id) {
                     ids.retain(|(id, _)| *id != connection_id);

@@ -223,8 +223,7 @@ async fn send(flags: &HashMap<String, String>) -> Result<(), Fail> {
     println!("send: dialling {peer} at {addrs:?}");
     timeout(Duration::from_secs(60), node.dial(peer, addrs)).await??;
 
-    // Settle the path before opening the channel: hole punching closes the relayed connection,
-    // which would take a channel opened on it down too. Only the side that received the relayed
+    // Settle the path first, to report which one the transfer used. Only the side that received the relayed
     // connection drives DCUtR and learns of failure; as the dialler we only hear of success, so
     // silence for 20 s (DCUtR gives up after three attempts, ~12 s) means we stay relayed.
     let mut direct = None;

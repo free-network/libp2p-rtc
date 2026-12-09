@@ -1,12 +1,15 @@
 //! Channels on app-registered protocols: message channels and raw streams. See PROTOCOL.md.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
-use libp2p::{PeerId, Stream, StreamProtocol};
-use tokio::sync::mpsc;
+use libp2p::{Multiaddr, PeerId, Stream, StreamProtocol};
+use tokio::sync::{broadcast, mpsc, watch, Notify, Semaphore};
 
 use crate::{lock, Error, Meter, Node, Result, Shared, WeakNode, MAX_MESSAGE};
 
@@ -72,13 +75,6 @@ impl Node {
         Ok(())
     }
 
-    /// Opens a reliable, ordered message channel on `protocol` to a connected peer.
-    pub async fn open_channel(&self, peer: PeerId, protocol: &str) -> Result<Channel> {
-        let protocol = parse_protocol(protocol)?;
-        let stream = self.open_stream(peer, protocol.clone()).await?;
-        Ok(Channel { peer, protocol, stream, meter: self.meter.clone() })
-    }
-
     /// Opens a raw stream on `protocol` to a connected peer.
     pub async fn open_raw(&self, peer: PeerId, protocol: &str) -> Result<RawStream> {
         let stream = self.open_stream(peer, parse_protocol(protocol)?).await?;
@@ -99,16 +95,17 @@ async fn accept_loop(node: WeakNode, protocol: StreamProtocol, mut incoming: lib
     while let Some((peer, stream)) = incoming.next().await {
         let Some(node) = node.upgrade() else { return };
         let sink = lock(&node.protocols).0.get(&protocol).cloned();
-        let meter = node.meter.clone();
-        // An unregistered protocol, or an app that dropped its handle: the stream is dropped (reset).
         match sink {
-            Some(Sink::Messages(tx)) => {
-                let _ = tx.try_send(Channel { peer, protocol: protocol.clone(), stream, meter });
-            }
+            // Raw streams of an app that dropped its handle are dropped (reset).
             Some(Sink::Raw(tx)) => {
-                let _ = tx.try_send(RawStream { peer, stream, meter });
+                let _ = tx.try_send(RawStream { peer, stream, meter: node.meter.clone() });
             }
-            None => tracing::debug!(%peer, %protocol, "dropping stream for an unregistered protocol"),
+            // Message channels may be resumes of open ones even after unregistering.
+            Some(Sink::Messages(tx)) => {
+                let tx = (!tx.is_closed()).then_some(tx);
+                tokio::spawn(accept_channel(node, peer, protocol.clone(), stream, tx));
+            }
+            None => tracing::debug!(%peer, %protocol, "dropping a stream for an unregistered protocol"),
         }
     }
 }
@@ -179,118 +176,726 @@ impl AsyncWrite for RawStream {
     }
 }
 
-/// A reliable, ordered message channel to one peer (the counterpart of an `RTCDataChannel`).
-pub struct Channel {
-    peer: PeerId,
-    protocol: StreamProtocol,
+/// Messages a channel's sender may have in flight before the peer's app has read them.
+pub const WINDOW: usize = 16;
+/// How long a channel waits to be resumed after its stream broke.
+pub const RESUME_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the other side has to answer HELLO.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pause between attempts to reopen a broken channel.
+const RETRY: Duration = Duration::from_secs(1);
+/// How long a finished channel waits for the peer to close its side too.
+const LINGER: Duration = Duration::from_secs(5);
+
+/// Where a channel is: carrying messages, waiting to be resumed, or finished.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelState {
+    Open,
+    /// The stream broke; the node is reconnecting. Nothing is lost if it comes back in time.
+    Stalled,
+    /// Finished: `None` if both sides closed cleanly.
+    Closed(Option<CloseReason>),
+}
+
+/// Why a channel ended other than by both sides closing it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CloseReason {
+    #[error("the channel was reset")]
+    Reset,
+    #[error("the channel couldn't be resumed in time")]
+    ResumeTimeout,
+    #[error("the peer broke the channel protocol: {0}")]
+    Protocol(String),
+    /// Sending after `close`, or on a channel that ended cleanly.
+    #[error("the channel is closed")]
+    Closed,
+}
+
+/// One frame of the `messages` wire format: `u8 type | u32 BE length | body`.
+#[derive(Debug, PartialEq, Eq)]
+enum Frame {
+    Hello { id: [u8; 16], received: u64 },
+    Data(Vec<u8>),
+    Ack(u64),
+    Fin,
+    Reset,
+}
+
+impl Frame {
+    fn encode(&self) -> Vec<u8> {
+        let (kind, body) = match self {
+            Frame::Hello { id, received } => (0, [&id[..], &received.to_be_bytes()].concat()),
+            Frame::Data(message) => (1, message.clone()),
+            Frame::Ack(upto) => (2, upto.to_be_bytes().to_vec()),
+            Frame::Fin => (3, Vec::new()),
+            Frame::Reset => (4, Vec::new()),
+        };
+        let mut bytes = Vec::with_capacity(5 + body.len());
+        bytes.push(kind);
+        bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&body);
+        bytes
+    }
+
+    fn decode(kind: u8, body: Vec<u8>) -> std::io::Result<Frame> {
+        let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_owned());
+        let u64_at = |b: &[u8]| u64::from_be_bytes(b.try_into().expect("8 bytes"));
+        Ok(match (kind, body.len()) {
+            (0, 24) => Frame::Hello { id: body[..16].try_into().expect("16 bytes"), received: u64_at(&body[16..]) },
+            (1, _) => Frame::Data(body),
+            (2, 8) => Frame::Ack(u64_at(&body)),
+            (3, 0) => Frame::Fin,
+            (4, 0) => Frame::Reset,
+            _ => return Err(bad("malformed channel frame")),
+        })
+    }
+}
+
+/// Writes one frame and counts it as channel traffic.
+async fn write_frame(write: &mut (impl AsyncWrite + Unpin), frame: &Frame, peer: PeerId, meter: &Shared<Meter>) -> std::io::Result<()> {
+    let bytes = frame.encode();
+    write.write_all(&bytes).await?;
+    write.flush().await?;
+    lock(meter).record(peer, bytes.len());
+    Ok(())
+}
+
+/// The next frame, or `None` on a clean end of stream.
+async fn read_frame(read: &mut (impl AsyncRead + Unpin), peer: PeerId, meter: &Shared<Meter>) -> std::io::Result<Option<Frame>> {
+    let mut header = [0u8; 5];
+    match read.read_exact(&mut header).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_be_bytes(header[1..].try_into().expect("4 bytes")) as usize;
+    if len > MAX_MESSAGE {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "message too large"));
+    }
+    let mut body = vec![0u8; len];
+    read.read_exact(&mut body).await?;
+    lock(meter).record_received(peer, 5 + len);
+    Frame::decode(header[0], body).map(Some)
+}
+
+async fn handshake(stream: &mut Stream, peer: PeerId, meter: &Shared<Meter>) -> std::io::Result<Option<Frame>> {
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(stream, peer, meter)).await {
+        Ok(frame) => frame,
+        Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no HELLO from the peer")),
+    }
+}
+
+fn random_id() -> [u8; 16] {
+    let mut id = [0u8; 16];
+    getrandom::fill(&mut id).expect("OS randomness");
+    id
+}
+
+/// A stream handed to a channel's driver: a fresh one, or the peer resuming it.
+struct Attach {
     stream: Stream,
-    meter: Shared<Meter>,
+    /// What the peer has received: we resend everything after it.
+    peer_received: u64,
+    /// The acceptor answers the opener's HELLO; the opener has already exchanged them.
+    say_hello: bool,
+}
+
+/// Channels that can be resumed, by id, and addresses to redial peers on.
+pub(crate) struct Resumable {
+    channels: HashMap<[u8; 16], (PeerId, mpsc::Sender<Attach>)>,
+    /// ponytail: grows with every peer dialled; prune if a node dials many short-lived peers.
+    pub(crate) addrs: HashMap<PeerId, Vec<Multiaddr>>,
+    /// Peers that lost a connection. yamux doesn't wake streams of a connection we closed
+    /// ourselves (e.g. the relayed one after hole punching), so channels probe theirs.
+    pub(crate) closed: broadcast::Sender<PeerId>,
+}
+
+impl Default for Resumable {
+    fn default() -> Self {
+        Self { channels: HashMap::new(), addrs: HashMap::new(), closed: broadcast::channel(64).0 }
+    }
+}
+
+impl Node {
+    /// Opens a reliable, ordered message channel on `protocol` to a connected peer. It survives
+    /// the connection breaking, e.g. when hole punching replaces a relayed connection (see
+    /// [`ChannelState::Stalled`]).
+    pub async fn open_channel(&self, peer: PeerId, protocol: &str) -> Result<Channel> {
+        let protocol = parse_protocol(protocol)?;
+        let mut stream = self.open_stream(peer, protocol.clone()).await?;
+        let id = random_id();
+        write_frame(&mut stream, &Frame::Hello { id, received: 0 }, peer, &self.meter).await?;
+        match handshake(&mut stream, peer, &self.meter).await? {
+            Some(Frame::Hello { id: theirs, received: 0 }) if theirs == id => {}
+            Some(Frame::Reset) | None => return Err(Error::OpenChannel(format!("{peer} refused the channel"))),
+            Some(other) => return Err(Error::OpenChannel(format!("{peer} answered {other:?} to HELLO"))),
+        }
+        let (channel, driver) = Driver::new(self.clone(), id, peer, protocol, true);
+        tokio::spawn(driver.run(Attach { stream, peer_received: 0, say_hello: false }));
+        Ok(channel)
+    }
+}
+
+/// Reads the opener's HELLO and resumes the channel it names, or starts a new one.
+async fn accept_channel(node: Node, peer: PeerId, protocol: StreamProtocol, mut stream: Stream, sink: Option<mpsc::Sender<Channel>>) {
+    let (id, received) = match handshake(&mut stream, peer, &node.meter).await {
+        Ok(Some(Frame::Hello { id, received })) => (id, received),
+        outcome => {
+            tracing::debug!(%peer, %protocol, ?outcome, "dropping a stream without HELLO");
+            return;
+        }
+    };
+    let resume = lock(&node.resumable).channels.get(&id).filter(|(p, _)| *p == peer).map(|(_, tx)| tx.clone());
+    let attach = Attach { stream, peer_received: received, say_hello: true };
+    match (resume, sink) {
+        (Some(driver), _) => {
+            tracing::debug!(%peer, %protocol, received, "peer is resuming a channel");
+            if let Err(e) = driver.try_send(attach) {
+                tracing::debug!(%peer, "channel is busy resuming, dropping the extra stream: {e}");
+            }
+        }
+        (None, Some(sink)) if received == 0 => {
+            let (channel, driver) = Driver::new(node.clone(), id, peer, protocol, false);
+            match sink.try_send(channel) {
+                Ok(()) => {
+                    tokio::spawn(driver.run(attach));
+                }
+                Err(_) => refuse(attach.stream, peer, &node.meter).await,
+            }
+        }
+        // Unregistered, or resuming a channel we've forgotten.
+        (None, _) => refuse(attach.stream, peer, &node.meter).await,
+    }
+}
+
+async fn refuse(mut stream: Stream, peer: PeerId, meter: &Shared<Meter>) {
+    let _ = write_frame(&mut stream, &Frame::Reset, peer, meter).await;
+    let _ = stream.close().await;
+}
+
+/// The app's side of a channel; the driver task does the rest.
+struct Consumed {
+    count: AtomicU64,
+    notify: Notify,
+}
+
+enum Outbound {
+    Data(Vec<u8>),
+    Fin,
+    Reset,
+}
+
+enum Inbound {
+    Data(Vec<u8>),
+    Fin,
+}
+
+/// A reliable, ordered message channel to one peer (the counterpart of an `RTCDataChannel`).
+/// Dropping it closes our side, like [`Channel::close`]; [`Channel::reset`] aborts it.
+pub struct Channel {
+    reader: ChannelReader,
+    writer: ChannelWriter,
 }
 
 impl Channel {
     pub fn peer(&self) -> PeerId {
-        self.peer
+        self.writer.peer
     }
 
     pub fn protocol(&self) -> &str {
-        self.protocol.as_ref()
+        self.writer.protocol.as_ref()
     }
 
-    /// Sends one message; waits while the peer's receive window is full.
+    /// Queues one message; waits while [`WINDOW`] messages are unread by the peer's app.
     pub async fn send(&mut self, message: &[u8]) -> Result<()> {
-        write_frame(&mut self.stream, message, self.peer, &self.meter).await
+        self.writer.send(message).await
     }
 
-    /// Next message, or `None` once the peer closed the channel.
+    /// Next message, or `None` once the peer closed its side.
     pub async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
-        let message = read_frame(&mut self.stream).await?;
-        count_received(&self.meter, self.peer, &message);
-        Ok(message)
+        self.reader.recv().await
     }
 
-    pub async fn close(mut self) -> Result<()> {
-        self.stream.close().await?;
-        Ok(())
+    /// Closes our side after the messages already queued; we can still receive.
+    pub async fn close(&mut self) -> Result<()> {
+        self.writer.close().await
+    }
+
+    /// Aborts the channel in both directions.
+    pub fn reset(self) {
+        self.writer.reset();
+    }
+
+    /// Watch for stalls, resumption and the end of the channel.
+    pub fn state(&self) -> watch::Receiver<ChannelState> {
+        self.writer.state.clone()
     }
 
     /// Separate halves, so one task can receive while another sends.
     pub fn split(self) -> (ChannelReader, ChannelWriter) {
-        let (read, write) = self.stream.split();
-        let reader = ChannelReader { peer: self.peer, read, meter: self.meter.clone() };
-        (reader, ChannelWriter { peer: self.peer, write, meter: self.meter })
+        (self.reader, self.writer)
     }
 }
 
-/// Receiving half of a [`Channel`].
+/// Receiving half of a [`Channel`]. Dropping it while the peer still sends resets the channel.
 pub struct ChannelReader {
-    peer: PeerId,
-    read: futures::io::ReadHalf<Stream>,
-    meter: Shared<Meter>,
+    inbound: mpsc::UnboundedReceiver<Inbound>,
+    consumed: Arc<Consumed>,
+    state: watch::Receiver<ChannelState>,
+    finished: bool,
 }
 
 impl ChannelReader {
-    /// Next message, or `None` once the peer closed the channel.
+    /// Next message, or `None` once the peer closed its side.
     pub async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
-        let message = read_frame(&mut self.read).await?;
-        count_received(&self.meter, self.peer, &message);
-        Ok(message)
+        if self.finished {
+            return Ok(None);
+        }
+        let item = self.inbound.recv().await;
+        if item.is_some() {
+            self.consumed.count.fetch_add(1, Ordering::Relaxed);
+            self.consumed.notify.notify_one();
+        }
+        match item {
+            Some(Inbound::Data(message)) => Ok(Some(message)),
+            Some(Inbound::Fin) => {
+                self.finished = true;
+                Ok(None)
+            }
+            None => match &*self.state.borrow() {
+                ChannelState::Closed(Some(reason)) => Err(Error::Channel(reason.clone())),
+                _ => Ok(None),
+            },
+        }
+    }
+
+    pub fn state(&self) -> watch::Receiver<ChannelState> {
+        self.state.clone()
     }
 }
 
-fn count_received(meter: &Shared<Meter>, peer: PeerId, message: &Option<Vec<u8>>) {
-    if let Some(message) = message {
-        lock(meter).record_received(peer, 4 + message.len());
-    }
-}
-
-/// Sending half of a [`Channel`].
+/// Sending half of a [`Channel`]. Dropping it closes our side, like [`ChannelWriter::close`].
 pub struct ChannelWriter {
     peer: PeerId,
-    write: futures::io::WriteHalf<Stream>,
-    meter: Shared<Meter>,
+    protocol: StreamProtocol,
+    outbound: mpsc::UnboundedSender<Outbound>,
+    credit: Arc<Semaphore>,
+    state: watch::Receiver<ChannelState>,
+    closed: bool,
 }
 
 impl ChannelWriter {
-    /// Sends one message; waits while the peer's receive window is full.
+    /// Queues one message; waits while [`WINDOW`] messages are unread by the peer's app.
     pub async fn send(&mut self, message: &[u8]) -> Result<()> {
-        write_frame(&mut self.write, message, self.peer, &self.meter).await
+        if message.len() > MAX_MESSAGE {
+            return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "message too large")));
+        }
+        if self.closed {
+            return Err(Error::Channel(CloseReason::Closed));
+        }
+        let permit = self.credit.acquire().await.map_err(|_| self.ended())?;
+        permit.forget(); // returned by the driver when the peer acknowledges the message
+        self.outbound.send(Outbound::Data(message.to_vec())).map_err(|_| self.ended())
     }
 
-    /// Closes our sending side; the peer's `recv` returns `None`.
-    pub async fn close(mut self) -> Result<()> {
-        self.write.close().await?;
+    /// Closes our side once the messages already queued are sent; the peer's `recv` returns `None`.
+    pub async fn close(&mut self) -> Result<()> {
+        self.closed = true;
+        self.outbound.send(Outbound::Fin).map_err(|_| self.ended())
+    }
+
+    /// Aborts the channel in both directions.
+    pub fn reset(self) {
+        let _ = self.outbound.send(Outbound::Reset);
+    }
+
+    pub fn state(&self) -> watch::Receiver<ChannelState> {
+        self.state.clone()
+    }
+
+    fn ended(&self) -> Error {
+        match &*self.state.borrow() {
+            ChannelState::Closed(Some(reason)) => Error::Channel(reason.clone()),
+            _ => Error::Channel(CloseReason::Closed),
+        }
+    }
+}
+
+/// The current stream of a channel; its frames are read on a separate task.
+struct Link {
+    write: futures::io::WriteHalf<Stream>,
+    frames: mpsc::UnboundedReceiver<std::io::Result<Frame>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+enum Pumped {
+    /// Both sides closed and every frame was acknowledged.
+    Done,
+    /// The stream broke.
+    Lost,
+    /// The peer resumed on a new stream before we noticed the old one break.
+    Reattach(Attach),
+    Ended(CloseReason),
+}
+
+/// Frames we sent and the peer hasn't acknowledged yet.
+enum Sent {
+    Data(Vec<u8>),
+    Fin,
+}
+
+struct Driver {
+    node: Node,
+    id: [u8; 16],
+    peer: PeerId,
+    protocol: StreamProtocol,
+    opener: bool,
+    unacked: VecDeque<Sent>,
+    /// Sequence number of `unacked[0]`. DATA and FIN each take one.
+    base: u64,
+    fin_queued: bool,
+    received: u64,
+    peer_fin: bool,
+    /// What we last told the peer we've consumed (ACK) or received (HELLO).
+    acked_to_peer: u64,
+    reader_gone: bool,
+    /// False once every writer handle is gone.
+    outbound_open: bool,
+    consumed: Arc<Consumed>,
+    outbound: mpsc::UnboundedReceiver<Outbound>,
+    inbound: mpsc::UnboundedSender<Inbound>,
+    credit: Arc<Semaphore>,
+    state: watch::Sender<ChannelState>,
+    attach: mpsc::Receiver<Attach>,
+}
+
+impl Driver {
+    fn new(node: Node, id: [u8; 16], peer: PeerId, protocol: StreamProtocol, opener: bool) -> (Channel, Driver) {
+        let (outbound_tx, outbound) = mpsc::unbounded_channel();
+        let (inbound, inbound_rx) = mpsc::unbounded_channel();
+        let (attach_tx, attach) = mpsc::channel(2);
+        let (state, state_rx) = watch::channel(ChannelState::Open);
+        let consumed = Arc::new(Consumed { count: AtomicU64::new(0), notify: Notify::new() });
+        let credit = Arc::new(Semaphore::new(WINDOW));
+        lock(&node.resumable).channels.insert(id, (peer, attach_tx));
+        let channel = Channel {
+            reader: ChannelReader { inbound: inbound_rx, consumed: consumed.clone(), state: state_rx.clone(), finished: false },
+            writer: ChannelWriter { peer, protocol: protocol.clone(), outbound: outbound_tx, credit: credit.clone(), state: state_rx, closed: false },
+        };
+        let driver = Driver {
+            node,
+            id,
+            peer,
+            protocol,
+            opener,
+            unacked: VecDeque::new(),
+            base: 0,
+            fin_queued: false,
+            received: 0,
+            peer_fin: false,
+            acked_to_peer: 0,
+            reader_gone: false,
+            outbound_open: true,
+            consumed,
+            outbound,
+            inbound,
+            credit,
+            state,
+            attach,
+        };
+        (channel, driver)
+    }
+
+    async fn run(mut self, first: Attach) {
+        let mut next = Some(first);
+        let end = loop {
+            let attach = match next.take() {
+                Some(attach) => attach,
+                None => match self.resume().await {
+                    Ok(attach) => attach,
+                    Err(reason) => break Some(reason),
+                },
+            };
+            let Ok(link) = self.attach(attach).await else { continue };
+            self.state.send_if_modified(|s| std::mem::replace(s, ChannelState::Open) != ChannelState::Open);
+            match self.pump(link).await {
+                Pumped::Done => break None,
+                Pumped::Lost => tracing::debug!(peer = %self.peer, protocol = %self.protocol, "channel stalled"),
+                Pumped::Reattach(attach) => {
+                    tracing::debug!(peer = %self.peer, protocol = %self.protocol, "channel moved to a new stream");
+                    next = Some(attach);
+                }
+                Pumped::Ended(reason) => break Some(reason),
+            }
+        };
+        lock(&self.node.resumable).channels.remove(&self.id);
+        self.state.send_replace(ChannelState::Closed(end));
+        self.credit.close();
+    }
+
+    /// Takes over `stream`: HELLO if we're the acceptor, then resend what the peer is missing.
+    async fn attach(&mut self, attach: Attach) -> std::io::Result<Link> {
+        let (read, mut write) = attach.stream.split();
+        if attach.say_hello {
+            write_frame(&mut write, &Frame::Hello { id: self.id, received: self.received }, self.peer, &self.node.meter).await?;
+        }
+        self.acked_to_peer = self.received;
+        self.drop_acked(attach.peer_received);
+        let (frames_tx, frames) = mpsc::unbounded_channel();
+        let (peer, meter) = (self.peer, self.node.meter.clone());
+        let reader = tokio::spawn(async move {
+            let mut read = read;
+            loop {
+                match read_frame(&mut read, peer, &meter).await {
+                    Ok(Some(frame)) => {
+                        if frames_tx.send(Ok(frame)).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => return,
+                    Err(e) => {
+                        let _ = frames_tx.send(Err(e));
+                        return;
+                    }
+                }
+            }
+        });
+        let mut link = Link { write, frames, reader };
+        for sent in &self.unacked {
+            let frame = match sent {
+                Sent::Data(message) => Frame::Data(message.clone()),
+                Sent::Fin => Frame::Fin,
+            };
+            write_frame(&mut link.write, &frame, self.peer, &self.node.meter).await?;
+        }
+        Ok(link)
+    }
+
+    /// Forgets frames the peer has, and returns their credit to the app.
+    fn drop_acked(&mut self, upto: u64) {
+        while self.base < upto {
+            match self.unacked.pop_front() {
+                Some(Sent::Data(_)) => self.credit.add_permits(1),
+                Some(Sent::Fin) => {}
+                None => break, // the peer claims more than we sent; ignore the excess
+            }
+            self.base += 1;
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.fin_queued && self.unacked.is_empty() && self.peer_fin && self.acked_to_peer == self.received
+    }
+
+    async fn pump(&mut self, mut link: Link) -> Pumped {
+        let mut closed = lock(&self.node.resumable).closed.subscribe();
+        loop {
+            if self.done() {
+                // Let the peer read our last ACK, then wait for it to close its side too.
+                let _ = link.write.close().await;
+                let _ = tokio::time::timeout(LINGER, async { while link.frames.recv().await.is_some() {} }).await;
+                return Pumped::Done;
+            }
+            let written = tokio::select! {
+                biased;
+                attach = self.attach.recv() => match attach {
+                    Some(attach) => return Pumped::Reattach(attach),
+                    None => Ok(()),
+                },
+                frame = link.frames.recv() => match frame {
+                    Some(Ok(frame)) => match self.on_frame(frame, &mut link).await {
+                        Ok(None) => Ok(()),
+                        Ok(Some(end)) => return end,
+                        Err(e) => Err(e),
+                    },
+                    Some(Err(e)) => Err(e),
+                    None => return Pumped::Lost,
+                },
+                out = self.outbound.recv(), if self.outbound_open => match self.on_outbound(out) {
+                    Ok(Some(frame)) => write_frame(&mut link.write, &frame, self.peer, &self.node.meter).await,
+                    Ok(None) => Ok(()),
+                    Err(reason) => {
+                        let _ = write_frame(&mut link.write, &Frame::Reset, self.peer, &self.node.meter).await;
+                        return Pumped::Ended(reason);
+                    }
+                },
+                () = self.inbound.closed(), if !self.reader_gone => {
+                    // Nobody will read what's queued: count it as consumed.
+                    self.reader_gone = true;
+                    self.consumed.count.store(self.received, Ordering::Relaxed);
+                    self.ack(&mut link).await
+                }
+                () = self.consumed.notify.notified() => self.ack(&mut link).await,
+                peer = closed.recv() => match peer {
+                    // A repeated ACK changes nothing for the peer, and fails on a dead stream.
+                    Ok(peer) if peer != self.peer => Ok(()),
+                    _ => write_frame(&mut link.write, &Frame::Ack(self.acked_to_peer), self.peer, &self.node.meter).await,
+                },
+            };
+            if let Err(e) = written {
+                tracing::debug!(peer = %self.peer, error = %e, "channel stream broke");
+                return Pumped::Lost;
+            }
+        }
+    }
+
+    /// Handles one frame from the peer; `Some` ends the stream.
+    async fn on_frame(&mut self, frame: Frame, link: &mut Link) -> std::io::Result<Option<Pumped>> {
+        match frame {
+            Frame::Data(message) => {
+                self.received += 1;
+                if self.reader_gone || self.inbound.send(Inbound::Data(message)).is_err() {
+                    // Like TCP: data for a closed reader resets the channel.
+                    let _ = write_frame(&mut link.write, &Frame::Reset, self.peer, &self.node.meter).await;
+                    return Ok(Some(Pumped::Ended(CloseReason::Reset)));
+                }
+            }
+            Frame::Fin if !self.peer_fin => {
+                self.received += 1;
+                self.peer_fin = true;
+                if self.reader_gone || self.inbound.send(Inbound::Fin).is_err() {
+                    self.consumed.count.fetch_add(1, Ordering::Relaxed);
+                    self.ack(link).await?;
+                }
+            }
+            Frame::Ack(upto) => self.drop_acked(upto),
+            Frame::Reset => return Ok(Some(Pumped::Ended(CloseReason::Reset))),
+            other => {
+                let _ = write_frame(&mut link.write, &Frame::Reset, self.peer, &self.node.meter).await;
+                return Ok(Some(Pumped::Ended(CloseReason::Protocol(format!("unexpected {other:?}")))));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Queues what the app sent; returns the frame to write now, if any.
+    fn on_outbound(&mut self, out: Option<Outbound>) -> std::result::Result<Option<Frame>, CloseReason> {
+        self.outbound_open &= out.is_some();
+        match out {
+            Some(Outbound::Reset) => Err(CloseReason::Reset),
+            Some(Outbound::Data(message)) if !self.fin_queued => {
+                self.unacked.push_back(Sent::Data(message.clone()));
+                Ok(Some(Frame::Data(message)))
+            }
+            // close(), or every writer handle dropped.
+            Some(Outbound::Fin) | None if !self.fin_queued => {
+                self.fin_queued = true;
+                self.unacked.push_back(Sent::Fin);
+                Ok(Some(Frame::Fin))
+            }
+            // Data after close() is refused by the writer; the queue closing after FIN is expected.
+            _ => Ok(None),
+        }
+    }
+
+    /// Acknowledges what the app has read, every half window or once it has caught up.
+    async fn ack(&mut self, link: &mut Link) -> std::io::Result<()> {
+        let consumed = self.consumed.count.load(Ordering::Relaxed);
+        if consumed > self.acked_to_peer && (consumed - self.acked_to_peer >= WINDOW as u64 / 2 || consumed == self.received) {
+            write_frame(&mut link.write, &Frame::Ack(consumed), self.peer, &self.node.meter).await?;
+            self.acked_to_peer = consumed;
+        }
         Ok(())
     }
+
+    /// Waits for the channel to come back on a new stream. The opener reopens it; both sides
+    /// redial the peer if they know its addresses.
+    async fn resume(&mut self) -> std::result::Result<Attach, CloseReason> {
+        self.state.send_replace(ChannelState::Stalled);
+        tracing::debug!(peer = %self.peer, protocol = %self.protocol, opener = self.opener, "resuming channel");
+        let deadline = tokio::time::Instant::now() + RESUME_TIMEOUT;
+        let mut tries = 0u32;
+        loop {
+            let node = self.node.clone();
+            let (peer, protocol, id, received, opener) = (self.peer, self.protocol.clone(), self.id, self.received, self.opener);
+            let attempt = async move {
+                if tries > 0 {
+                    tokio::time::sleep(RETRY).await;
+                }
+                reconnect(&node, peer).await;
+                if !opener {
+                    return std::future::pending().await;
+                }
+                reopen(&node, peer, protocol, id, received).await
+            };
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => return Err(CloseReason::ResumeTimeout),
+                Some(attach) = self.attach.recv() => return Ok(attach),
+                outcome = attempt => match outcome {
+                    Ok(attach) => return Ok(attach),
+                    Err(Reopen::Fatal(reason)) => return Err(reason),
+                    Err(Reopen::Retry(why)) => {
+                        tracing::debug!(peer = %self.peer, %why, "couldn't resume the channel yet");
+                        tries += 1;
+                    }
+                },
+                out = self.outbound.recv(), if self.outbound_open => {
+                    // Keep taking what the app sends (credit bounds it); it goes out on resume.
+                    self.on_outbound(out)?;
+                }
+            }
+        }
+    }
 }
 
-async fn write_frame(
-    stream: &mut (impl AsyncWrite + Unpin),
-    message: &[u8],
-    peer: PeerId,
-    meter: &Shared<Meter>,
-) -> Result<()> {
-    if message.len() > MAX_MESSAGE {
-        return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "message too large")));
-    }
-    stream.write_all(&(message.len() as u32).to_be_bytes()).await?;
-    stream.write_all(message).await?;
-    stream.flush().await?;
-    lock(meter).record(peer, 4 + message.len());
-    Ok(())
+enum Reopen {
+    Retry(String),
+    Fatal(CloseReason),
 }
 
-async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> Result<Option<Vec<u8>>> {
-    let mut len = [0u8; 4];
-    match stream.read_exact(&mut len).await {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
+/// Dials `peer` on the addresses the app gave us for it, if any; a no-op while connected.
+async fn reconnect(node: &Node, peer: PeerId) {
+    let addrs = lock(&node.resumable).addrs.get(&peer).cloned().unwrap_or_default();
+    if !addrs.is_empty() {
+        let _ = tokio::time::timeout(Duration::from_secs(20), node.dial(peer, addrs)).await;
     }
-    let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_MESSAGE {
-        return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "message too large")));
+}
+
+async fn reopen(node: &Node, peer: PeerId, protocol: StreamProtocol, id: [u8; 16], received: u64) -> std::result::Result<Attach, Reopen> {
+    let retry = |e: &dyn std::fmt::Display| Reopen::Retry(e.to_string());
+    let mut stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, node.open_stream(peer, protocol))
+        .await
+        .map_err(|e| retry(&e))?
+        .map_err(|e| retry(&e))?;
+    write_frame(&mut stream, &Frame::Hello { id, received }, peer, &node.meter).await.map_err(|e| retry(&e))?;
+    match handshake(&mut stream, peer, &node.meter).await.map_err(|e| retry(&e))? {
+        Some(Frame::Hello { id: theirs, received: peer_received }) if theirs == id => {
+            Ok(Attach { stream, peer_received, say_hello: false })
+        }
+        // The peer has forgotten the channel (it ended there, or the peer restarted).
+        Some(Frame::Reset) => Err(Reopen::Fatal(CloseReason::Reset)),
+        None => Err(Reopen::Retry("stream closed during HELLO".into())),
+        Some(other) => Err(Reopen::Fatal(CloseReason::Protocol(format!("answered {other:?} to HELLO")))),
     }
-    let mut message = vec![0u8; len];
-    stream.read_exact(&mut message).await?;
-    Ok(Some(message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_round_trip_and_reject_garbage() {
+        let frames = [
+            Frame::Hello { id: [7; 16], received: 1 << 40 },
+            Frame::Data(b"hi".to_vec()),
+            Frame::Data(Vec::new()),
+            Frame::Ack(42),
+            Frame::Fin,
+            Frame::Reset,
+        ];
+        for frame in frames {
+            let bytes = frame.encode();
+            assert_eq!(u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize, bytes.len() - 5);
+            assert_eq!(Frame::decode(bytes[0], bytes[5..].to_vec()).unwrap(), frame);
+        }
+        assert!(Frame::decode(2, vec![0; 7]).is_err(), "short ACK");
+        assert!(Frame::decode(3, vec![1]).is_err(), "FIN with a body");
+        assert!(Frame::decode(9, Vec::new()).is_err(), "unknown type");
+    }
 }

@@ -62,8 +62,8 @@ plain async methods. Channels bypass the task: `libp2p-stream` hands out streams
    exchanges observed addresses over it and dials simultaneously. On success the app gets
    `Event::HolePunched` and the node closes the relayed connections to that peer (libp2p-stream
    picks a random connection per stream, so leaving them open would keep spending relay quota).
-   Channels opened on the relayed connection close with it: open channels after
-   `HolePunched` / `HolePunchFailed`, or reopen them. Otherwise traffic stays relayed.
+   Message channels on the relayed connection resume on the direct one; raw streams close with
+   it. Otherwise traffic stays relayed.
    Only the side that *received* the relayed connection drives DCUtR and gets `HolePunchFailed`
    (after three attempts, ~12 s). The dialling side only ever hears of success, so it should
    treat ~15–20 s without `HolePunched` as "staying relayed".
@@ -86,18 +86,21 @@ undoes idle timeouts or the relay hang-up after hole punching.
 
 ### Channels
 
-- One libp2p stream per channel on protocol `/libp2p-rtc/channel/1`.
-- The first frame carries the channel label; after that each frame is one message:
-  `u32 big-endian length | payload`, max 16 MiB.
-- Reliable and ordered (a stream). Per-message reliability options from WebRTC
-  (`maxRetransmits`, unordered) are not offered; streams on QUIC don't block each other,
-  which covers the reason those options usually exist.
-
-Planned (see [PROTOCOL.md](PROTOCOL.md)): labels go away. Channels run on app-registered
-protocols (`Node::accept(protocol)`, `open_channel(peer, protocol)`), in either `raw` framing or
-`messages` framing. `messages` channels resume across connection loss and hole punching.
-Spore then moves to its own protocols (`/spore/radio/1`, plus a data channel protocol whose
-first message is the RTCDataChannel label).
+- Apps register protocols (`Node::accept(protocol)`, `accept_raw`) and open channels on them
+  (`open_channel(peer, protocol)`, `open_raw`). Each channel is one libp2p stream, so libp2p
+  negotiates the protocol, and a peer that doesn't speak it fails the open with
+  `UnsupportedProtocol`.
+- **Message channels** are reliable and ordered, with messages up to 16 MiB. They resume after
+  the connection breaks: the old stream is replaced by a new one, which may be on a different
+  connection. That covers the relayed connection closing after hole punching. A driver task per
+  channel keeps unacknowledged frames, and ACKs mean "read by the app", so the 16-message window
+  bounds memory on both sides. Wire format and resumption: [PROTOCOL.md](PROTOCOL.md).
+- **Raw streams** are the stream's bytes as they are, for other libp2p implementations'
+  protocols. They don't resume.
+- Per-message reliability options from WebRTC (`maxRetransmits`, unordered) are not offered;
+  streams on QUIC don't block each other, which covers the reason those options usually exist.
+- Spore still uses the label API and has to move to its own protocols (`/spore/radio/1`, plus a
+  data channel protocol whose first message is the RTCDataChannel label).
 
 ### rtc-node (planned)
 
