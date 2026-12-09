@@ -71,6 +71,15 @@ let
           }
         }
         table inet filter {
+          # Like any home router's firewall: drop unsolicited packets from the WAN. Without this,
+          # a peer's punch packet that arrives before ours has left creates a conntrack entry
+          # for the router itself, our outgoing packet then clashes with it, masquerade picks a
+          # new port, and the cone NAT acts symmetric for that peer (hole punching fails).
+          # Dropped packets are never confirmed into conntrack, so there's nothing to clash with.
+          chain input {
+            type filter hook input priority filter; policy accept;
+            iifname "eth1" ct state new drop
+          }
           chain forward {
             type filter hook forward priority filter; policy drop;
             iifname "eth2" oifname "eth1" accept
