@@ -233,6 +233,7 @@ pub struct Node {
 impl Node {
     /// Starts the node and returns once it's listening on every `config.listen` address.
     pub async fn start(config: Config) -> Result<(Node, mpsc::UnboundedReceiver<Event>, IncomingChannels)> {
+        ensure_crypto_provider();
         let ledger: Shared<Ledger> = Arc::new(Mutex::new(config.ledger.clone()));
         #[cfg(feature = "tor")]
         let (mut swarm, listen) = {
@@ -419,6 +420,17 @@ impl Node {
 
     async fn command(&self, command: Command) -> Result<()> {
         self.commands.send(command).await.map_err(|_| Error::Shutdown)
+    }
+}
+
+/// rustls needs a process-wide crypto provider, and can't pick one when an app links both of its
+/// backends (libp2p's aws-lc-rs next to e.g. webrtc-rs' ring); Arti then panics. Install aws-lc-rs
+/// unless the app already chose one.
+fn ensure_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none()
+        && rustls::crypto::aws_lc_rs::default_provider().install_default().is_err()
+    {
+        tracing::debug!("another thread installed a rustls crypto provider first");
     }
 }
 
@@ -1025,6 +1037,16 @@ impl IncomingChannels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn start_installs_a_crypto_provider_when_the_app_links_two() {
+        // This test binary links both rustls providers (ring via dev-dependencies), like spore.
+        let mut config = Config::new(Keypair::generate_ed25519());
+        config.dns = false;
+        config.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        let _node = Node::start(config).await.unwrap();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    }
 
     #[test]
     fn relay_of_splits_circuit_addresses() {
