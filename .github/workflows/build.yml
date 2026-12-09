@@ -44,7 +44,7 @@ jobs:
 
       - name: Build
         run: |
-          nix develop .#cross -c cargo zigbuild --locked --release --bin rtc-node --target ${{ matrix.target }}
+          nix develop .#cross -c cargo zigbuild --locked --release --features tor --bin rtc-node --target ${{ matrix.target }}
           bin=target/${{ matrix.target }}/release/rtc-node
           [ -f "$bin.exe" ] && bin="$bin.exe"
           mkdir -p dist && cp "$bin" "dist/${{ matrix.name }}"
