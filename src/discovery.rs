@@ -93,6 +93,9 @@ fn with_id(addr: Multiaddr, id: PeerId) -> Option<Multiaddr> {
 /// minutes.
 pub(crate) const MAX_RECORD_ADDRS: usize = 32;
 
+/// A DHT server keeps at most this many addresses per peer in its routing table.
+pub(crate) const DHT_PEER_ADDRS: usize = 8;
+
 /// Dial preference: relay circuits (they work from anywhere; DCUtR upgrades them), then public,
 /// private, and loopback or link-local addresses.
 pub(crate) fn rank(addr: &Multiaddr) -> u8 {
@@ -128,14 +131,15 @@ pub(crate) fn kad_key(peer: &PeerId) -> kad::RecordKey {
     kad::RecordKey::new(&[KEY_PREFIX, &peer.to_bytes()].concat())
 }
 
-/// A DHT record is acceptable if it's signed by the peer its key names and newer than `stored`.
+/// A DHT record is acceptable if it's signed by the peer its key names and not older than
+/// `stored` (servers replicate what they hold, so the same record comes back).
 pub(crate) fn acceptable(record: &kad::Record, stored: Option<&kad::Record>) -> bool {
     let Ok((peer, new)) = verify(&record.value) else { return false };
     if record.key != kad_key(&peer) || !new.fresh() {
         return false;
     }
     let older = stored.and_then(|s| verify(&s.value).ok()).map(|(_, old)| old.seq);
-    older.is_none_or(|seq| new.seq > seq)
+    older.is_none_or(|seq| new.seq >= seq)
 }
 
 pub(crate) fn encode_hint(signed: &[u8]) -> String {

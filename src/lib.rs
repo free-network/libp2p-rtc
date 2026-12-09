@@ -772,6 +772,9 @@ fn behaviour(
                 config.set_publication_interval(Some(discovery::REPUBLISH));
                 // Anyone can PUT; we only store records their peer signed (see on_kad_event).
                 config.set_record_filtering(kad::StoreInserts::FilterBoth);
+                // Above the 16 KiB default: replies list peers with their addresses, and nodes
+                // from before DHT_PEER_ADDRS listed every address their peers had.
+                config.set_max_packet_size(64 * 1024);
                 kad::Behaviour::with_config(peer_id, kad::store::MemoryStore::new(peer_id), config)
             })
             .into(),
@@ -1150,7 +1153,12 @@ impl EventLoop {
                 if info.protocols.contains(&discovery::KAD_PROTOCOL)
                     && let Some(kad) = self.swarm.behaviour_mut().kad.as_mut()
                 {
-                    for addr in info.listen_addrs {
+                    // Replace, not add: hosts can have a hundred-odd addresses, and every reply
+                    // naming this peer carries them all.
+                    kad.remove_peer(&peer_id);
+                    let mut addrs = info.listen_addrs;
+                    addrs.sort_by_key(discovery::rank);
+                    for addr in addrs.into_iter().take(discovery::DHT_PEER_ADDRS) {
                         kad.add_address(&peer_id, addr);
                     }
                     self.dht_known = true;
