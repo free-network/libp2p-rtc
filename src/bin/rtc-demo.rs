@@ -25,6 +25,8 @@ use tokio::time::{timeout, Instant};
 
 type Fail = Box<dyn std::error::Error>;
 
+const ECHO: &str = "/rtc-demo/echo/1";
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -184,7 +186,8 @@ fn node_config(flags: &HashMap<String, String>, name: &str) -> Result<Config, Fa
 async fn serve(flags: &HashMap<String, String>) -> Result<(), Fail> {
     let signal = flag(flags, "signal")?;
     let name = flag(flags, "name")?;
-    let (node, events, mut incoming) = Node::start(node_config(flags, name)?).await?;
+    let (node, events) = Node::start(node_config(flags, name)?).await?;
+    let mut incoming = node.accept(ECHO)?;
     log_events(events, "serve");
     let mut addrs = node.listen_addrs().await?;
     if flags.contains_key("relay") {
@@ -196,13 +199,13 @@ async fn serve(flags: &HashMap<String, String>) -> Result<(), Fail> {
     // Echo every message on every channel.
     while let Some(mut channel) = incoming.next().await {
         tokio::spawn(async move {
-            println!("serve: channel {:?} from {}", channel.label(), channel.peer());
+            println!("serve: channel from {}", channel.peer());
             while let Ok(Some(message)) = channel.recv().await {
                 if channel.send(&message).await.is_err() {
                     break;
                 }
             }
-            println!("serve: channel {:?} closed", channel.label());
+            println!("serve: channel from {} closed", channel.peer());
         });
     }
     Ok(())
@@ -213,7 +216,7 @@ async fn send(flags: &HashMap<String, String>) -> Result<(), Fail> {
     let to = flag(flags, "to")?;
     let bytes: usize = flag(flags, "bytes")?.parse()?;
     let expect = flags.get("expect").map(String::as_str);
-    let (node, mut events, _incoming) = Node::start(node_config(flags, "sender")?).await?;
+    let (node, mut events) = Node::start(node_config(flags, "sender")?).await?;
 
     let addrs = signal_get(signal, to).await?;
     let peer = peer_of(addrs.last().ok_or("no addresses published")?)?;
@@ -268,7 +271,7 @@ async fn send(flags: &HashMap<String, String>) -> Result<(), Fail> {
 
 /// Sends `bytes` in 64 KiB messages and checks each comes back unchanged.
 async fn echo(node: &Node, peer: PeerId, bytes: usize) -> Result<(), Fail> {
-    let mut channel = node.open_channel(peer, "echo").await?;
+    let mut channel = node.open_channel(peer, ECHO).await?;
     let mut sent = 0;
     while sent < bytes {
         let chunk: Vec<u8> = (sent..(sent + 64 * 1024).min(bytes)).map(|i| (i % 251) as u8).collect();

@@ -7,6 +7,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::timeout;
 
 const T: Duration = Duration::from_secs(20);
+const FILES: &str = "/test/files/1";
 
 fn config() -> Config {
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
@@ -32,9 +33,9 @@ async fn connected_to(events: &mut UnboundedReceiver<Event>, peer: libp2p_rtc::P
 
 /// Opens a channel from `a` to `b` and checks messages arrive whole, in order, both ways.
 async fn exchange(a: &Node, b: &Node, b_incoming: &mut IncomingChannels) {
-    let mut a_ch = timeout(T, a.open_channel(b.peer_id(), "files")).await.expect("timed out").unwrap();
+    let mut a_ch = timeout(T, a.open_channel(b.peer_id(), FILES)).await.expect("timed out").unwrap();
     let mut b_ch = timeout(T, b_incoming.next()).await.expect("timed out").unwrap();
-    assert_eq!(b_ch.label(), "files");
+    assert_eq!(b_ch.protocol(), FILES);
     assert_eq!(b_ch.peer(), a.peer_id());
 
     // Concurrently: send waits for the receiver to drain its window, like WebRTC's bufferedAmount.
@@ -59,14 +60,15 @@ async fn exchange(a: &Node, b: &Node, b_incoming: &mut IncomingChannels) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn direct_connection_carries_channels() {
-    let (a, mut a_events, _a_in) = Node::start(config()).await.unwrap();
-    let (b, _b_events, mut b_in) = Node::start(config()).await.unwrap();
+    let (a, mut a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
 
     a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
     assert!(!connected_to(&mut a_events, b.peer_id()).await);
     exchange(&a, &b, &mut b_in).await;
 
-    // status(): the direct connection, and the exchange's traffic (label + 3 messages out, 1 in).
+    // status(): the direct connection, and the exchange's traffic (3 messages out, 1 in).
     let status = a.status().await.unwrap();
     assert!(status.connections.iter().any(|c| c.peer == b.peer_id() && c.kind == libp2p_rtc::ConnectionKind::Direct));
     let traffic = status.traffic[&b.peer_id()];
@@ -78,16 +80,17 @@ async fn direct_connection_carries_channels() {
 async fn relayed_connection_carries_channels() {
     let mut relay_config = config();
     relay_config.relay = Some(RelayLimits::default());
-    let (relay, _relay_events, _relay_in) = Node::start(relay_config).await.unwrap();
+    let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
     // A relay only serves reservations with a confirmed external address; on loopback that's its listen address.
     let relay_addr = tcp_addr(&relay.listen_addrs().await.unwrap());
     relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
 
-    let (b, _b_events, mut b_in) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
     let circuit = timeout(T, b.reserve(relay_addr)).await.expect("timed out").unwrap();
     assert!(circuit.to_string().ends_with(&format!("/p2p-circuit/p2p/{}", b.peer_id())));
 
-    let (a, mut a_events, _a_in) = Node::start(config()).await.unwrap();
+    let (a, mut a_events) = Node::start(config()).await.unwrap();
     timeout(T, a.dial(b.peer_id(), vec![circuit])).await.expect("timed out").unwrap();
     assert!(connected_to(&mut a_events, b.peer_id()).await, "first connection to B goes through the relay");
     assert_eq!(b.status().await.unwrap().reservations, vec![relay.peer_id()]);
@@ -104,10 +107,11 @@ async fn relayed_connection_carries_channels() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn split_channels_send_and_receive_concurrently() {
-    let (a, _a_events, _a_in) = Node::start(config()).await.unwrap();
-    let (b, _b_events, mut b_in) = Node::start(config()).await.unwrap();
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
     a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
-    let (a_read, mut a_write) = a.open_channel(b.peer_id(), "duplex").await.unwrap().split();
+    let (a_read, mut a_write) = a.open_channel(b.peer_id(), FILES).await.unwrap().split();
     let (b_read, mut b_write) = timeout(T, b_in.next()).await.unwrap().unwrap().split();
 
     // Both sides send 2 MiB at once while reading: with one half each this would deadlock.
@@ -143,14 +147,14 @@ async fn relays_announce_themselves_across_the_network() {
     let limits = RelayLimits { max_circuits: 1024, ..RelayLimits::default() };
     let mut relay_config = config();
     relay_config.relay = Some(limits.clone());
-    let (relay, _relay_events, _relay_in) = Node::start(relay_config).await.unwrap();
+    let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
     let relay_addr = tcp_addr(&relay.listen_addrs().await.unwrap());
     relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
 
     // B only knows A; A then connects to the relay, which announces itself to the newcomer, and
     // A forwards the announcement to B.
-    let (a, mut a_events, _a_in) = Node::start(config()).await.unwrap();
-    let (b, mut b_events, _b_in) = Node::start(config()).await.unwrap();
+    let (a, mut a_events) = Node::start(config()).await.unwrap();
+    let (b, mut b_events) = Node::start(config()).await.unwrap();
     b.dial(a.peer_id(), a.listen_addrs().await.unwrap()).await.unwrap();
     a.dial(relay.peer_id(), vec![relay_addr.clone()]).await.unwrap();
 
@@ -167,4 +171,39 @@ async fn relays_announce_themselves_across_the_network() {
     let relays = b.status().await.unwrap().relays;
     assert_eq!(relays.len(), 1);
     assert_eq!(relays[0].relay, relay.peer_id());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn protocols_are_registered_once_and_negotiated() {
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let b_in = b.accept(FILES).unwrap();
+    assert!(matches!(b.accept(FILES), Err(libp2p_rtc::Error::ProtocolTaken(_))));
+    assert!(matches!(b.accept_raw(FILES), Err(libp2p_rtc::Error::ProtocolTaken(_))));
+    assert!(matches!(b.accept("no-slash"), Err(libp2p_rtc::Error::BadProtocol(_))));
+    drop(b_in);
+    let _b_in = b.accept(FILES).expect("dropping the handle frees the protocol");
+
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let unknown = timeout(T, a.open_channel(b.peer_id(), "/test/unknown/1")).await.expect("timed out");
+    assert!(matches!(unknown, Err(libp2p_rtc::Error::UnsupportedProtocol(_))), "{:?}", unknown.err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_streams_carry_bytes_as_they_are() {
+    use futures::{AsyncReadExt, AsyncWriteExt};
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept_raw("/test/raw/1").unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+
+    let mut a_stream = timeout(T, a.open_raw(b.peer_id(), "/test/raw/1")).await.unwrap().unwrap();
+    a_stream.write_all(b"no framing here").await.unwrap();
+    a_stream.close().await.unwrap();
+    let mut b_stream = timeout(T, b_in.next()).await.unwrap().unwrap();
+    assert_eq!(b_stream.peer(), a.peer_id());
+    let mut got = Vec::new();
+    timeout(T, b_stream.read_to_end(&mut got)).await.unwrap().unwrap();
+    assert_eq!(got, b"no framing here");
+    assert!(a.status().await.unwrap().traffic[&b.peer_id()].sent >= 15);
 }

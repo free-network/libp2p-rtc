@@ -143,7 +143,7 @@ async fn run() -> Result<(), Fail> {
     tracing::info!(?limits, "relaying");
     config.relay = Some(limits);
 
-    let (node, mut events, _incoming) = Node::start(config).await?;
+    let (node, mut events) = Node::start(config).await?;
     let dialable: Vec<String> = external.iter().map(|a| format!("{a}/p2p/{}", node.peer_id())).collect();
     std::fs::write(state_dir.join("addrs"), dialable.join("\n") + "\n")?;
     for addr in &dialable {

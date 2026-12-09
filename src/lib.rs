@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::{AsyncReadExt, AsyncWriteExt, StreamExt};
+use futures::StreamExt;
 use libp2p::core::ConnectedPoint;
 use libp2p::multiaddr::Protocol;
 use libp2p::swarm::behaviour::toggle::Toggle;
@@ -13,10 +13,12 @@ use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::swarm::{ConnectionId, DialError, NetworkBehaviour, SwarmEvent};
 use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport};
 use libp2p::{autonat, floodsub, core::transport::ListenerId, dcutr, identify, noise, ping, relay, tcp, yamux, Swarm};
-use libp2p::{Stream, StreamProtocol};
+use libp2p::StreamProtocol;
 use tokio::sync::{mpsc, oneshot};
 
 mod announce;
+mod channel;
+pub use channel::{Channel, ChannelReader, ChannelWriter, IncomingChannels, IncomingStreams, RawStream};
 pub mod metering;
 use metering::{Ledger, Receipt, Terms};
 
@@ -28,7 +30,6 @@ pub use tor::OnionConfig;
 pub use libp2p::identity::Keypair;
 pub use libp2p::{Multiaddr, PeerId};
 
-const CHANNEL_PROTOCOL: StreamProtocol = StreamProtocol::new("/libp2p-rtc/channel/1");
 const IDENTIFY_PROTOCOL: &str = "/libp2p-rtc/0.1.0";
 const METERING_PROTOCOL: StreamProtocol = StreamProtocol::new("/libp2p-rtc/metering/1");
 /// How often we send relays a receipt for what we've sent through them (if anything changed).
@@ -37,8 +38,6 @@ const RECEIPT_INTERVAL: Duration = Duration::from_secs(1);
 pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 /// How long dialling waits for a relay to tell us our public address before using its circuit.
 const RELAY_WARMUP: Duration = Duration::from_secs(10);
-/// How long an accepted stream has to send its label before it's dropped.
-const LABEL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -52,6 +51,12 @@ pub enum Error {
     Reservation(String),
     #[error("opening a channel failed: {0}")]
     OpenChannel(String),
+    #[error("the peer doesn't speak {0}")]
+    UnsupportedProtocol(String),
+    #[error("invalid protocol name {0}")]
+    BadProtocol(String),
+    #[error("{0} is already accepted by another handle")]
+    ProtocolTaken(String),
     #[error("channel I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("metering: {0}")]
@@ -289,11 +294,36 @@ pub struct Node {
     streams: libp2p_stream::Control,
     ledger: Shared<Ledger>,
     meter: Shared<Meter>,
+    protocols: Shared<channel::Protocols>,
+}
+
+/// A [`Node`] that doesn't keep the node running, for background tasks.
+#[derive(Clone)]
+struct WeakNode {
+    peer_id: PeerId,
+    commands: mpsc::WeakSender<Command>,
+    streams: libp2p_stream::Control,
+    ledger: Shared<Ledger>,
+    meter: Shared<Meter>,
+    protocols: Shared<channel::Protocols>,
+}
+
+impl WeakNode {
+    fn upgrade(&self) -> Option<Node> {
+        Some(Node {
+            peer_id: self.peer_id,
+            commands: self.commands.upgrade()?,
+            streams: self.streams.clone(),
+            ledger: self.ledger.clone(),
+            meter: self.meter.clone(),
+            protocols: self.protocols.clone(),
+        })
+    }
 }
 
 impl Node {
     /// Starts the node and returns once it's listening on every `config.listen` address.
-    pub async fn start(config: Config) -> Result<(Node, mpsc::UnboundedReceiver<Event>, IncomingChannels)> {
+    pub async fn start(config: Config) -> Result<(Node, mpsc::UnboundedReceiver<Event>)> {
         ensure_crypto_provider();
         let ledger: Shared<Ledger> = Arc::new(Mutex::new(config.ledger.clone()));
         #[cfg(feature = "tor")]
@@ -335,8 +365,7 @@ impl Node {
             swarm.add_external_address(addr);
         }
 
-        let mut streams = swarm.behaviour().stream.new_control();
-        let incoming = streams.accept(CHANNEL_PROTOCOL).expect("channel protocol registered once");
+        let streams = swarm.behaviour().stream.new_control();
         let (commands, command_rx) = mpsc::channel(32);
         let (events, event_rx) = mpsc::unbounded_channel();
         let meter: Shared<Meter> = Arc::default();
@@ -349,8 +378,19 @@ impl Node {
             requests: HashMap::new(),
         };
         tokio::spawn(EventLoop::new(swarm, command_rx, events, metering, config.relay.clone()).run());
-        let incoming = IncomingChannels::spawn(incoming, meter.clone());
-        Ok((Node { peer_id, commands, streams, ledger, meter }, event_rx, incoming))
+        let node = Node { peer_id, commands, streams, ledger, meter, protocols: Arc::default() };
+        Ok((node, event_rx))
+    }
+
+    fn downgrade(&self) -> WeakNode {
+        WeakNode {
+            peer_id: self.peer_id,
+            commands: self.commands.downgrade(),
+            streams: self.streams.clone(),
+            ledger: self.ledger.clone(),
+            meter: self.meter.clone(),
+            protocols: self.protocols.clone(),
+        }
     }
 
     pub fn peer_id(&self) -> PeerId {
@@ -423,19 +463,6 @@ impl Node {
         let (reply, rx) = oneshot::channel();
         self.command(Command::Reserve { relay_addr, relay, reply }).await?;
         rx.await.map_err(|_| Error::Shutdown)?
-    }
-
-    /// Opens a reliable, ordered message channel to a connected peer.
-    pub async fn open_channel(&self, peer: PeerId, label: &str) -> Result<Channel> {
-        let stream = self
-            .streams
-            .clone()
-            .open_stream(peer, CHANNEL_PROTOCOL)
-            .await
-            .map_err(|e| Error::OpenChannel(e.to_string()))?;
-        let mut channel = Channel { peer, label: label.to_owned(), stream, meter: self.meter.clone() };
-        channel.send(label.as_bytes()).await?;
-        Ok(channel)
     }
 
     /// Closes every connection to `peer`.
@@ -1056,156 +1083,6 @@ impl EventLoop {
             RrEvent::InboundFailure { peer, error, .. } => tracing::debug!(%peer, %error, "metering request from peer failed"),
             RrEvent::ResponseSent { .. } => {}
         }
-    }
-}
-
-/// A reliable, ordered message channel to one peer (the counterpart of an `RTCDataChannel`).
-pub struct Channel {
-    peer: PeerId,
-    label: String,
-    stream: Stream,
-    meter: Shared<Meter>,
-}
-
-impl Channel {
-    pub fn peer(&self) -> PeerId {
-        self.peer
-    }
-
-    pub fn label(&self) -> &str {
-        &self.label
-    }
-
-    /// Sends one message; waits while the peer's receive window is full.
-    pub async fn send(&mut self, message: &[u8]) -> Result<()> {
-        write_frame(&mut self.stream, message, self.peer, &self.meter).await
-    }
-
-    /// Next message, or `None` once the peer closed the channel.
-    pub async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
-        let message = read_frame(&mut self.stream).await?;
-        count_received(&self.meter, self.peer, &message);
-        Ok(message)
-    }
-
-    pub async fn close(mut self) -> Result<()> {
-        self.stream.close().await?;
-        Ok(())
-    }
-
-    /// Separate halves, so one task can receive while another sends.
-    pub fn split(self) -> (ChannelReader, ChannelWriter) {
-        let (read, write) = self.stream.split();
-        let reader = ChannelReader { peer: self.peer, read, meter: self.meter.clone() };
-        (reader, ChannelWriter { peer: self.peer, write, meter: self.meter })
-    }
-}
-
-/// Receiving half of a [`Channel`].
-pub struct ChannelReader {
-    peer: PeerId,
-    read: futures::io::ReadHalf<Stream>,
-    meter: Shared<Meter>,
-}
-
-impl ChannelReader {
-    /// Next message, or `None` once the peer closed the channel.
-    pub async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
-        let message = read_frame(&mut self.read).await?;
-        count_received(&self.meter, self.peer, &message);
-        Ok(message)
-    }
-}
-
-fn count_received(meter: &Shared<Meter>, peer: PeerId, message: &Option<Vec<u8>>) {
-    if let Some(message) = message {
-        lock(meter).record_received(peer, 4 + message.len());
-    }
-}
-
-/// Sending half of a [`Channel`].
-pub struct ChannelWriter {
-    peer: PeerId,
-    write: futures::io::WriteHalf<Stream>,
-    meter: Shared<Meter>,
-}
-
-impl ChannelWriter {
-    /// Sends one message; waits while the peer's receive window is full.
-    pub async fn send(&mut self, message: &[u8]) -> Result<()> {
-        write_frame(&mut self.write, message, self.peer, &self.meter).await
-    }
-
-    /// Closes our sending side; the peer's `recv` returns `None`.
-    pub async fn close(mut self) -> Result<()> {
-        self.write.close().await?;
-        Ok(())
-    }
-}
-
-async fn write_frame(
-    stream: &mut (impl futures::AsyncWrite + Unpin),
-    message: &[u8],
-    peer: PeerId,
-    meter: &Shared<Meter>,
-) -> Result<()> {
-    if message.len() > MAX_MESSAGE {
-        return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "message too large")));
-    }
-    stream.write_all(&(message.len() as u32).to_be_bytes()).await?;
-    stream.write_all(message).await?;
-    stream.flush().await?;
-    lock(meter).record(peer, 4 + message.len());
-    Ok(())
-}
-
-async fn read_frame(stream: &mut (impl futures::AsyncRead + Unpin)) -> Result<Option<Vec<u8>>> {
-    let mut len = [0u8; 4];
-    match stream.read_exact(&mut len).await {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_MESSAGE {
-        return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "message too large")));
-    }
-    let mut message = vec![0u8; len];
-    stream.read_exact(&mut message).await?;
-    Ok(Some(message))
-}
-
-/// Channels opened by remote peers, in the order their labels arrive.
-pub struct IncomingChannels {
-    rx: mpsc::Receiver<Channel>,
-}
-
-impl IncomingChannels {
-    fn spawn(mut streams: libp2p_stream::IncomingStreams, meter: Shared<Meter>) -> Self {
-        let (tx, rx) = mpsc::channel(16);
-        tokio::spawn(async move {
-            while let Some((peer, mut stream)) = streams.next().await {
-                let tx = tx.clone();
-                let meter = meter.clone();
-                // Read each label on its own task so one silent peer can't hold up the others.
-                tokio::spawn(async move {
-                    let label = match tokio::time::timeout(LABEL_TIMEOUT, read_frame(&mut stream)).await {
-                        Ok(Ok(Some(label))) => String::from_utf8_lossy(&label).into_owned(),
-                        outcome => {
-                            tracing::debug!(%peer, ?outcome, "dropping channel without a label");
-                            return;
-                        }
-                    };
-                    let _ = tx.send(Channel { peer, label, stream, meter }).await;
-                });
-            }
-        });
-        Self { rx }
-    }
-
-    /// Next incoming channel, or `None` once the node has shut down.
-    pub async fn next(&mut self) -> Option<Channel> {
-        self.rx.recv().await
     }
 }
 

@@ -32,8 +32,9 @@ async fn onion_only_refuses_settings_that_leak_the_ip() {
 async fn onion_only_peers_exchange_messages() {
     let _ = tracing_subscriber::fmt().with_env_filter("libp2p_rtc=info").try_init();
     let minutes = |m: u64| Duration::from_secs(60 * m);
-    let (a, _a_events, _a_in) = Node::start(Config::onion_only(Keypair::generate_ed25519(), onion_config("a"))).await.unwrap();
-    let (b, _b_events, mut b_in) = Node::start(Config::onion_only(Keypair::generate_ed25519(), onion_config("b"))).await.unwrap();
+    let (a, _a_events) = Node::start(Config::onion_only(Keypair::generate_ed25519(), onion_config("a"))).await.unwrap();
+    let (b, _b_events) = Node::start(Config::onion_only(Keypair::generate_ed25519(), onion_config("b"))).await.unwrap();
+    let mut b_in = b.accept("/test/tor/1").unwrap();
     let b_addrs = b.listen_addrs().await.unwrap();
     assert!(b_addrs.iter().all(|a| a.to_string().starts_with("/onion3/")), "only onion addresses: {b_addrs:?}");
 
@@ -51,7 +52,7 @@ async fn onion_only_peers_exchange_messages() {
     });
     dialled.await.expect("onion service never became reachable");
 
-    let mut a_ch = timeout(minutes(1), a.open_channel(b.peer_id(), "tor")).await.unwrap().unwrap();
+    let mut a_ch = timeout(minutes(1), a.open_channel(b.peer_id(), "/test/tor/1")).await.unwrap().unwrap();
     let mut b_ch = timeout(minutes(1), b_in.next()).await.unwrap().unwrap();
     a_ch.send(b"over tor").await.unwrap();
     assert_eq!(timeout(minutes(1), b_ch.recv()).await.unwrap().unwrap().unwrap(), b"over tor");

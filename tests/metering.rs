@@ -47,17 +47,18 @@ async fn relay_meters_peers_and_accepts_proof_of_work() {
         terms: Terms { free_allowance: MIB, pow_bytes_per_hash: 4096, ..Terms::default() },
         ..RelayLimits::default()
     });
-    let (relay, _relay_events, _relay_in) = Node::start(relay_config).await.unwrap();
+    let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
     let relay_addr: Multiaddr = relay.listen_addrs().await.unwrap().remove(0);
     relay.add_external_addr(relay_addr.iter().take(3).collect()).await.unwrap();
 
-    let (b, _b_events, mut b_in) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept("/test/bulk/1").unwrap();
     let circuit = timeout(T, b.reserve(relay_addr)).await.expect("timed out").unwrap();
-    let (a, mut a_events, _a_in) = Node::start(config()).await.unwrap();
+    let (a, mut a_events) = Node::start(config()).await.unwrap();
 
     // Within the allowance: 3 MiB through the relay.
     timeout(T, a.dial(b.peer_id(), vec![circuit.clone()])).await.expect("timed out").unwrap();
-    let mut a_ch = a.open_channel(b.peer_id(), "bulk").await.unwrap();
+    let mut a_ch = a.open_channel(b.peer_id(), "/test/bulk/1").await.unwrap();
     let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
     let receiving = tokio::spawn(async move {
         let mut got = 0;
