@@ -1,0 +1,15 @@
+[package]
+name = "libp2p-rtc"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+futures = "0.3.34"
+libp2p = { version = "0.57", features = ["tokio", "tcp", "quic", "noise", "yamux", "identify", "autonat", "relay", "dcutr", "ping", "macros", "dns"] }
+libp2p-stream = "0.5.0-alpha"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tracing = "0.1.44"
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

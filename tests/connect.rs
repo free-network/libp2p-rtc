@@ -1,0 +1,94 @@
+//! Nodes on loopback: direct connection, and a connection through a third node's relay.
+
+use std::time::Duration;
+
+use libp2p_rtc::{Config, Event, IncomingChannels, Keypair, Multiaddr, Node, RelayLimits};
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::time::timeout;
+
+const T: Duration = Duration::from_secs(20);
+
+fn config() -> Config {
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
+    let mut config = Config::new(Keypair::generate_ed25519());
+    config.listen = vec!["/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap(), "/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+    config
+}
+
+fn tcp_addr(addrs: &[Multiaddr]) -> Multiaddr {
+    addrs.iter().find(|a| a.to_string().contains("/tcp/")).unwrap().clone()
+}
+
+/// Waits for the first connection to `peer` and returns whether it's relayed.
+async fn connected_to(events: &mut UnboundedReceiver<Event>, peer: libp2p_rtc::PeerId) -> bool {
+    loop {
+        match timeout(T, events.recv()).await.expect("timed out").expect("node gone") {
+            Event::Connected { peer: p, relayed } if p == peer => return relayed,
+            _ => {}
+        }
+    }
+}
+
+/// Opens a channel from `a` to `b` and checks messages arrive whole, in order, both ways.
+async fn exchange(a: &Node, b: &Node, b_incoming: &mut IncomingChannels) {
+    let mut a_ch = timeout(T, a.open_channel(b.peer_id(), "files")).await.expect("timed out").unwrap();
+    let mut b_ch = timeout(T, b_incoming.next()).await.expect("timed out").unwrap();
+    assert_eq!(b_ch.label(), "files");
+    assert_eq!(b_ch.peer(), a.peer_id());
+
+    // Concurrently: send waits for the receiver to drain its window, like WebRTC's bufferedAmount.
+    let big: Vec<u8> = (0..1024 * 1024).map(|i| i as u8).collect();
+    let sending = async {
+        a_ch.send(b"hello").await.unwrap();
+        a_ch.send(&big).await.unwrap();
+        a_ch.send(b"").await.unwrap();
+    };
+    let receiving = async {
+        assert_eq!(b_ch.recv().await.unwrap().unwrap(), b"hello");
+        assert_eq!(b_ch.recv().await.unwrap().unwrap(), big);
+        assert_eq!(b_ch.recv().await.unwrap().unwrap(), b"");
+    };
+    timeout(T, async { tokio::join!(sending, receiving) }).await.expect("timed out");
+
+    b_ch.send(b"ack").await.unwrap();
+    assert_eq!(a_ch.recv().await.unwrap().unwrap(), b"ack");
+    a_ch.close().await.unwrap();
+    assert_eq!(b_ch.recv().await.unwrap(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_connection_carries_channels() {
+    let (a, mut a_events, _a_in) = Node::start(config()).await.unwrap();
+    let (b, _b_events, mut b_in) = Node::start(config()).await.unwrap();
+
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    assert!(!connected_to(&mut a_events, b.peer_id()).await);
+    exchange(&a, &b, &mut b_in).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relayed_connection_carries_channels() {
+    let mut relay_config = config();
+    relay_config.relay = Some(RelayLimits::default());
+    let (relay, _relay_events, _relay_in) = Node::start(relay_config).await.unwrap();
+    // A relay only serves reservations with a confirmed external address; on loopback that's its listen address.
+    let relay_addr = tcp_addr(&relay.listen_addrs().await.unwrap());
+    relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
+
+    let (b, _b_events, mut b_in) = Node::start(config()).await.unwrap();
+    let circuit = timeout(T, b.reserve(relay_addr)).await.expect("timed out").unwrap();
+    assert!(circuit.to_string().ends_with(&format!("/p2p-circuit/p2p/{}", b.peer_id())));
+
+    let (a, mut a_events, _a_in) = Node::start(config()).await.unwrap();
+    timeout(T, a.dial(b.peer_id(), vec![circuit])).await.expect("timed out").unwrap();
+    assert!(connected_to(&mut a_events, b.peer_id()).await, "first connection to B goes through the relay");
+    // On loopback DCUtR always succeeds; it closes the relayed connection, so open channels after.
+    loop {
+        match timeout(T, a_events.recv()).await.expect("timed out").unwrap() {
+            Event::HolePunched { peer } if peer == b.peer_id() => break,
+            Event::HolePunchFailed { peer, error } if peer == b.peer_id() => panic!("hole punch failed: {error}"),
+            _ => {}
+        }
+    }
+    exchange(&a, &b, &mut b_in).await;
+}

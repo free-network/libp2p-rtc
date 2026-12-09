@@ -57,7 +57,10 @@ plain async methods. Channels bypass the task: `libp2p-stream` hands out streams
    the returned circuit address `/…/p2p/<relay>/p2p-circuit/p2p/<callee>`.
 3. The caller dials that address. Once the relayed connection is up, DCUtR on both sides
    exchanges observed addresses over it and dials simultaneously. On success the app gets
-   `Event::HolePunched` and new streams use the direct connection; otherwise traffic stays relayed.
+   `Event::HolePunched` and the node closes the relayed connections to that peer (libp2p-stream
+   picks a random connection per stream, so leaving them open would keep spending relay quota).
+   Channels opened on the relayed connection close with it: open channels after
+   `HolePunched` / `HolePunchFailed`, or reopen them. Otherwise traffic stays relayed.
 
 ### Channels
 
