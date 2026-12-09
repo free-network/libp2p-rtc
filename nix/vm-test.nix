@@ -11,6 +11,9 @@
 # Cone: Linux masquerade keeps the source port, so a mapping is reused for every destination
 # and DCUtR can punch through. Symmetric: `random-fully` picks a new port per destination, so
 # the address the relay observed is useless to the other peer and traffic stays relayed.
+#
+# Tor: the relay host also runs a private Tor network with chutney (4 authorities, 5 relays).
+# Its Arti client config (authorities, fallback caches) is copied to alice and carol.
 { pkgs, package }:
 let
   inherit (pkgs) lib;
@@ -18,6 +21,12 @@ let
   signal = "${relayIp}:7000";
   quota = 4 * 1024 * 1024;
   demo = lib.getExe package;
+  chutney = pkgs.callPackage ./chutney.nix { };
+  artiConfig = "/etc/arti-test-network.toml";
+  # Clearnet + onion service, or onion-only, both pointed at the private Tor network.
+  torFlags = name: onionOnly:
+    "--onion-dir /var/lib/rtc-${name} --tor-config ${artiConfig}"
+    + lib.optionalString onionOnly " --onion-only";
 
   common = {
     networking.firewall.enable = false;
@@ -69,11 +78,19 @@ let
         address = "10.10.${toString lanVlan}.1";
         interface = "eth1";
       };
-      # Started by the test script once the relay is up.
-      systemd.services.rtc-serve = {
-        environment.RUST_LOG = "info";
-        serviceConfig.ExecStart = "${demo} serve --signal ${signal} --name ${name} --relay";
-      };
+      # Started by the test script once the relay (and for Tor, the Tor network) is up.
+      systemd.services =
+        let
+          serve = name: flags: {
+            environment.RUST_LOG = "info";
+            serviceConfig.ExecStart = "${demo} serve --signal ${signal} --name ${name} ${flags}";
+          };
+        in
+        {
+          rtc-serve = serve name "--relay";
+          rtc-serve-tor = serve "${name}-tor" (torFlags "${name}-tor" false);
+          rtc-serve-hidden = serve "${name}-hidden" (torFlags "${name}-hidden" true);
+        };
     };
 in
 pkgs.testers.runNixOSTest {
@@ -86,6 +103,29 @@ pkgs.testers.runNixOSTest {
       networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
         { address = relayIp; prefixLength = 24; }
       ];
+      virtualisation.memorySize = lib.mkForce 1024; # nine tor processes
+      systemd.services.chutney = {
+        wantedBy = [ "multi-user.target" ];
+        after = [ "network-online.target" ];
+        wants = [ "network-online.target" ];
+        path = [ chutney ];
+        environment = {
+          CHUTNEY_DATA_DIR = "/var/lib/chutney";
+          CHUTNEY_LISTEN_ADDRESS = relayIp; # reachable from behind the NATs
+        };
+        # Leaves the tor processes running; writes nodes/arti.toml for embedded Arti clients.
+        script = ''
+          chutney init --net-from-script-path ${./tor-net.py}
+          chutney bootstrap
+        '';
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          StateDirectory = "chutney";
+          WorkingDirectory = "/var/lib/chutney";
+          TimeoutStartSec = "15min";
+        };
+      };
       systemd.services =
         let
           service = after: args: {
@@ -143,5 +183,30 @@ pkgs.testers.runNixOSTest {
 
     with subtest("metered relay: a transfer over the circuit quota is cut off"):
         print(send("carol", 2 * ${toString quota}, "fail"))
+
+    relay.wait_for_unit("chutney.service", timeout=900)
+    arti_config = relay.succeed("cat /var/lib/chutney/nodes/arti.toml")
+    for client in (alice, carol):
+        client.succeed(f"cat > ${artiConfig} <<'EOF'\n{arti_config}\nEOF")
+    for unit, name in (("rtc-serve-tor", "carol-tor"), ("rtc-serve-hidden", "carol-hidden")):
+        carol.succeed(f"systemctl start {unit}")
+        carol.wait_until_succeeds(f"journalctl -u {unit} | grep -q 'published as {name}'", timeout=300)
+
+    def send_tor(to, flags):
+        # The onion descriptor takes a while to publish, so retry until it's reachable.
+        return alice.wait_until_succeeds(
+            f"${demo} send --signal ${signal} --to {to} --bytes 1048576 --expect tor {flags} 2>&1",
+            timeout=600,
+        )
+
+    with subtest("tor fallback: carol's clearnet addresses are unreachable, her onion service isn't"):
+        print(send_tor("carol-tor", "${torFlags "alice-tor" false}"))
+
+    with subtest("onion-only: only onion addresses are published, and the transfer goes over Tor"):
+        published = alice.succeed(
+            "exec 3<>/dev/tcp/${relayIp}/7000; echo 'GET carol-hidden' >&3; head -1 <&3"
+        )
+        assert "/onion3/" in published and "/ip4/" not in published, published
+        print(send_tor("carol-hidden", "${torFlags "alice-hidden" true}"))
   '';
 }

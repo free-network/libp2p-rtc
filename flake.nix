@@ -43,7 +43,7 @@
       checks = forAll (pkgs: {
         vm = import ./nix/vm-test.nix {
           inherit pkgs;
-          package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          package = self.packages.${pkgs.stdenv.hostPlatform.system}.tor;
         };
       });
 
