@@ -88,6 +88,42 @@ fn with_id(addr: Multiaddr, id: PeerId) -> Option<Multiaddr> {
     }
 }
 
+/// A record names at most this many addresses. Hosts can have well over a hundred (IPv6 temporary
+/// addresses, QUIC and TCP each): Kademlia drops messages over 16 KiB, and dialling them all takes
+/// minutes.
+pub(crate) const MAX_RECORD_ADDRS: usize = 32;
+
+/// Dial preference: relay circuits (they work from anywhere; DCUtR upgrades them), then public,
+/// private, and loopback or link-local addresses.
+pub(crate) fn rank(addr: &Multiaddr) -> u8 {
+    use std::net::IpAddr;
+    if addr.iter().any(|p| p == Protocol::P2pCircuit) {
+        return 0;
+    }
+    let ip = addr.iter().find_map(|p| match p {
+        Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
+        Protocol::Ip6(ip) => Some(IpAddr::V6(ip)),
+        _ => None,
+    });
+    match ip {
+        None => 1, // DNS names, onion addresses
+        Some(IpAddr::V4(ip)) if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() => 3,
+        Some(IpAddr::V6(ip)) if ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unspecified() => 3,
+        Some(IpAddr::V4(ip)) if ip.is_private() || ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64 => 2,
+        Some(IpAddr::V6(ip)) if ip.is_unique_local() => 2,
+        Some(_) => 1,
+    }
+}
+
+/// The addresses to publish: deduplicated, best first, at most [`MAX_RECORD_ADDRS`].
+pub(crate) fn record_addrs(mut addrs: Vec<Multiaddr>) -> Vec<Multiaddr> {
+    let mut seen = std::collections::HashSet::new();
+    addrs.retain(|a| seen.insert(a.clone()));
+    addrs.sort_by_key(rank);
+    addrs.truncate(MAX_RECORD_ADDRS);
+    addrs
+}
+
 pub(crate) fn kad_key(peer: &PeerId) -> kad::RecordKey {
     kad::RecordKey::new(&[KEY_PREFIX, &peer.to_bytes()].concat())
 }
@@ -149,5 +185,27 @@ mod tests {
         let last = tampered.len() - 1;
         tampered[last] ^= 1;
         assert!(!acceptable(&kad::Record::new(kad_key(&peer), tampered), None));
+    }
+
+    #[test]
+    fn records_of_hosts_with_many_addresses_stay_small_and_lead_with_circuits() {
+        let key = Keypair::generate_ed25519();
+        let (peer, relay) = (key.public().to_peer_id(), PeerId::random());
+        let mut addrs: Vec<Multiaddr> = vec!["/ip4/127.0.0.1/udp/1/quic-v1".parse().unwrap(), "/ip4/192.168.1.2/udp/1/quic-v1".parse().unwrap()];
+        for i in 0..70u16 {
+            addrs.push(format!("/ip6/2001:db8::{i:x}/udp/58504/quic-v1").parse().unwrap());
+            addrs.push(format!("/ip6/2001:db8::{i:x}/tcp/58504").parse().unwrap());
+        }
+        addrs.push(format!("/ip4/65.21.82.174/udp/4001/quic-v1/p2p/{relay}/p2p-circuit/p2p/{peer}").parse().unwrap());
+        addrs.push(addrs[3].clone()); // duplicate
+        let picked = record_addrs(addrs);
+        assert_eq!(picked.len(), MAX_RECORD_ADDRS);
+        assert_eq!(rank(&picked[0]), 0, "circuit first");
+        assert!(!picked.iter().any(|a| rank(a) == 3), "loopback cut first");
+        let signed = sign(&key, &picked);
+        assert!(signed.len() < 8 * 1024, "{} bytes", signed.len());
+        assert_eq!(rank(&"/ip4/192.168.1.2/tcp/1".parse().unwrap()), 2);
+        assert_eq!(rank(&"/ip6/fe80::1/tcp/1".parse().unwrap()), 3);
+        assert_eq!(rank(&"/dns4/example.com/tcp/1".parse().unwrap()), 1);
     }
 }

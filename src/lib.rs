@@ -516,6 +516,10 @@ impl Node {
                 Err(_) => tracing::warn!(%relay, "relay didn't answer identify in time; hole punching may fail"),
             }
         }
+        // libp2p tries 8 addresses at a time, in order: circuits first, so a peer with many
+        // unreachable addresses is still reached at once (DCUtR then goes direct).
+        let mut addrs = addrs;
+        addrs.sort_by_key(discovery::rank);
         self.dial_direct(peer, addrs).await
     }
 
@@ -1278,13 +1282,8 @@ impl EventLoop {
     }
 
     fn record_addrs(&self) -> Vec<Multiaddr> {
-        let (mut addrs, external) = self.our_addrs();
-        for addr in external {
-            if !addrs.contains(&addr) {
-                addrs.push(addr);
-            }
-        }
-        addrs
+        let (listen, external) = self.our_addrs();
+        discovery::record_addrs(external.into_iter().chain(listen).collect())
     }
 
     /// Publishes our record when our addresses changed or it's due, once there's anyone to tell.

@@ -219,7 +219,11 @@ three ways:
 
 To connect to a peer, the node tries the hint's addresses and those it already knows (including
 the DHT routing table). If that fails, it takes the cached flooded record or looks the peer up in
-the DHT, and dials what it finds.
+the DHT, and dials what it finds. Relay circuits are dialled first, then public, private and
+loopback addresses; DCUtR upgrades a relayed connection to a direct one.
+
+A node's record (hint, flood, DHT) names at most 32 of its addresses, in that order: hosts with
+many IPv6 addresses would otherwise exceed Kademlia's 16 KiB messages.
 
 ## Admin API
 
