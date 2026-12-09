@@ -2,7 +2,7 @@
 //!
 //!   rtc-demo signal --listen 0.0.0.0:7000
 //!   rtc-demo serve  --signal HOST:7000 --name bob [--relay]   (relay address published as "relay";
-//!                                                             run one with rtc-relay)
+//!                                                             run one with rtc-node --is-relay)
 //!   rtc-demo send   --signal HOST:7000 --to bob --bytes N [--expect direct|relayed|tor|fail]
 //!
 //! With `--features tor`, `serve` and `send` also take `--onion-dir DIR` (host an onion service

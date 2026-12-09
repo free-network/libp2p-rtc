@@ -1,5 +1,6 @@
-# services.libp2p-rtc-relay: a public libp2p-rtc relay (src/bin/rtc-relay.rs). Clients add one of
-# the addresses in /var/lib/libp2p-rtc-relay/addrs to their relay settings.
+# services.libp2p-rtc-relay: a public libp2p-rtc relay (`rtc-node --is-relay`, src/bin/rtc-node).
+# Clients add one of the addresses in /var/lib/libp2p-rtc-relay/addrs to their relay settings.
+# Its WebSocket and admin API listen on `wsListen` (loopback): `curl localhost:7700/admin`.
 {
   config,
   lib,
@@ -21,7 +22,7 @@ in
     enable = lib.mkEnableOption "a public libp2p-rtc relay";
     package = lib.mkOption {
       type = lib.types.package;
-      description = "libp2p-rtc package providing `rtc-relay`.";
+      description = "libp2p-rtc package providing `rtc-node`.";
     };
     externalAddress = lib.mkOption {
       type = lib.types.str;
@@ -73,6 +74,11 @@ in
       default = null;
       description = "Proof-of-work exchange rate: credit per expected SHA-256 hash.";
     };
+    wsListen = lib.mkOption {
+      type = lib.types.str;
+      default = "127.0.0.1:7700";
+      description = "Address of the node's WebSocket and admin API.";
+    };
     logLevel = lib.mkOption {
       type = lib.types.str;
       default = "info,libp2p_rtc=debug";
@@ -90,7 +96,12 @@ in
       serviceConfig = {
         ExecStart = lib.escapeShellArgs (
           [
-            (lib.getExe' cfg.package "rtc-relay")
+            (lib.getExe' cfg.package "rtc-node")
+            "--is-relay"
+            "--dns"
+            "false" # a relay never dials by name
+            "--ws-listen"
+            cfg.wsListen
             "--state-dir"
             stateDir
             "--external-ip"

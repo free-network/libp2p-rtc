@@ -1,7 +1,7 @@
 # End-to-end scenarios over real NATs.
 #
 #                 "internet" vlan 1, 198.51.100.0/24
-#   relay .10 (signal server, rtc-relay via the NixOS module with a 4 MiB circuit quota, public peer)
+#   relay .10 (signal server, rtc-node --is-relay via the NixOS module with a 4 MiB circuit quota, public peer)
 #      │
 #   ┌──┴───────────────┬───────────────────┐
 #   routerA .1 (cone)  routerB .2 (cone)   routerC .3 (symmetric)

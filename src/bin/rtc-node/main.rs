@@ -105,7 +105,7 @@ async fn serve(cli: Settings, effective: Settings, config_path: PathBuf, mut ter
     let (node, mut node_events) = Node::start(config).await?;
     tracing::info!(peer_id = %node.peer_id(), "node started");
 
-    // For operators: the addresses clients put in their relay settings (as rtc-relay did).
+    // For operators: the addresses clients put in their relay settings.
     let external = effective.external_addrs()?;
     if !external.is_empty() {
         let dialable: Vec<String> = external.iter().map(|a| format!("{a}/p2p/{}", node.peer_id())).collect();

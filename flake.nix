@@ -44,7 +44,7 @@
                 pkgs.xz
                 pkgs.sqlite
               ];
-              meta.mainProgram = "rtc-demo";
+              meta.mainProgram = "rtc-node";
             };
         in
         {
