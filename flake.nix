@@ -111,10 +111,32 @@
                 "x86_64-pc-windows-gnu"
               ];
             })
-            # zig 0.16's lld rejects aws-lc-sys objects ("undefined symbol: "); 0.15 links them.
-            (pkgs.cargo-zigbuild.override { zig = pkgs.zig_0_15; })
+            pkgs.cargo-zigbuild
           ];
           SDKROOT = self.packages.${pkgs.stdenv.hostPlatform.system}.macosx-sdk;
+          # Rust's std links -lsynchronization (WaitOnAddress) on windows-gnu; zig's mingw only has
+          # the api-ms-win-core-synch-l1-2-0 apiset, so build that import library under the name.
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = "-L ${
+            pkgs.runCommand "libsynchronization" { nativeBuildInputs = [ pkgs.zig ]; } ''
+              export HOME=$TMPDIR
+              mkdir $out
+              printf 'LIBRARY api-ms-win-core-synch-l1-2-0.dll\nEXPORTS\nWaitOnAddress\nWakeByAddressAll\nWakeByAddressSingle\n' > synch.def
+              zig dlltool -m i386:x86-64 -d synch.def -l $out/libsynchronization.a
+            ''
+          }";
+          # if-watch declares a cdylib, for which rustc passes `-Wl,-exported_symbols_list -Wl,<file>`
+          # as two arguments; zig then reads the next flag as the file. Rejoin them for zig.
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER = pkgs.writeShellScript "zigcc-aarch64-macos" ''
+            args=()
+            while [ $# -gt 0 ]; do
+              if [ "$1" = -Wl,-exported_symbols_list ] && [[ "''${2-}" == -Wl,* ]]; then
+                args+=("-Wl,-exported_symbols_list,''${2#-Wl,}"); shift 2
+              else
+                args+=("$1"); shift
+              fi
+            done
+            exec cargo-zigbuild zig cc -- -g -fno-sanitize=all -target aarch64-macos-none "''${args[@]}"
+          '';
         };
       });
     };
