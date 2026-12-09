@@ -50,7 +50,7 @@ Each person runs a node next to their browser and serves the app (or opens it fr
 hosted):
 
 ```sh
-cargo run --bin rtc-node -- --allow-origin http://127.0.0.1:8080
+cargo run --bin rtc-node -- --allow-origin http://127.0.0.1:8080 --allow-origin http://localhost:8080
 python3 -m http.server 8080 -b 127.0.0.1 -d examples/call
 ```
 
@@ -62,7 +62,9 @@ to a direct connection when it can.
 - **Hints:** a peer ID alone is enough. Pasting the other side's *hint* as well ("Your hint" on
   their page) skips the lookup and connects faster.
 - **`--allow-origin`:** browsers send the page's origin, and the node refuses origins not on this
-  list, so other websites can't use your node. List the origin the app is served from.
+  list, so other websites can't use your node. List the origin the app is served from. `localhost` and `127.0.0.1` are
+  different origins to a browser; list each one you use. A 403 on the WebSocket handshake means
+  the page's origin isn't listed.
 
 ## How it works
 
