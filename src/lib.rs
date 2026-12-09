@@ -14,6 +14,8 @@ use libp2p::{autonat, core::transport::ListenerId, dcutr, identify, noise, ping,
 use libp2p::{Stream, StreamProtocol};
 use tokio::sync::{mpsc, oneshot};
 
+pub mod metering;
+
 #[cfg(feature = "tor")]
 mod tor;
 #[cfg(feature = "tor")]

@@ -1,0 +1,332 @@
+//! Reciprocity for relaying: signed byte receipts, a bilateral credit ledger, and proof-of-work
+//! as an alternative way to pay. See DESIGN.md, "Relays and metering".
+//!
+//! Units are bytes throughout. A peer's balance with us is what it has given us (bytes it relayed
+//! for us, plus bytes bought with proof-of-work) minus what we have given it (bytes we relayed for
+//! it). We relay for a peer while `balance + free_allowance > 0`.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use libp2p::identity::{Keypair, PublicKey};
+use libp2p::PeerId;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// "`payer` has sent `bytes` through `relay` so far in `epoch`". Cumulative, so a newer receipt
+/// replaces an older one and replaying an old one changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub relay: PeerId,
+    pub payer: PeerId,
+    /// Random per payer run; counters restart at 0 in a new epoch.
+    pub epoch: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedReceipt {
+    pub receipt: Receipt,
+    /// The payer's public key, protobuf-encoded; must hash to `receipt.payer`.
+    pub public_key: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum MeteringError {
+    #[error("receipt signature or key doesn't match its payer")]
+    BadSignature,
+    #[error("receipt is for relay {0}, not us")]
+    WrongRelay(PeerId),
+    #[error("receipt for payer {0} came from another peer")]
+    WrongPayer(PeerId),
+    #[error("unknown or expired proof-of-work challenge")]
+    UnknownChallenge,
+    #[error("proof-of-work solution doesn't have enough leading zero bits")]
+    BadSolution,
+    #[error("asked for {0} bytes of credit; the limit per challenge is {1}")]
+    TooMuchCredit(u64, u64),
+}
+
+fn encode<T: Serialize>(value: &T) -> Vec<u8> {
+    serde_json::to_vec(value).expect("metering types serialize")
+}
+
+impl Receipt {
+    pub fn sign(self, keypair: &Keypair) -> SignedReceipt {
+        let signature = keypair.sign(&encode(&self)).expect("ed25519/secp256k1/ecdsa keys can sign");
+        SignedReceipt { receipt: self, public_key: keypair.public().encode_protobuf(), signature }
+    }
+}
+
+impl SignedReceipt {
+    pub fn verify(&self) -> Result<&Receipt, MeteringError> {
+        let key = PublicKey::try_decode_protobuf(&self.public_key).map_err(|_| MeteringError::BadSignature)?;
+        if key.to_peer_id() != self.receipt.payer || !key.verify(&encode(&self.receipt), &self.signature) {
+            return Err(MeteringError::BadSignature);
+        }
+        Ok(&self.receipt)
+    }
+}
+
+/// Find `counter` so that SHA-256(challenge ‖ counter) starts with `difficulty` zero bits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Challenge {
+    pub issuer: PeerId,
+    pub payer: PeerId,
+    pub nonce: [u8; 16],
+    pub difficulty: u8,
+    /// Credit granted for a valid solution.
+    pub bytes: u64,
+}
+
+impl Challenge {
+    fn digest(&self, counter: u64) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(encode(self));
+        hasher.update(counter.to_le_bytes());
+        hasher.finalize().into()
+    }
+
+    pub fn is_solved_by(&self, counter: u64) -> bool {
+        leading_zero_bits(&self.digest(counter)) >= u32::from(self.difficulty)
+    }
+
+    /// Brute force; expected 2^difficulty hashes. Run it off the async runtime.
+    pub fn solve(&self) -> u64 {
+        (0..).find(|&counter| self.is_solved_by(counter)).expect("a solution exists below 2^64")
+    }
+}
+
+fn leading_zero_bits(hash: &[u8]) -> u32 {
+    let mut bits = 0;
+    for byte in hash {
+        bits += byte.leading_zeros();
+        if *byte != 0 {
+            break;
+        }
+    }
+    bits
+}
+
+/// What a peer has to do to be relayed, set by the relay.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Terms {
+    /// Credit every peer starts with, so newcomers can connect before they've contributed.
+    pub free_allowance: u64,
+    /// Exchange rate for proof-of-work: credit per expected hash. A solution at difficulty `d`
+    /// is expected to take 2^d hashes. Tune to what a relay's bandwidth is worth vs. CPU time.
+    pub pow_bytes_per_hash: u64,
+    /// Most credit one challenge can buy; bounds the difficulty (and the time to solve).
+    pub max_pow_bytes: u64,
+    pub challenge_ttl: Duration,
+}
+
+impl Default for Terms {
+    fn default() -> Self {
+        Self {
+            free_allowance: 16 * 1024 * 1024,
+            // ~10 M SHA-256/s per core buys ~10 MiB/s of relaying: CPU is cheap next to bandwidth.
+            pow_bytes_per_hash: 1,
+            max_pow_bytes: 1024 * 1024 * 1024,
+            challenge_ttl: Duration::from_secs(10 * 60),
+        }
+    }
+}
+
+impl Terms {
+    /// The difficulty, and the credit actually granted (rounded up to a power of two of hashes).
+    pub fn price(&self, bytes: u64) -> Result<(u8, u64), MeteringError> {
+        if bytes > self.max_pow_bytes {
+            return Err(MeteringError::TooMuchCredit(bytes, self.max_pow_bytes));
+        }
+        let hashes = bytes.div_ceil(self.pow_bytes_per_hash.max(1)).max(1);
+        let difficulty = 64 - (hashes - 1).leading_zeros(); // ceil(log2(hashes))
+        let granted = (1u64 << difficulty).saturating_mul(self.pow_bytes_per_hash.max(1));
+        Ok((difficulty as u8, granted))
+    }
+}
+
+/// One counterparty's account.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Account {
+    /// Bytes we relayed for them, from their receipts: latest cumulative count per epoch.
+    pub relayed_for_them: HashMap<u64, u64>,
+    /// Bytes they relayed for us, from the receipts we issued: latest count per our epoch.
+    pub relayed_for_us: HashMap<u64, u64>,
+    /// Credit they bought from us with proof-of-work.
+    pub pow_credit: u64,
+}
+
+impl Account {
+    /// Positive: they've given us more than we've given them.
+    pub fn balance(&self) -> i128 {
+        let given: u64 = self.relayed_for_us.values().sum::<u64>().saturating_add(self.pow_credit);
+        let taken: u64 = self.relayed_for_them.values().sum();
+        i128::from(given) - i128::from(taken)
+    }
+}
+
+/// Bilateral ledger: our view of every peer we've relayed for or been relayed by. Serializable
+/// so the app can persist it; the free allowance is per peer, so wiping it only helps newcomers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Ledger {
+    pub accounts: HashMap<PeerId, Account>,
+    #[serde(skip)]
+    challenges: HashMap<[u8; 16], (Challenge, Option<Instant>)>,
+}
+
+impl Ledger {
+    pub fn balance(&self, peer: &PeerId) -> i128 {
+        self.accounts.get(peer).map_or(0, Account::balance)
+    }
+
+    /// Whether we (as a relay) should accept another reservation or circuit from `peer`.
+    pub fn may_relay_for(&self, peer: &PeerId, terms: &Terms) -> bool {
+        self.balance(peer) + i128::from(terms.free_allowance) > 0
+    }
+
+    /// Records a receipt a payer sent us (we're the relay). Returns the newly credited bytes.
+    pub fn apply_receipt(&mut self, us: PeerId, from: PeerId, signed: &SignedReceipt) -> Result<u64, MeteringError> {
+        let receipt = signed.verify()?;
+        if receipt.relay != us {
+            return Err(MeteringError::WrongRelay(receipt.relay));
+        }
+        if receipt.payer != from {
+            return Err(MeteringError::WrongPayer(receipt.payer));
+        }
+        let seen = self.accounts.entry(from).or_default().relayed_for_them.entry(receipt.epoch).or_default();
+        let delta = receipt.bytes.saturating_sub(*seen);
+        *seen = (*seen).max(receipt.bytes);
+        Ok(delta)
+    }
+
+    /// Records a receipt we issued to `relay` for bytes it carried for us.
+    pub fn record_issued(&mut self, receipt: &Receipt) {
+        let seen = self.accounts.entry(receipt.relay).or_default().relayed_for_us.entry(receipt.epoch).or_default();
+        *seen = (*seen).max(receipt.bytes);
+    }
+
+    /// Issues a single-use proof-of-work challenge worth (about) `bytes` of credit.
+    pub fn issue_challenge(&mut self, us: PeerId, payer: PeerId, bytes: u64, terms: &Terms) -> Result<Challenge, MeteringError> {
+        let (difficulty, granted) = terms.price(bytes)?;
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).expect("OS randomness");
+        let challenge = Challenge { issuer: us, payer, nonce, difficulty, bytes: granted };
+        let now = Instant::now();
+        self.challenges.retain(|_, (_, expires)| expires.is_none_or(|e| e > now));
+        self.challenges.insert(nonce, (challenge.clone(), now.checked_add(terms.challenge_ttl)));
+        Ok(challenge)
+    }
+
+    /// Checks a solution and credits the payer. Each challenge pays out once.
+    pub fn redeem(&mut self, from: PeerId, nonce: [u8; 16], counter: u64) -> Result<u64, MeteringError> {
+        let Some((challenge, expires)) = self.challenges.get(&nonce) else {
+            return Err(MeteringError::UnknownChallenge);
+        };
+        if challenge.payer != from || expires.is_some_and(|e| e <= Instant::now()) {
+            return Err(MeteringError::UnknownChallenge);
+        }
+        if !challenge.is_solved_by(counter) {
+            return Err(MeteringError::BadSolution);
+        }
+        let (challenge, _) = self.challenges.remove(&nonce).expect("checked above");
+        self.accounts.entry(from).or_default().pow_credit += challenge.bytes;
+        Ok(challenge.bytes)
+    }
+}
+
+/// Wire protocol between a relayed peer and its relay (`/libp2p-rtc/metering/1`, CBOR).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum Request {
+    Receipt(SignedReceipt),
+    Challenge { bytes: u64 },
+    Solution { nonce: [u8; 16], counter: u64 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum Response {
+    Accepted,
+    Challenge(Challenge),
+    Credited { bytes: u64 },
+    Rejected(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids() -> (Keypair, PeerId, PeerId) {
+        let payer = Keypair::generate_ed25519();
+        let payer_id = payer.public().to_peer_id();
+        (payer, payer_id, PeerId::random())
+    }
+
+    #[test]
+    fn receipts_are_signed_cumulative_and_replay_safe() {
+        let (payer, payer_id, relay) = ids();
+        let mut ledger = Ledger::default();
+        let receipt = |bytes| Receipt { relay, payer: payer_id, epoch: 7, bytes }.sign(&payer);
+
+        assert_eq!(ledger.apply_receipt(relay, payer_id, &receipt(1000)), Ok(1000));
+        assert_eq!(ledger.apply_receipt(relay, payer_id, &receipt(1500)), Ok(500));
+        assert_eq!(ledger.apply_receipt(relay, payer_id, &receipt(1000)), Ok(0), "old receipt replayed");
+        assert_eq!(ledger.balance(&payer_id), -1500);
+
+        let mut forged = receipt(1);
+        forged.receipt.bytes = 0;
+        assert_eq!(ledger.apply_receipt(relay, payer_id, &forged), Err(MeteringError::BadSignature));
+        assert_eq!(ledger.apply_receipt(PeerId::random(), payer_id, &receipt(9)), Err(MeteringError::WrongRelay(relay)));
+        assert_eq!(ledger.apply_receipt(relay, PeerId::random(), &receipt(9)), Err(MeteringError::WrongPayer(payer_id)));
+    }
+
+    #[test]
+    fn allowance_then_debt_then_pow_repays() {
+        let (payer, payer_id, relay) = ids();
+        let terms = Terms { free_allowance: 1000, pow_bytes_per_hash: 64, ..Terms::default() };
+        let mut ledger = Ledger::default();
+        assert!(ledger.may_relay_for(&payer_id, &terms), "newcomers get the allowance");
+
+        let used = Receipt { relay, payer: payer_id, epoch: 1, bytes: 5000 }.sign(&payer);
+        ledger.apply_receipt(relay, payer_id, &used).unwrap();
+        assert!(!ledger.may_relay_for(&payer_id, &terms), "4000 bytes over the allowance");
+
+        let challenge = ledger.issue_challenge(relay, payer_id, 8000, &terms).unwrap();
+        assert_eq!((challenge.difficulty, challenge.bytes), (7, 8192), "8000/64 → 2^7 hashes");
+        let counter = challenge.solve();
+        assert_eq!(ledger.redeem(PeerId::random(), challenge.nonce, counter), Err(MeteringError::UnknownChallenge));
+        assert_eq!(ledger.redeem(payer_id, challenge.nonce, counter), Ok(8192));
+        assert_eq!(ledger.redeem(payer_id, challenge.nonce, counter), Err(MeteringError::UnknownChallenge), "single use");
+        assert!(ledger.may_relay_for(&payer_id, &terms));
+        assert_eq!(ledger.balance(&payer_id), 8192 - 5000);
+    }
+
+    #[test]
+    fn wrong_solutions_are_rejected() {
+        let (_, payer_id, relay) = ids();
+        let terms = Terms { pow_bytes_per_hash: 1, ..Terms::default() };
+        let mut ledger = Ledger::default();
+        let challenge = ledger.issue_challenge(relay, payer_id, 1 << 12, &terms).unwrap();
+        let wrong = (0..).find(|&c| !challenge.is_solved_by(c)).unwrap();
+        assert_eq!(ledger.redeem(payer_id, challenge.nonce, wrong), Err(MeteringError::BadSolution));
+        assert!(ledger.issue_challenge(relay, payer_id, terms.max_pow_bytes + 1, &terms).is_err());
+    }
+
+    #[test]
+    fn issued_receipts_count_as_credit_from_the_relay() {
+        let (_, payer_id, relay) = ids();
+        let mut ledger = Ledger::default();
+        ledger.record_issued(&Receipt { relay, payer: payer_id, epoch: 3, bytes: 700 });
+        ledger.record_issued(&Receipt { relay, payer: payer_id, epoch: 3, bytes: 500 });
+        assert_eq!(ledger.balance(&relay), 700, "the relay carried 700 bytes for us");
+        let json = serde_json::to_string(&ledger).unwrap();
+        let restored: Ledger = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.balance(&relay), 700);
+    }
+
+    #[test]
+    fn leading_zeros() {
+        assert_eq!(leading_zero_bits(&[0, 0, 0b0001_0000, 0xff]), 19);
+        assert_eq!(leading_zero_bits(&[0xff]), 0);
+    }
+}
