@@ -24,7 +24,8 @@ let
   chutney = pkgs.callPackage ./chutney.nix { };
   artiConfig = "/etc/arti-test-network.toml";
   # Clearnet + onion service, or onion-only, both pointed at the private Tor network.
-  torFlags = name: onionOnly:
+  torFlags =
+    name: onionOnly:
     "--onion-dir /var/lib/rtc-${name} --tor-config ${artiConfig}"
     + lib.optionalString onionOnly " --onion-only";
 
@@ -37,15 +38,28 @@ let
   };
 
   router =
-    { wan, lanVlan, symmetric }:
+    {
+      wan,
+      lanVlan,
+      symmetric,
+    }:
     {
       imports = [ common ];
-      virtualisation.vlans = [ 1 lanVlan ];
+      virtualisation.vlans = [
+        1
+        lanVlan
+      ];
       networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
-        { address = wan; prefixLength = 24; }
+        {
+          address = wan;
+          prefixLength = 24;
+        }
       ];
       networking.interfaces.eth2.ipv4.addresses = lib.mkForce [
-        { address = "10.10.${toString lanVlan}.1"; prefixLength = 24; }
+        {
+          address = "10.10.${toString lanVlan}.1";
+          prefixLength = 24;
+        }
       ];
       boot.kernel.sysctl."net.ipv4.ip_forward" = 1;
       networking.nftables.enable = true;
@@ -72,7 +86,10 @@ let
       imports = [ common ];
       virtualisation.vlans = [ lanVlan ];
       networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
-        { address = "10.10.${toString lanVlan}.2"; prefixLength = 24; }
+        {
+          address = "10.10.${toString lanVlan}.2";
+          prefixLength = 24;
+        }
       ];
       networking.defaultGateway = {
         address = "10.10.${toString lanVlan}.1";
@@ -97,57 +114,82 @@ pkgs.testers.runNixOSTest {
   name = "libp2p-rtc";
 
   nodes = {
-    relay = {
-      imports = [ common ];
-      virtualisation.vlans = [ 1 ];
-      networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
-        { address = relayIp; prefixLength = 24; }
-      ];
-      virtualisation.memorySize = lib.mkForce 1024; # nine tor processes
-      systemd.services.chutney = {
-        wantedBy = [ "multi-user.target" ];
-        after = [ "network-online.target" ];
-        wants = [ "network-online.target" ];
-        path = [ chutney ];
-        environment = {
-          CHUTNEY_DATA_DIR = "/var/lib/chutney";
-          CHUTNEY_LISTEN_ADDRESS = relayIp; # reachable from behind the NATs
+    relay =
+      let
+        service = after: args: {
+          wantedBy = [ "multi-user.target" ];
+          after = [ "network-online.target" ] ++ after;
+          wants = [ "network-online.target" ];
+          serviceConfig.ExecStart = "${demo} ${args}";
         };
-        # Leaves the tor processes running; writes nodes/arti.toml for embedded Arti clients.
-        script = ''
-          chutney init --net-from-script-path ${./tor-net.py}
-          chutney bootstrap
-        '';
-        serviceConfig = {
-          Type = "oneshot";
-          RemainAfterExit = true;
-          StateDirectory = "chutney";
-          WorkingDirectory = "/var/lib/chutney";
-          TimeoutStartSec = "15min";
-        };
-      };
-      systemd.services =
-        let
-          service = after: args: {
-            wantedBy = [ "multi-user.target" ];
-            after = [ "network-online.target" ] ++ after;
-            wants = [ "network-online.target" ];
-            serviceConfig.ExecStart = "${demo} ${args}";
+      in
+      {
+        imports = [ common ];
+        virtualisation.vlans = [ 1 ];
+        networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
+          {
+            address = relayIp;
+            prefixLength = 24;
+          }
+        ];
+        virtualisation.memorySize = lib.mkForce 1024; # nine tor processes
+        systemd.services.chutney = {
+          wantedBy = [ "multi-user.target" ];
+          after = [ "network-online.target" ];
+          wants = [ "network-online.target" ];
+          path = [ chutney ];
+          environment = {
+            CHUTNEY_DATA_DIR = "/var/lib/chutney";
+            CHUTNEY_LISTEN_ADDRESS = relayIp; # reachable from behind the NATs
           };
-        in
-        {
-          rtc-signal = service [ ] "signal --listen 0.0.0.0:7000";
-          rtc-relay = service [ "rtc-signal.service" ]
-            "relay --signal ${signal} --port 4001 --external ${relayIp} --max-circuit-bytes ${toString quota}";
-          rtc-public = service [ "rtc-signal.service" ] "serve --signal ${signal} --name public";
+          # Leaves the tor processes running; writes nodes/arti.toml for embedded Arti clients.
+          script = ''
+            chutney init --net-from-script-path ${./tor-net.py}
+            chutney bootstrap
+          '';
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            StateDirectory = "chutney";
+            WorkingDirectory = "/var/lib/chutney";
+            TimeoutStartSec = "15min";
+          };
         };
+        systemd.services.rtc-signal = service [ ] "signal --listen 0.0.0.0:7000";
+        systemd.services.rtc-relay =
+          service [ "rtc-signal.service" ]
+            "relay --signal ${signal} --port 4001 --external ${relayIp} --max-circuit-bytes ${toString quota}";
+        systemd.services.rtc-public = service [
+          "rtc-signal.service"
+        ] "serve --signal ${signal} --name public";
+      };
+    routerA = router {
+      wan = "198.51.100.1";
+      lanVlan = 2;
+      symmetric = false;
     };
-    routerA = router { wan = "198.51.100.1"; lanVlan = 2; symmetric = false; };
-    routerB = router { wan = "198.51.100.2"; lanVlan = 3; symmetric = false; };
-    routerC = router { wan = "198.51.100.3"; lanVlan = 4; symmetric = true; };
-    alice = client { lanVlan = 2; name = "alice"; };
-    bob = client { lanVlan = 3; name = "bob"; };
-    carol = client { lanVlan = 4; name = "carol"; };
+    routerB = router {
+      wan = "198.51.100.2";
+      lanVlan = 3;
+      symmetric = false;
+    };
+    routerC = router {
+      wan = "198.51.100.3";
+      lanVlan = 4;
+      symmetric = true;
+    };
+    alice = client {
+      lanVlan = 2;
+      name = "alice";
+    };
+    bob = client {
+      lanVlan = 3;
+      name = "bob";
+    };
+    carol = client {
+      lanVlan = 4;
+      name = "carol";
+    };
   };
 
   testScript = ''
