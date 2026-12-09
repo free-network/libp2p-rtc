@@ -37,7 +37,12 @@
               checkFeatures = features;
               # nixpkgs sets AWS_LC_SYS_USE_SYSTEM=1; rustls (QUIC) links this instead of a vendored build.
               nativeBuildInputs = [ pkgs.pkg-config ];
-              buildInputs = [ pkgs.aws-lc ];
+              # Likewise for zstd (and xz) under Arti's directory compression in the tor build.
+              buildInputs = [
+                pkgs.aws-lc
+                pkgs.zstd
+                pkgs.xz
+              ];
               meta.mainProgram = "rtc-demo";
             };
         in
