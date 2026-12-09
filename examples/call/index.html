@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rtc-node call</title>
+<style>
+  :root { color-scheme: dark; font: 14px system-ui, sans-serif; --line: #2a2a2a; --muted: #8a8a8a; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; } /* .panel's display would otherwise show hidden panels */
+  body { margin: 0; background: #0b0b0c; color: #e5e5e5; }
+  header { display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; align-items: center; padding: .75rem 1.25rem; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 16px; margin: 0; }
+  main { padding: 1.25rem; display: grid; gap: 1rem; max-width: 1200px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .mono { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all; }
+  input, textarea { font: inherit; background: #121214; color: inherit; border: 1px solid #3a3a3a; border-radius: 6px; padding: .4rem .55rem; width: 100%; }
+  textarea { font-family: ui-monospace, monospace; font-size: 11px; resize: vertical; }
+  button { font: inherit; background: #1c1c1f; color: inherit; border: 1px solid #3a3a3a; border-radius: 6px; padding: .4rem .8rem; cursor: pointer; white-space: nowrap; }
+  button:hover:not(:disabled) { border-color: #6a6a6a; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.go { background: #065f46; border-color: #047857; }
+  button.stop { background: #7f1d1d; border-color: #991b1b; }
+  .panel { border: 1px solid var(--line); border-radius: 10px; padding: 1rem; display: grid; gap: .6rem; }
+  .row { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+  .grow { flex: 1; min-width: 200px; }
+  #ring { border-color: #065f46; background: #05261c; }
+  #tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: .75rem; }
+  .tile { position: relative; background: #000; border-radius: 10px; overflow: hidden; aspect-ratio: 16 / 9; border: 1px solid var(--line); }
+  .tile video, .tile canvas { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .tile .screen { width: 100%; height: 100%; }
+  .tile.off canvas, .tile.off video, video.off { visibility: hidden; }
+  .tile.off::after { content: 'no video'; position: absolute; inset: 0; display: grid; place-items: center; color: #555; pointer-events: none; }
+  .tile .label, .tile .controls { z-index: 1; }
+  .tile .label { position: absolute; left: .5rem; bottom: .5rem; background: #000a; padding: .15rem .5rem; border-radius: 4px; font-size: 12px; }
+  .tile .controls { position: absolute; right: .5rem; top: .5rem; display: flex; gap: .3rem; }
+  .tile .controls button { font-size: 11px; padding: .2rem .5rem; background: #000b; }
+  #preview { transform: scaleX(-1); }
+  #log { max-height: 140px; overflow: auto; font-size: 11px; color: var(--muted); }
+  .invite { font-size: 12px; color: var(--muted); }
+  #forced { color: #fbbf24; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>rtc-node call</h1>
+  <span class="muted" id="status">starting…</span>
+  <span class="row"><span class="muted">Your ID</span> <span class="mono" id="my-id"></span> <button id="copy-id">Copy</button></span>
+</header>
+<main>
+  <section class="panel">
+    <div class="row">
+      <label class="grow">Your name <input id="name" placeholder="shown to others"></label>
+    </div>
+    <details>
+      <summary class="muted">Your hint (optional for others: helps them reach you faster)</summary>
+      <div class="row" style="margin-top:.4rem"><textarea id="my-hint" rows="3" readonly class="grow"></textarea><button id="copy-hint">Copy</button></div>
+    </details>
+  </section>
+
+  <section class="panel" id="ring" hidden>
+    <strong id="ring-who"></strong>
+    <div class="row"><button class="go" id="accept">Accept</button><button class="stop" id="decline">Decline</button></div>
+  </section>
+
+  <section class="panel" id="idle">
+    <strong>Call someone</strong>
+    <input id="peer" placeholder="their peer ID (12D3Koo…)">
+    <textarea id="hint" rows="2" placeholder="their hint (optional)"></textarea>
+    <div class="row"><button class="go" id="start">Call</button></div>
+  </section>
+
+  <div id="invites"></div>
+
+  <section id="in-call" hidden class="panel">
+    <div class="row"><strong id="call-title" class="grow"></strong><span id="forced"></span></div>
+    <div id="tiles">
+      <div class="tile"><video id="preview" autoplay muted playsinline></video><div class="label" id="self-label"></div></div>
+    </div>
+    <p class="muted" id="alone">Nobody else here yet. Invite someone below.</p>
+    <div class="row">
+      <button id="mute">Mute</button>
+      <button id="camera">Camera off</button>
+      <button class="stop" id="leave">Leave</button>
+    </div>
+    <div class="row">
+      <input id="add-peer" class="grow" placeholder="invite: peer ID">
+      <input id="add-hint" class="grow" placeholder="their hint (optional)">
+      <button id="add">Invite</button>
+    </div>
+  </section>
+
+  <section class="panel">
+    <span class="muted">Log</span>
+    <div id="log"></div>
+  </section>
+</main>
+<script type="module" src="call.js"></script>
+</body>
+</html>

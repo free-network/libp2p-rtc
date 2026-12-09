@@ -21,6 +21,9 @@ DHT), picks relays and keeps channels running. `--is-relay` makes it a public re
 `nixosModules.relay`). Its admin web UI (status, connection graph, settings) is on the same port:
 `http://127.0.0.1:7700/`. For development, `overmind start` runs it under `cargo watch`.
 
+[`examples/call`](examples/call) is a browser app for video and audio group calls over
+`rtc-node`, with Playwright tests.
+
 `rtc-demo` (`src/bin/rtc-demo.rs`) runs a tiny signalling server and echo peers for the NixOS VM test.
 
 ## License
