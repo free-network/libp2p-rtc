@@ -151,7 +151,11 @@ async fn apps_talk_through_two_nodes_and_admin_turns_on_relaying() {
     assert_eq!(a_hello["limits"]["window"], 16);
 
     wb.request(json!({ "op": "register", "protocol": ECHO })).await;
-    let opened = wa.request(json!({ "op": "open", "peer": b_hello["peerId"], "protocol": ECHO, "addrs": b_hello["addrs"] })).await;
+    // A knows only B's id and hint, as an app would from wherever B published it.
+    let b_hint = wb.request(json!({ "op": "get_node_hint" })).await["hint"].clone();
+    assert!(b_hint.as_str().unwrap().starts_with("rtc1."));
+    assert_eq!(b_hello["hint"].as_str().map(|h| &h[..5]), Some("rtc1."));
+    let opened = wa.request(json!({ "op": "open", "peer": b_hello["peerId"], "protocol": ECHO, "hint": b_hint })).await;
     let ch_a = opened["ch"].as_u64().unwrap();
     assert_eq!(wa.event("credit", Some(ch_a)).await["messages"], 16);
     let incoming = wb.event("incoming", None).await;

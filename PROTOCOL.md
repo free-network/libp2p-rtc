@@ -1,8 +1,9 @@
 # rtc-node protocol, v1
 
 `rtc-node` is a standalone libp2p-rtc node that applications drive over a WebSocket. Apps register
-libp2p protocols and open channels on them. The node handles everything else: relays,
-reservations, credit, hole punching, and reconnecting so that channels keep running.
+libp2p protocols and open channels on them to peers named by their id. The node handles
+everything else: finding peers, dialling, relays, reservations, credit, hole punching, and
+reconnecting so that channels keep running.
 
 There are two layers:
 
@@ -12,6 +13,10 @@ There are two layers:
 ## Model
 
 - **Node**: one process with one identity, so one `PeerId`. State lives in `--state-dir`.
+- **Hint**: an opaque string (`rtc1.…`) describing how to reach a node: its addresses, signed by
+  its key, with a version prefix. An app gets its node's hint with `get_node_hint` and publishes
+  it wherever its peers look (spore: the directory contract). Peers pass it to `open`. A hint
+  is optional: without one, the node finds the peer by id (see *Discovery*).
 - **Session**: one WebSocket connection. A node serves any number of sessions.
 - **Protocol**: a libp2p protocol name such as `/spore/radio/1`. A session registers it, and inbound
   streams for that protocol go to that session. One session per protocol; a second registration
@@ -38,7 +43,7 @@ There are two layers:
 
 ### Access
 
-- `--listen` binds to loopback by default.
+- `--ws-listen` is loopback (`127.0.0.1:7700`) by default.
 - `--token T`: when set, clients must send `Authorization: Bearer T` or `?token=T`.
 - `--allow-origin O` (repeatable): browser `Origin`s allowed to connect. A request that carries
   an `Origin` header not on this list is refused, so a web page can't drive the node through
@@ -53,11 +58,11 @@ back in any order. `hello` must be the first request; anything sent before it is
 
 | op | params | ok |
 |---|---|---|
-| `hello` | `version: 1` | `peerId`, `addrs[]`, `limits: {maxMessage, window}` |
+| `hello` | `version: 1` | `peerId`, `hint`, `limits: {maxMessage, window}` |
+| `get_node_hint` | | `hint` |
 | `register` | `protocol`, `framing?` | `{}` |
 | `unregister` | `protocol` | `{}` |
-| `dial` | `peer`, `addrs[]` | `{}` once connected |
-| `open` | `peer`, `protocol`, `framing?`, `kind?`, `addrs?[]` | `ch` |
+| `open` | `peer`, `protocol`, `hint?`, `framing?`, `kind?` | `ch` |
 | `close` | `ch` | `{}`: half-close, we send nothing more |
 | `reset` | `ch` | `{}`: abort both directions |
 | `status` | | the node's `Status` (connections, reservations, traffic, relays) |
@@ -66,11 +71,12 @@ back in any order. `hello` must be the first request; anything sent before it is
 - `kind` is reserved. The only accepted value is `"stream"` (the default); any other value fails
   with `unsupported_kind`. Unreliable datagrams would need datagram support in `libp2p-quic`
   (0.14 turns it off) and would work only on direct QUIC connections.
-- `open` with `addrs` dials first if `peer` isn't connected; without them it needs a connection.
-- `dial` and `open` remember the addresses they were given, for redialling.
+- `open` connects to `peer` if needed. It tries the hint's addresses and the ones the node
+  already knows first, then discovery. A hint for another peer fails with `bad_hint`; a peer
+  nobody knows fails with `not_found`.
 
-Relay reservations, credit purchases, disconnecting and external addresses aren't requests: the
-node handles them (see *Node behaviour*).
+Dialling, relay reservations, credit purchases, disconnecting and external addresses aren't
+requests: the node handles them (see *Node behaviour*).
 
 ### Events
 
@@ -84,7 +90,7 @@ reply, or after its `incoming` event for inbound channels.
 {"ev":"stalled","ch":9}               // connection lost; the node is reconnecting
 {"ev":"resumed","ch":9}               // reconnected; nothing was lost
 {"ev":"closed","ch":9,"error":null}   // finished: id is free. error: null or {code, message}
-{"ev":"addresses","addrs":["…"]}      // our dialable addrs changed: publish these to discovery
+{"ev":"hint","hint":"rtc1.…"}         // our addresses changed: publish the new hint
 {"ev":"node","event":{"type":"connected","peer":"…","relayed":true,"addr":"…"}}
 ```
 
@@ -94,19 +100,27 @@ have to act on them.
 
 ### Flow control
 
-- **Client → node: credit.** Each channel starts with `window` frames of credit (16), and the
-  node returns credit as the peer acknowledges frames. Sending a frame without credit is a
-  protocol error, and the node closes the session. Because credit comes back only after the
-  peer's acknowledgement, the resumption buffer never holds more than `window` messages.
+- **Client → node: credit.** Each channel starts with `window` frames of credit (16). The node
+  returns credit once a frame has entered the channel's send window, which only has room after
+  the peer's app has read earlier messages. Sending a frame without credit is a protocol error,
+  and the node closes the session. A channel holds at most `window` frames from the client
+  plus `window` unacknowledged messages.
 - **Node → client: no credit.** The node writes as fast as the client reads. A slow client stalls
   the WebSocket, the node stops reading streams, and libp2p's flow control pushes back on the
   peers.
 
 ### Errors
 
-`bad_request`, `protocol_taken`, `not_registered`, `unknown_channel`, `not_connected`,
-`unsupported_protocol`, `unsupported_kind`, `dial_failed`, `message_too_large`, `no_credit`,
-`resume_timeout`, `reset`, `shutdown`.
+Request errors: `bad_request`, `bad_hint`, `not_found`, `dial_failed`, `open_failed`,
+`protocol_taken`, `not_registered`, `unknown_channel`, `unsupported_protocol`,
+`unsupported_kind`, `no_credit`, `shutdown`, `internal`.
+
+`closed` errors: `reset`, `resume_timeout`, `protocol_error` (the peer broke the wire format),
+`io` (raw streams).
+
+The session ends with a WebSocket close frame on protocol violations (`1008`: a request before
+`hello`, data without credit, malformed frames), and when the node stops (`1001`) or restarts
+after a config change (`1012`).
 
 ## Channel wire format
 
@@ -144,7 +158,7 @@ The stream carries frames of the form `u8 type | u32 BE length | body`:
 When the stream breaks (connection lost, or the relayed connection is closed after hole
 punching), both sides keep the channel state for 60 s and tell their sessions `stalled`.
 
-1. Each side redials the other if it has addresses for it: those given to `dial`/`open`.
+1. Each side reconnects to the other: on addresses it knows, then through discovery.
 2. Only the side that originally opened the channel opens a new stream. Its HELLO carries the same
    channel id and its count of frames received.
 3. The acceptor matches the id (and the peer), replies with its own HELLO, and both sides resend
@@ -175,8 +189,7 @@ The node makes the reachability decisions itself:
   grows from relay announcements. At startup the node connects to a few of them, which is also
   how it joins the announcement topic. A relay that hasn't announced or been reachable for 7
   days is dropped; built-in relays are never dropped.
-- **Discovery** stays with the app: it publishes what `addresses` reports wherever its peers look
-  (spore: the Freenet directory contract).
+- **Discovery**, below.
 
 Bootstrap relays:
 
@@ -184,23 +197,76 @@ Bootstrap relays:
 /ip4/65.21.82.174/udp/4001/quic-v1/p2p/12D3KooWSmjaPQihdewZJfqxdDP2GMBmgSZrWw3SVwX2yKdy7USt
 ```
 
+## Discovery
+
+A peer record is a libp2p signed envelope (domain `libp2p-rtc-peer-record`, payload type
+`/libp2p-rtc/peer-record/1`). Its JSON payload is `{"seq": <unix ms>, "addrs": [...]}`, with each
+address ending in `/p2p/<peer>`; relay circuits and onion addresses are included. It travels
+three ways:
+
+- **Floodsub** topic `/libp2p-rtc/peers/1`. Every node publishes its record when its addresses
+  change, every 20 min, and when a peer subscribes (at most every 10 s). Every node caches what
+  it hears for 2 h.
+- **Kademlia DHT** on protocol `/libp2p-rtc/kad/1`, separate from IPFS's. The record is stored
+  under the key `/libp2p-rtc/peer/` + peer id bytes, with a 2 h TTL, republished every 20 min.
+  Nodes with a confirmed external address (relays, public nodes) serve the DHT; the others are
+  clients. Servers store a record only if it's signed by the peer its key names and is newer
+  than the one they have, so nobody can overwrite another node's addresses.
+- **Hints:** `rtc1.` + base64url (no padding) of the envelope. Hints aren't checked for age:
+  apps may keep them a long time, and a stale address just fails.
+
+To connect to a peer, the node tries the hint's addresses and those it already knows (including
+the DHT routing table). If that fails, it takes the cached flooded record or looks the peer up in
+the DHT, and dials what it finds.
+
+## Admin API
+
+On the WebSocket's port. With `--admin-token`, requests need `Authorization: Bearer <token>`;
+without one, they must come from loopback. The Origin check applies as for sessions.
+
+- `GET /admin` returns the config path, the config file's settings, the flags, the effective
+  settings, `status`, addresses, the hint, and the session count.
+- `PATCH /admin/config` takes a JSON object of settings to change (`null` removes a key). They're
+  validated and written to the config file, then the node restarts with them: sessions close
+  with `1012` and reconnect. The reply lists keys that flags override, since those don't change.
+
+Example: `curl -X PATCH localhost:7700/admin/config -H 'content-type: application/json'
+-d '{"is-relay": true, "port": 4001, "external-ip": ["203.0.113.7"]}'`.
+
+## Configuration
+
+Every option is a CLI flag and a key in the config file (`--config`, default
+`<state-dir>/config.json`, keys named like the flags). A flag overrides the file. `rtc-node --help`
+lists them all:
+
+- **Access:** `ws-listen`, `token`, `admin-token`, `allow-origin`.
+- **Network:** `port`, `listen`, `external-ip`, `external-addr`, `dns`, `hole-punching`,
+  `idle-timeout-secs`.
+- **Relay use:** `auto-relay`, `reservations`, `bootstrap`.
+- **Relaying for others:** `is-relay` plus its limits (`max-circuit-bytes`, `max-circuit-secs`,
+  `max-circuits`, `max-circuits-per-peer`, `max-reservations`, `free-allowance`,
+  `pow-bytes-per-hash`, `max-pow-bytes`).
+- **Tor**, with `--features tor`: `tor`, `onion-only`, `onion-port`, `tor-config`.
+
 ## State dir
 
 | file | contents |
 |---|---|
-| `key` | protobuf-encoded libp2p keypair |
+| `config.json` | settings (see *Configuration*), also written by the admin API |
+| `identity.key` | protobuf-encoded libp2p keypair |
 | `ledger.json` | credit balances (`Ledger`), saved on change and on shutdown |
 | `relays.json` | known relays: addrs, limits, last seen, last reachable |
+| `addrs` | with public addresses: dialable addresses, one per line (for relay operators) |
 | `tor/` | Arti state, with `--features tor` |
 
 ## Example
 
 ```
 → {"id":1,"op":"hello","version":1}
-← {"id":1,"ok":{"peerId":"12D3A…","addrs":[…],"limits":{"maxMessage":16777216,"window":16}}}
+← {"id":1,"ok":{"peerId":"12D3A…","hint":"rtc1.CiQIARIg…","limits":{"maxMessage":16777216,"window":16}}}
 → {"id":2,"op":"register","protocol":"/spore/radio/1"}
 ← {"id":2,"ok":{}}
-→ {"id":3,"op":"open","peer":"12D3B…","protocol":"/spore/radio/1","addrs":["/ip4/…/p2p-circuit/p2p/12D3B…"]}
+→ {"id":3,"op":"open","peer":"12D3B…","protocol":"/spore/radio/1","hint":"rtc1.…"}   // hint optional
 ← {"id":3,"ok":{"ch":1}}
 ← {"ev":"credit","ch":1,"messages":16}
 → [00 00 00 01 | "hi"]

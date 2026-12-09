@@ -12,12 +12,14 @@ use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::swarm::{ConnectionId, DialError, NetworkBehaviour, SwarmEvent};
 use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport};
-use libp2p::{autonat, floodsub, core::transport::ListenerId, dcutr, identify, noise, ping, relay, tcp, yamux, Swarm};
+use libp2p::{autonat, floodsub, core::transport::ListenerId, dcutr, identify, kad, noise, ping, relay, tcp, yamux, Swarm};
 use libp2p::StreamProtocol;
 use tokio::sync::{mpsc, oneshot};
 
 mod announce;
 mod autorelay;
+mod discovery;
+pub use discovery::decode_hint;
 pub use autorelay::{AutoRelay, KnownRelay, RelayBook, BOOTSTRAP_RELAYS};
 mod channel;
 pub use channel::{
@@ -62,6 +64,10 @@ pub enum Error {
     BadProtocol(String),
     #[error("{0} is already accepted by another handle")]
     ProtocolTaken(String),
+    #[error("invalid hint: {0}")]
+    BadHint(String),
+    #[error("no addresses found for {0}")]
+    NotFound(PeerId),
     #[error("channel: {0}")]
     Channel(#[from] CloseReason),
     #[error("channel I/O: {0}")]
@@ -217,6 +223,8 @@ struct Behaviour {
     metering: request_response::cbor::Behaviour<metering::Request, metering::Response>,
     /// Relay announcements; every node subscribes and forwards.
     floodsub: announce::Floodsub,
+    /// Peer records by peer id (see `discovery`); off in onion-only mode.
+    kad: Toggle<kad::Behaviour<kad::store::MemoryStore>>,
 }
 
 enum Command {
@@ -230,6 +238,10 @@ enum Command {
     WaitIdentified { peer: PeerId, reply: oneshot::Sender<()> },
     Metering { peer: PeerId, request: metering::Request, reply: oneshot::Sender<Result<metering::Response>> },
     Disconnect(PeerId),
+    /// Our signed peer record, as a hint.
+    Hint { reply: oneshot::Sender<String> },
+    /// A peer's addresses from the peers topic or the DHT; empty if none were found.
+    Resolve { peer: PeerId, reply: oneshot::Sender<Vec<Multiaddr>> },
     /// Stops the swarm; replies once its listeners are closed.
     Shutdown(oneshot::Sender<()>),
 }
@@ -746,8 +758,19 @@ fn behaviour(
         floodsub: {
             let mut floodsub = floodsub::Behaviour::new(peer_id);
             floodsub.subscribe(announce::topic());
+            floodsub.subscribe(discovery::topic());
             announce::Floodsub(floodsub)
         },
+        kad: clearnet
+            .then(|| {
+                let mut config = kad::Config::new(discovery::KAD_PROTOCOL);
+                config.set_record_ttl(Some(discovery::RECORD_TTL));
+                config.set_publication_interval(Some(discovery::REPUBLISH));
+                // Anyone can PUT; we only store records their peer signed (see on_kad_event).
+                config.set_record_filtering(kad::StoreInserts::FilterBoth);
+                kad::Behaviour::with_config(peer_id, kad::store::MemoryStore::new(peer_id), config)
+            })
+            .into(),
     }
 }
 
@@ -838,6 +861,16 @@ struct EventLoop {
     last_announced: Option<tokio::time::Instant>,
     /// Relays heard on the relay topic, by relay.
     announced: HashMap<PeerId, announce::Announcement>,
+    /// Peer records heard on the peers topic or found in the DHT.
+    peer_records: HashMap<PeerId, discovery::PeerRecord>,
+    /// The addresses we last published, and when; when we last flooded our record.
+    published: Option<(Vec<Multiaddr>, tokio::time::Instant)>,
+    last_flooded: Option<tokio::time::Instant>,
+    /// Whether a DHT server stored our current record, and whether we know any DHT server.
+    dht_stored: bool,
+    dht_known: bool,
+    /// DHT lookups in flight.
+    resolving: HashMap<kad::QueryId, (PeerId, oneshot::Sender<Vec<Multiaddr>>)>,
 }
 
 impl EventLoop {
@@ -867,12 +900,19 @@ impl EventLoop {
             relay_limits,
             last_announced: None,
             announced: HashMap::new(),
+            peer_records: HashMap::new(),
+            published: None,
+            last_flooded: None,
+            dht_stored: false,
+            dht_known: false,
+            resolving: HashMap::new(),
         }
     }
 
     async fn run(mut self) {
         let mut receipts = tokio::time::interval(RECEIPT_INTERVAL);
         let mut announcements = tokio::time::interval(announce::INTERVAL);
+        let mut records = tokio::time::interval(discovery::CHECK);
         loop {
             tokio::select! {
                 command = self.commands.recv() => match command {
@@ -892,6 +932,7 @@ impl EventLoop {
                     }
                 }
                 _ = announcements.tick() => self.announce(),
+                _ = records.tick() => self.publish_record(),
             }
         }
     }
@@ -970,15 +1011,28 @@ impl EventLoop {
                 let _ = reply.send((connections, self.reserved.iter().copied().collect(), relays.collect()));
             }
             Command::ListenAddrs { reply } => {
-                let id = *self.swarm.local_peer_id();
-                // Relay circuit listen addresses already end in our id.
-                let with_id = |a: &Multiaddr| match a.iter().last() {
-                    Some(Protocol::P2p(p)) if p == id => a.clone(),
-                    _ => a.clone().with(Protocol::P2p(id)),
-                };
-                let listen = self.swarm.listeners().map(with_id).collect();
-                let external = self.swarm.external_addresses().map(with_id).collect();
-                let _ = reply.send((listen, external));
+                let _ = reply.send(self.our_addrs());
+            }
+            Command::Hint { reply } => {
+                let (mut addrs, external) = self.our_addrs();
+                addrs.extend(external.into_iter().filter(|a| !addrs.contains(a)).collect::<Vec<_>>());
+                let _ = reply.send(discovery::encode_hint(&discovery::sign(&self.metering.keypair, &addrs)));
+            }
+            Command::Resolve { peer, reply } => {
+                if let Some(record) = self.peer_records.get(&peer).filter(|r| r.fresh()) {
+                    tracing::debug!(%peer, "resolved from a flooded record");
+                    let _ = reply.send(record.addrs.clone());
+                    return;
+                }
+                match self.swarm.behaviour_mut().kad.as_mut() {
+                    Some(kad) => {
+                        let query = kad.get_record(discovery::kad_key(&peer));
+                        self.resolving.insert(query, (peer, reply));
+                    }
+                    None => {
+                        let _ = reply.send(Vec::new());
+                    }
+                }
             }
         }
     }
@@ -1081,14 +1135,38 @@ impl EventLoop {
             BehaviourEvent::AutonatClient(autonat::v2::client::Event { tested_addr, result, .. }) => {
                 self.emit(Event::Reachability { addr: tested_addr, reachable: result.is_ok() })
             }
-            BehaviourEvent::Identify(identify::Event::Received { peer_id, .. }) => {
+            BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. }) => {
+                // DHT servers advertise the protocol; they go in our routing table.
+                if info.protocols.contains(&discovery::KAD_PROTOCOL)
+                    && let Some(kad) = self.swarm.behaviour_mut().kad.as_mut()
+                {
+                    for addr in info.listen_addrs {
+                        kad.add_address(&peer_id, addr);
+                    }
+                    self.dht_known = true;
+                }
+                // Someone to tell: don't wait for the next round.
+                self.publish_record();
                 self.identified.insert(peer_id);
                 for reply in self.identify_waiters.remove(&peer_id).unwrap_or_default() {
                     let _ = reply.send(());
                 }
             }
             BehaviourEvent::Metering(event) => self.on_metering_event(event),
-            BehaviourEvent::Floodsub(floodsub::Event::Message(message)) => self.on_announcement(message),
+            BehaviourEvent::Floodsub(floodsub::Event::Message(message)) => {
+                if message.topics.contains(&discovery::topic()) {
+                    self.on_peer_record(&message.data);
+                } else {
+                    self.on_announcement(message);
+                }
+            }
+            BehaviourEvent::Floodsub(floodsub::Event::Subscribed { topic, .. })
+                if topic == discovery::topic()
+                    && self.last_flooded.is_none_or(|t| t.elapsed() >= discovery::MIN_GAP) =>
+            {
+                self.flood_record()
+            }
+            BehaviourEvent::Kad(event) => self.on_kad_event(event),
             // A newcomer: tell it about us now rather than at the next round.
             BehaviourEvent::Floodsub(floodsub::Event::Subscribed { topic, .. })
                 if topic == announce::topic()
@@ -1175,6 +1253,170 @@ impl EventLoop {
             },
             RrEvent::InboundFailure { peer, error, .. } => tracing::debug!(%peer, %error, "metering request from peer failed"),
             RrEvent::ResponseSent { .. } => {}
+        }
+    }
+}
+
+/// Discovery: publishing our peer record and resolving others' (see `discovery`).
+impl EventLoop {
+    /// Listen and confirmed external addresses, each ending in our id.
+    fn our_addrs(&self) -> (Vec<Multiaddr>, Vec<Multiaddr>) {
+        let id = *self.swarm.local_peer_id();
+        // Relay circuit listen addresses already end in our id.
+        let with_id = |a: &Multiaddr| match a.iter().last() {
+            Some(Protocol::P2p(p)) if p == id => a.clone(),
+            _ => a.clone().with(Protocol::P2p(id)),
+        };
+        (self.swarm.listeners().map(with_id).collect(), self.swarm.external_addresses().map(with_id).collect())
+    }
+
+    fn record_addrs(&self) -> Vec<Multiaddr> {
+        let (mut addrs, external) = self.our_addrs();
+        for addr in external {
+            if !addrs.contains(&addr) {
+                addrs.push(addr);
+            }
+        }
+        addrs
+    }
+
+    /// Publishes our record when our addresses changed or it's due, once there's anyone to tell.
+    fn publish_record(&mut self) {
+        let addrs = self.record_addrs();
+        let due = match &self.published {
+            None => true,
+            Some((last, at)) => *last != addrs || at.elapsed() >= discovery::REPUBLISH,
+        };
+        // A put that found no DHT server is retried once we know one.
+        let dht_pending = !self.dht_stored && self.dht_known;
+        if !(due || dht_pending) || addrs.is_empty() || self.swarm.connected_peers().next().is_none() {
+            return;
+        }
+        let signed = discovery::sign(&self.metering.keypair, &addrs);
+        if due {
+            self.swarm.behaviour_mut().floodsub.0.publish(discovery::topic(), signed.clone());
+            self.last_flooded = Some(tokio::time::Instant::now());
+            self.published = Some((addrs, tokio::time::Instant::now()));
+            self.dht_stored = false;
+        }
+        let us = *self.swarm.local_peer_id();
+        if self.dht_known
+            && let Some(kad) = self.swarm.behaviour_mut().kad.as_mut()
+            && let Err(e) = kad.put_record(kad::Record::new(discovery::kad_key(&us), signed), kad::Quorum::One)
+        {
+            tracing::warn!(error = %e, "storing our peer record failed");
+        }
+    }
+
+    /// Floods our current record again, e.g. for a newcomer.
+    fn flood_record(&mut self) {
+        let addrs = self.record_addrs();
+        if !addrs.is_empty() {
+            let signed = discovery::sign(&self.metering.keypair, &addrs);
+            self.swarm.behaviour_mut().floodsub.0.publish(discovery::topic(), signed);
+            self.last_flooded = Some(tokio::time::Instant::now());
+        }
+    }
+
+    fn on_peer_record(&mut self, bytes: &[u8]) {
+        match discovery::verify(bytes) {
+            Ok((peer, record)) if peer != *self.swarm.local_peer_id() && record.fresh() => {
+                if self.peer_records.get(&peer).is_none_or(|known| known.seq < record.seq) {
+                    self.peer_records.insert(peer, record);
+                }
+            }
+            Ok(_) => {}
+            Err(why) => tracing::debug!(%why, "ignoring a peer record"),
+        }
+        self.peer_records.retain(|_, r| r.fresh());
+    }
+
+    fn on_kad_event(&mut self, event: kad::Event) {
+        use kad::store::RecordStore;
+        match event {
+            kad::Event::InboundRequest { request: kad::InboundRequest::PutRecord { record: Some(record), source, .. } } => {
+                let Some(kad) = self.swarm.behaviour_mut().kad.as_mut() else { return };
+                let stored = kad.store_mut().get(&record.key).map(|r| r.into_owned());
+                if discovery::acceptable(&record, stored.as_ref()) {
+                    if let Err(e) = kad.store_mut().put(record) {
+                        tracing::debug!(error = %e, "DHT store full");
+                    }
+                } else {
+                    tracing::debug!(%source, "refusing a DHT record not signed by its peer, or stale");
+                }
+            }
+            kad::Event::OutboundQueryProgressed { result: kad::QueryResult::PutRecord(result), .. } => match result {
+                Ok(_) => self.dht_stored = true,
+                Err(e) => tracing::debug!(error = %e, "publishing our peer record to the DHT failed"),
+            },
+            kad::Event::OutboundQueryProgressed { id, result: kad::QueryResult::GetRecord(result), step, .. } => {
+                let found = match result {
+                    Ok(kad::GetRecordOk::FoundRecord(found)) => discovery::verify(&found.record.value).ok(),
+                    _ => None,
+                };
+                let wanted = self.resolving.get(&id).map(|(peer, _)| *peer);
+                match found {
+                    Some((peer, record)) if Some(peer) == wanted && record.fresh() => {
+                        let (_, reply) = self.resolving.remove(&id).expect("checked above");
+                        tracing::debug!(%peer, "resolved through the DHT");
+                        let _ = reply.send(record.addrs.clone());
+                        self.peer_records.insert(peer, record);
+                        if let Some(mut query) = self.swarm.behaviour_mut().kad.as_mut().and_then(|k| k.query_mut(&id)) {
+                            query.finish();
+                        }
+                    }
+                    _ if step.last => {
+                        if let Some((_, reply)) = self.resolving.remove(&id) {
+                            let _ = reply.send(Vec::new());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Node {
+    /// This node's hint: its addresses, signed, as an opaque string. Apps publish it wherever
+    /// their peers look and pass it to [`Node::connect`]. It changes when our addresses do.
+    pub async fn hint(&self) -> Result<String> {
+        let (reply, rx) = oneshot::channel();
+        self.command(Command::Hint { reply }).await?;
+        rx.await.map_err(|_| Error::Shutdown)
+    }
+
+    /// `peer`'s addresses from its flooded record or the DHT; empty if nobody knows them.
+    pub async fn resolve(&self, peer: PeerId) -> Result<Vec<Multiaddr>> {
+        let (reply, rx) = oneshot::channel();
+        self.command(Command::Resolve { peer, reply }).await?;
+        rx.await.map_err(|_| Error::Shutdown)
+    }
+
+    /// Connects to `peer` unless already connected: on the addresses in `hint` and the ones we
+    /// know (including the DHT's routing table), then on what [`Node::resolve`] finds.
+    pub async fn connect(&self, peer: PeerId, hint: Option<&str>) -> Result<()> {
+        if peer == self.peer_id {
+            return Err(Error::Dial(peer, "that's this node".into()));
+        }
+        let mut known = lock(&self.resumable).addrs.get(&peer).cloned().unwrap_or_default();
+        if let Some(hint) = hint {
+            let (for_peer, addrs) = decode_hint(hint)?;
+            if for_peer != peer {
+                return Err(Error::BadHint(format!("it's for {for_peer}, not {peer}")));
+            }
+            known.extend(addrs.into_iter().filter(|a| !known.contains(a)).collect::<Vec<_>>());
+        }
+        let first = self.dial(peer, known.clone()).await;
+        if first.is_ok() {
+            return first;
+        }
+        let found: Vec<Multiaddr> = self.resolve(peer).await?.into_iter().filter(|a| !known.contains(a)).collect();
+        match (found.is_empty(), known.is_empty()) {
+            (true, true) => Err(Error::NotFound(peer)),
+            (true, false) => first,
+            (false, _) => self.dial(peer, found).await,
         }
     }
 }

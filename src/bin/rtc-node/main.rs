@@ -45,7 +45,8 @@ pub struct App {
     pub config_path: PathBuf,
     /// Node events and address changes, as JSON for sessions.
     pub events: broadcast::Sender<Arc<str>>,
-    pub addrs: watch::Receiver<Vec<String>>,
+    /// Our current hint; renewed when our addresses change.
+    pub hint: watch::Receiver<String>,
     /// Flips to true when the node stops or restarts; sessions close then.
     pub stop: watch::Receiver<bool>,
     pub restart: mpsc::UnboundedSender<()>,
@@ -116,7 +117,7 @@ async fn serve(cli: Settings, effective: Settings, config_path: PathBuf, mut ter
     }
 
     let (events, _) = broadcast::channel(256);
-    let (addrs_tx, addrs) = watch::channel(strings(&node.addresses().await?));
+    let (hint_tx, hint) = watch::channel(node.hint().await?);
     let (stop_tx, stop) = watch::channel(false);
     let (restart, mut restart_rx) = mpsc::unbounded_channel();
     let app = Arc::new(App {
@@ -125,15 +126,16 @@ async fn serve(cli: Settings, effective: Settings, config_path: PathBuf, mut ter
         cli,
         config_path,
         events: events.clone(),
-        addrs,
+        hint,
         stop,
         restart,
         sessions: AtomicUsize::new(0),
     });
 
-    // Node events go to every session; any of them may change our addresses.
+    // Node events go to every session; any of them may change our addresses, and so our hint.
     let pump = {
         let (node, events) = (node.clone(), events.clone());
+        let mut addrs = strings(&node.addresses().await?);
         tokio::spawn(async move {
             let mut poll = tokio::time::interval(ADDRESS_POLL);
             loop {
@@ -148,10 +150,12 @@ async fn serve(cli: Settings, effective: Settings, config_path: PathBuf, mut ter
                     _ = poll.tick() => {}
                 }
                 if let Ok(current) = node.addresses().await.map(|a| strings(&a))
-                    && *addrs_tx.borrow() != current
+                    && addrs != current
+                    && let Ok(hint) = node.hint().await
                 {
-                    let _ = events.send(json!({ "ev": "addresses", "addrs": current }).to_string().into());
-                    addrs_tx.send_replace(current);
+                    addrs = current;
+                    let _ = events.send(json!({ "ev": "hint", "hint": hint }).to_string().into());
+                    hint_tx.send_replace(hint);
                 }
             }
         })

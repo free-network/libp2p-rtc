@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures::{AsyncReadExt, AsyncWriteExt, SinkExt, StreamExt};
-use libp2p_rtc::{Channel, ChannelState, CloseReason, Error, Multiaddr, PeerId, RawStream, MAX_MESSAGE, WINDOW};
+use libp2p_rtc::{Channel, ChannelState, CloseReason, Error, PeerId, RawStream, MAX_MESSAGE, WINDOW};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -35,6 +35,8 @@ impl From<Error> for ApiError {
             Error::ProtocolTaken(_) => "protocol_taken",
             Error::BadProtocol(_) => "bad_request",
             Error::Dial(..) => "dial_failed",
+            Error::NotFound(_) => "not_found",
+            Error::BadHint(_) => "bad_hint",
             Error::OpenChannel(_) => "open_failed",
             Error::Channel(reason) => return reason.clone().into(),
             Error::Shutdown => "shutdown",
@@ -189,15 +191,10 @@ impl Session {
             request.get(name).and_then(Value::as_str).ok_or_else(|| api_error("bad_request", format!("missing {name}")))
         };
         let peer_field = || -> Result<PeerId, ApiError> { str_field("peer")?.parse().map_err(|e| api_error("bad_request", e)) };
-        let addrs_field = || -> Result<Vec<Multiaddr>, ApiError> {
-            match request.get("addrs") {
-                None | Some(Value::Null) => Ok(Vec::new()),
-                Some(addrs) => serde_json::from_value::<Vec<String>>(addrs.clone())
-                    .map_err(|e| api_error("bad_request", e))?
-                    .iter()
-                    .map(|a| a.parse().map_err(|e| api_error("bad_request", format!("{a}: {e}"))))
-                    .collect(),
-            }
+        let hint = match request.get("hint") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(hint)) => Some(hint.clone()),
+            Some(_) => return Err(api_error("bad_request", "hint must be a string")),
         };
         let raw = match request.get("framing").and_then(Value::as_str) {
             None | Some("messages") => false,
@@ -212,10 +209,10 @@ impl Session {
                     return Err(api_error("bad_request", "only version 1 is spoken"));
                 }
                 self.hello = true;
-                let addrs = self.app.addrs.borrow().clone();
+                let hint = self.app.hint.borrow().clone();
                 self.reply(id, json!({
                     "peerId": node.peer_id().to_string(),
-                    "addrs": addrs,
+                    "hint": hint,
                     "limits": { "maxMessage": MAX_MESSAGE, "window": WINDOW },
                 }))
                 .await;
@@ -251,21 +248,18 @@ impl Session {
                 task.abort(); // drops the accepting handle
                 self.reply(id, json!({})).await;
             }
-            "dial" => {
-                let (peer, addrs) = (peer_field()?, addrs_field()?);
-                tokio::spawn(async move {
-                    let result = node.dial(peer, addrs).await.map(|()| json!({})).map_err(ApiError::from);
-                    let _ = ctl.send(Ctl::Reply { id, result });
-                });
+            "get_node_hint" => {
+                let hint = self.app.hint.borrow().clone();
+                self.reply(id, json!({ "hint": hint })).await;
             }
             "open" => {
-                let (peer, addrs, protocol) = (peer_field()?, addrs_field()?, str_field("protocol")?.to_owned());
+                let (peer, protocol) = (peer_field()?, str_field("protocol")?.to_owned());
                 match request.get("kind").and_then(Value::as_str) {
                     None | Some("stream") => {}
                     Some(other) => return Err(api_error("unsupported_kind", format!("{other} channels don't exist yet"))),
                 }
                 tokio::spawn(async move {
-                    let opened = open(&node, peer, addrs, &protocol, raw).await;
+                    let opened = open(&node, peer, hint.as_deref(), &protocol, raw).await;
                     let _ = ctl.send(Ctl::Opened { id, protocol, opened });
                 });
             }
@@ -412,14 +406,9 @@ impl Session {
     }
 }
 
-async fn open(node: &libp2p_rtc::Node, peer: PeerId, addrs: Vec<Multiaddr>, protocol: &str, raw: bool) -> Result<Opened, ApiError> {
-    if addrs.is_empty() {
-        if !node.status().await?.connections.iter().any(|c| c.peer == peer) {
-            return Err(api_error("not_connected", format!("not connected to {peer}; pass addrs to dial")));
-        }
-    } else {
-        node.dial(peer, addrs).await?;
-    }
+/// Connects first if needed: hint, known addresses, then discovery.
+async fn open(node: &libp2p_rtc::Node, peer: PeerId, hint: Option<&str>, protocol: &str, raw: bool) -> Result<Opened, ApiError> {
+    node.connect(peer, hint).await?;
     Ok(if raw {
         Opened::Raw(node.open_raw(peer, protocol).await?)
     } else {

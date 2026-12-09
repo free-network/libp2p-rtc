@@ -4,9 +4,11 @@ A peer-to-peer link layer on rust-libp2p that can stand in for WebRTC in apps li
 direct encrypted connections between two peers, NAT hole punching, relaying through other
 peers with metered bandwidth, message channels, and (later) live audio.
 
-Discovery and signalling are **not** part of this crate. The app publishes each peer's
-`PeerId` and addresses somewhere both sides can read (spore: its Freenet directory contract)
-and hands them to `Node::dial`.
+Peers find each other by `PeerId`: every node publishes a signed record of its addresses on a
+floodsub topic and in a Kademlia DHT, and `Node::connect(peer, hint)` resolves and dials it. The
+same record, as an opaque *hint* string, is what apps publish in their own directories (spore:
+its Freenet directory contract) for a faster first connection. See [PROTOCOL.md](PROTOCOL.md),
+"Discovery".
 
 ## Why libp2p and not WebRTC or the Freenet transport
 

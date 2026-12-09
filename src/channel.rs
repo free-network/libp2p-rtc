@@ -300,7 +300,7 @@ struct Attach {
     say_hello: bool,
 }
 
-/// Channels that can be resumed, by id, and addresses to redial peers on.
+/// Channels that can be resumed, by id, and addresses we know for peers.
 pub(crate) struct Resumable {
     channels: HashMap<[u8; 16], (PeerId, mpsc::Sender<Attach>)>,
     /// ponytail: grows with every peer dialled; prune if a node dials many short-lived peers.
@@ -849,11 +849,10 @@ enum Reopen {
     Fatal(CloseReason),
 }
 
-/// Dials `peer` on the addresses the app gave us for it, if any; a no-op while connected.
+/// Connects to `peer` again: known addresses first, then discovery. A no-op while connected.
 async fn reconnect(node: &Node, peer: PeerId) {
-    let addrs = lock(&node.resumable).addrs.get(&peer).cloned().unwrap_or_default();
-    if !addrs.is_empty() {
-        let _ = tokio::time::timeout(Duration::from_secs(20), node.dial(peer, addrs)).await;
+    if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(20), node.connect(peer, None)).await {
+        tracing::debug!(%peer, error = %e, "reconnecting failed");
     }
 }
 

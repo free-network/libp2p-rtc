@@ -58,7 +58,8 @@ pub async fn show(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<So
         "cli": to_object(&app.cli),
         "effective": to_object(&app.settings),
         "status": status,
-        "addrs": *app.addrs.borrow(),
+        "addrs": app.node.addresses().await.map(|a| a.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap_or_default(),
+        "hint": *app.hint.borrow(),
         "sessions": app.sessions.load(Ordering::Relaxed),
     }))
     .into_response()
