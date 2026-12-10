@@ -49,3 +49,18 @@ tor = ["dep:arti-client", "dep:tor-hsservice", "dep:tor-cell", "dep:tor-proto", 
 [[bin]]
 name = "rtc-node"
 required-features = ["node"]
+
+[profile.release]
+# Line tables in the binary: crash reports (the Sentry SDK symbolicates in-process) then name
+# the file and line of every frame. Full debug info would only add variables and types.
+debug = "line-tables-only"
+
+# C dependencies would otherwise get full `-g` (tens of MB); their frames stay unnamed by line.
+[profile.release.package.aws-lc-sys]
+debug = false
+[profile.release.package.libsqlite3-sys]
+debug = false
+[profile.release.package.liblzma-sys]
+debug = false
+[profile.release.package.zstd-sys]
+debug = false

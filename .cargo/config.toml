@@ -1,0 +1,4 @@
+# Release builds carry line tables for crash reports (see Cargo.toml); compressed, they cost a
+# fraction of the size. The symbolizer (backtrace/gimli) reads zlib-compressed sections.
+[target.'cfg(target_os = "linux")']
+rustflags = ["-C", "link-arg=-Wl,--compress-debug-sections=zlib"]
