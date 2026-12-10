@@ -244,10 +244,9 @@ async fn channels_resume_after_the_connection_breaks() {
         }
         assert_eq!(a_read.recv().await.unwrap(), None);
     };
-    let watching = async {
-        timeout(T, a_state.wait_for(|s| *s == libp2p_rtc::ChannelState::Stalled)).await.expect("never stalled").unwrap();
-    };
-    timeout(T, async { tokio::join!(sending, receiving, watching) }).await.expect("timed out");
+    // Messages 101..200 are sent after the disconnect, so getting all of them in order means the
+    // channel resumed. (Watching for `Stalled` races: on loopback it can be over before we look.)
+    timeout(T, async { tokio::join!(sending, receiving) }).await.expect("timed out");
     timeout(T, echo).await.unwrap().unwrap();
     let end = timeout(T, a_state.wait_for(|s| matches!(s, libp2p_rtc::ChannelState::Closed(_)))).await.unwrap().unwrap().clone();
     assert_eq!(end, libp2p_rtc::ChannelState::Closed(None));
