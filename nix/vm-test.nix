@@ -1,7 +1,7 @@
 # End-to-end scenarios over real NATs.
 #
 #                 "internet" vlan 1, 198.51.100.0/24
-#   relay .10 (signal server, rtc-node --is-relay via the NixOS module with a 4 MiB circuit quota, public peer)
+#   relay .10 (signal server, rtc-node --is-relay via the NixOS module with a 4 MiB circuit quota and free allowance, public peer)
 #      │
 #   ┌──┴───────────────┬───────────────────┐
 #   routerA .1 (cone)  routerB .2 (cone)   routerC .3 (symmetric)
@@ -143,6 +143,9 @@ pkgs.testers.runNixOSTest {
           inherit package;
           externalAddress = relayIp;
           maxCircuitBytes = quota;
+          # Channels resume on a fresh circuit when one hits its quota; what stops a peer is
+          # running out of credit.
+          freeAllowance = quota;
         };
         networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
           {
@@ -243,7 +246,7 @@ pkgs.testers.runNixOSTest {
         print(send("carol", 1024 * 1024, "relayed"))
         carol.wait_until_succeeds("journalctl -u rtc-serve | grep -q HolePunchFailed")
 
-    with subtest("metered relay: a transfer over the circuit quota is cut off"):
+    with subtest("metered relay: a transfer beyond the free allowance is cut off"):
         print(send("carol", 2 * ${toString quota}, "fail"))
 
     relay.wait_for_unit("chutney.service", timeout=900)
