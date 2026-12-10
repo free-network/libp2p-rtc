@@ -1,5 +1,6 @@
 # services.libp2p-rtc-relay: a public libp2p-rtc relay (`rtc-node --is-relay`, src/bin/rtc-node).
 # Clients add one of the addresses in /var/lib/libp2p-rtc-relay/addrs to their relay settings.
+# With a nodetrust certificate it also serves /tls/ws on `wssPort`, for browsers.
 # Its WebSocket and admin API listen on `wsListen` (loopback): `curl localhost:7700/admin`.
 #
 # By default the binary isn't built by Nix: the first start seeds the nightly release's static
@@ -101,6 +102,23 @@ in
       default = null;
       description = "Proof-of-work exchange rate: credit per expected SHA-256 hash.";
     };
+    wssPort = lib.mkOption {
+      type = lib.types.nullOr lib.types.port;
+      default = 4443;
+      description = ''
+        TCP port for secure websockets (/tls/ws), with a certificate from a nodetrust issuer, so
+        browsers can dial the relay. null turns nodetrust off.
+      '';
+    };
+    nodetrustIssuer = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/ip4/203.0.113.7/tcp/25893/p2p/12D3KooW...";
+      description = ''
+        nodetrust issue server (default: rtc-node's public one). The relay runs without DNS, so a
+        /dns4 issuer can't be dialed: give an /ip4 or /ip6 address.
+      '';
+    };
     wsListen = lib.mkOption {
       type = lib.types.str;
       default = "127.0.0.1:7700";
@@ -142,6 +160,19 @@ in
             "--port"
             (toString cfg.port)
           ]
+          ++ (
+            if cfg.wssPort == null then
+              [
+                "--nodetrust"
+                "false"
+              ]
+            else
+              [
+                "--wss-listen"
+                "/ip4/0.0.0.0/tcp/${toString cfg.wssPort}/tls/ws"
+              ]
+          )
+          ++ optionalFlag "nodetrust-issuer" cfg.nodetrustIssuer
           ++ optionalFlag "max-circuit-bytes" cfg.maxCircuitBytes
           ++ optionalFlag "max-circuit-secs" cfg.maxCircuitSecs
           ++ optionalFlag "max-circuits" cfg.maxCircuits
@@ -179,7 +210,7 @@ in
 
     networking.firewall = lib.mkIf cfg.openFirewall {
       allowedUDPPorts = [ cfg.port ];
-      allowedTCPPorts = [ cfg.port ];
+      allowedTCPPorts = [ cfg.port ] ++ lib.optional (cfg.wssPort != null) cfg.wssPort;
     };
   };
 }
