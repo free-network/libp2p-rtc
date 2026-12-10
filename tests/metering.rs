@@ -14,6 +14,8 @@ const MIB: u64 = 1024 * 1024;
 fn config() -> Config {
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
     let mut config = Config::new(Keypair::generate_ed25519());
+    // No router port mappings, LAN discovery or relaying unless a test asks for them.
+    (config.upnp, config.mdns, config.relay) = (false, false, None);
     config.dns = false;
     config.hole_punching = false; // on loopback DCUtR always wins, and we want to stay relayed
     config.listen = vec!["/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()];
@@ -47,6 +49,7 @@ async fn relay_meters_peers_and_accepts_proof_of_work() {
         terms: Terms { free_allowance: MIB, pow_bytes_per_hash: 4096, ..Terms::default() },
         ..RelayLimits::default()
     });
+    relay_config.relay_only_when_reachable = false;
     let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
     let relay_addr: Multiaddr = relay.listen_addrs().await.unwrap().remove(0);
     relay.add_external_addr(relay_addr.iter().take(3).collect()).await.unwrap();

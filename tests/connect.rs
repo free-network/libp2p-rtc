@@ -12,6 +12,8 @@ const FILES: &str = "/test/files/1";
 fn config() -> Config {
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
     let mut config = Config::new(Keypair::generate_ed25519());
+    // No router port mappings, LAN discovery or relaying unless a test asks for them.
+    (config.upnp, config.mdns, config.relay) = (false, false, None);
     config.dns = false; // only IP addresses here, and the Nix sandbox has no resolv.conf
     config.listen = vec!["/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap(), "/ip4/127.0.0.1/tcp/0".parse().unwrap()];
     config
@@ -80,6 +82,7 @@ async fn direct_connection_carries_channels() {
 async fn relayed_connection_carries_channels() {
     let mut relay_config = config();
     relay_config.relay = Some(RelayLimits::default());
+    relay_config.relay_only_when_reachable = false;
     let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
     // A relay only serves reservations with a confirmed external address; on loopback that's its listen address.
     let relay_addr = tcp_addr(&relay.listen_addrs().await.unwrap());
@@ -147,6 +150,7 @@ async fn relays_announce_themselves_across_the_network() {
     let limits = RelayLimits { max_circuits: 1024, ..RelayLimits::default() };
     let mut relay_config = config();
     relay_config.relay = Some(limits.clone());
+    relay_config.relay_only_when_reachable = false;
     let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
     let relay_addr = tcp_addr(&relay.listen_addrs().await.unwrap());
     relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
@@ -267,6 +271,7 @@ async fn reset_reaches_the_peer() {
 async fn channels_survive_hole_punching() {
     let mut relay_config = config();
     relay_config.relay = Some(RelayLimits::default());
+    relay_config.relay_only_when_reachable = false;
     let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
     let relay_addr = tcp_addr(&relay.listen_addrs().await.unwrap());
     relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
@@ -306,4 +311,25 @@ async fn shutdown_frees_the_ports_while_handles_remain() {
     let mut again = config();
     again.listen = vec![addr.iter().take(2).collect()];
     Node::start(again).await.expect("port is free again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relays_only_once_a_public_ipv4_address_is_confirmed() {
+    let mut relay_config = config();
+    relay_config.relay = Some(RelayLimits::default()); // relay_only_when_reachable: the default
+    let (node, _events) = Node::start(relay_config).await.unwrap();
+    assert!(!node.status().await.unwrap().relaying);
+    for not_enough in ["/ip4/192.168.1.2/tcp/4001", "/ip6/2001:db8::1/tcp/4001"] {
+        node.add_external_addr(not_enough.parse().unwrap()).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!node.status().await.unwrap().relaying, "private and IPv6-only addresses don't count");
+    node.add_external_addr("/ip4/203.0.113.7/tcp/4001".parse().unwrap()).await.unwrap();
+    timeout(T, async {
+        while !node.status().await.unwrap().relaying {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("relaying once reachable");
 }

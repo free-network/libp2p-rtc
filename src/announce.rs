@@ -1,19 +1,13 @@
-//! Relay discovery: relays periodically flood a signed record of their addresses on a floodsub
+//! Relay discovery: relays periodically flood a signed record of their addresses on a gossipsub
 //! topic every node subscribes to, so peers learn relays (and their limits and credit terms) from
 //! whoever they're connected to.
 
-use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use libp2p::core::signed_envelope::SignedEnvelope;
-use libp2p::core::transport::PortUse;
-use libp2p::core::Endpoint;
-use libp2p::floodsub;
+use libp2p::gossipsub;
 use libp2p::identity::Keypair;
 use libp2p::multiaddr::Protocol;
-use libp2p::swarm::{
-    ConnectionDenied, ConnectionId, FromSwarm, NetworkBehaviour, THandler, THandlerInEvent, THandlerOutEvent, ToSwarm,
-};
 use libp2p::{Multiaddr, PeerId};
 
 use crate::RelayLimits;
@@ -30,8 +24,8 @@ pub(crate) const TTL: Duration = Duration::from_secs(5 * 60);
 /// Tolerated clock skew for records from the future.
 const SKEW: Duration = Duration::from_secs(60);
 
-pub(crate) fn topic() -> floodsub::Topic {
-    floodsub::Topic::new(TOPIC)
+pub(crate) fn topic() -> gossipsub::IdentTopic {
+    gossipsub::IdentTopic::new(TOPIC)
 }
 
 const DOMAIN: &str = "libp2p-rtc-relay-announcement";
@@ -98,54 +92,6 @@ fn dialable(addr: Multiaddr, id: PeerId) -> Option<Multiaddr> {
         Some(Protocol::P2p(p)) if p == id => Some(addr),
         Some(Protocol::P2p(_)) => None,
         _ => Some(addr.with(Protocol::P2p(id))),
-    }
-}
-
-/// Floodsub that never dials. Floodsub only sends to peers in its "partial view" and redials
-/// every such peer when its connection closes, which would undo idle timeouts and hole punching's
-/// relay hang-ups. We put each connected peer in the view and drop floodsub's dials.
-pub(crate) struct Floodsub(pub floodsub::Behaviour);
-
-impl NetworkBehaviour for Floodsub {
-    type ConnectionHandler = <floodsub::Behaviour as NetworkBehaviour>::ConnectionHandler;
-    type ToSwarm = floodsub::Event;
-
-    fn handle_established_inbound_connection(
-        &mut self,
-        id: ConnectionId,
-        peer: PeerId,
-        local_addr: &Multiaddr,
-        remote_addr: &Multiaddr,
-    ) -> Result<THandler<Self>, ConnectionDenied> {
-        self.0.handle_established_inbound_connection(id, peer, local_addr, remote_addr)
-    }
-
-    fn handle_established_outbound_connection(
-        &mut self,
-        id: ConnectionId,
-        peer: PeerId,
-        addr: &Multiaddr,
-        role_override: Endpoint,
-        port_use: PortUse,
-    ) -> Result<THandler<Self>, ConnectionDenied> {
-        self.0.handle_established_outbound_connection(id, peer, addr, role_override, port_use)
-    }
-
-    fn on_swarm_event(&mut self, event: FromSwarm) {
-        self.0.on_swarm_event(event)
-    }
-
-    fn on_connection_handler_event(&mut self, peer: PeerId, id: ConnectionId, event: THandlerOutEvent<Self>) {
-        self.0.on_connection_handler_event(peer, id, event)
-    }
-
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
-        loop {
-            match self.0.poll(cx) {
-                Poll::Ready(ToSwarm::Dial { .. }) => continue,
-                other => return other,
-            }
-        }
     }
 }
 

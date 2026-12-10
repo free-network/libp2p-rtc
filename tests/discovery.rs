@@ -10,6 +10,8 @@ const T: Duration = Duration::from_secs(20);
 fn config() -> Config {
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
     let mut config = Config::new(Keypair::generate_ed25519());
+    // No router port mappings, LAN discovery or relaying unless a test asks for them.
+    (config.upnp, config.mdns, config.relay) = (false, false, None);
     config.dns = false;
     config.hole_punching = false;
     config.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
@@ -25,6 +27,7 @@ async fn peers_are_found_by_id_through_the_dht() {
     // A public node (DHT server once its external address is confirmed).
     let mut server_config = config();
     server_config.relay = Some(RelayLimits::default());
+    server_config.relay_only_when_reachable = false;
     let (server, _server_events) = Node::start(server_config).await.unwrap();
     let server_addr: Multiaddr = server.listen_addrs().await.unwrap().remove(0);
     server.add_external_addr(server_addr.iter().take(2).collect()).await.unwrap();

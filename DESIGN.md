@@ -5,7 +5,7 @@ direct encrypted connections between two peers, NAT hole punching, relaying thro
 peers with metered bandwidth, message channels, and (later) live audio.
 
 Peers find each other by `PeerId`: every node publishes a signed record of its addresses on a
-floodsub topic and in a Kademlia DHT, and `Node::connect(peer, hint)` resolves and dials it. The
+gossipsub topic and in a Kademlia DHT, and `Node::connect(peer, hint)` resolves and dials it. The
 same record, as an opaque *hint* string, is what apps publish in their own directories (spore:
 its Freenet directory contract) for a faster first connection. See [PROTOCOL.md](PROTOCOL.md),
 "Discovery".
@@ -42,11 +42,12 @@ app ── Node (Clone handle) ──commands──▶ swarm task ──▶ libp
      ◀── Event receiver ◀──────events───┘                 ├ TCP + Noise + yamux
      ◀── IncomingChannels                                  ├ QUIC
                                                            ├ relay client (dial/listen via /p2p-circuit)
-                                                           ├ relay server   (optional, metered)
+                                                           ├ relay server   (while publicly reachable, metered)
                                                            ├ DCUtR          (hole punching)
                                                            ├ identify, AutoNAT v2 client/server
                                                            ├ ping           (keepalive, RTT)
-                                                           ├ floodsub       (relay announcements)
+                                                           ├ gossipsub      (relay announcements, peer records)
+                                                           ├ UPnP, mDNS     (port mappings, LAN peers)
                                                            └ libp2p-stream  (channels)
 ```
 
@@ -72,12 +73,12 @@ plain async methods. Channels bypass the task: `libp2p-stream` hands out streams
 
 ### Relay discovery
 
-Every node subscribes to the floodsub topic `/libp2p-rtc/relays/1` and forwards what it hears,
+Every node subscribes to the gossipsub topic `/libp2p-rtc/relays/1` and forwards what it hears,
 so announcements spread across whatever connections exist. A relay with a confirmed external
 address publishes every 60 s, and also when a peer subscribes (at most every 10 s, since each
 announcement floods the whole network). An announcement is a `SignedEnvelope` signed by the relay's
 key: its dialable addresses and its `RelayLimits` (circuit size/duration/count, reservations,
-credit terms). Floodsub messages aren't authenticated, so the signature is what counts; the
+credit terms). The signature is what counts, whoever forwarded the message; the
 signed timestamp expires after 5 min, so replaying an old one can't keep a dead relay listed.
 Apps get `Event::RelayAnnounced` when a relay is new or changes, and `Status::relays`; picking one
 to `reserve` on is up to them, unless they set `Config::auto_relay`. Then the node keeps a
@@ -89,9 +90,9 @@ even while still announced (bootstrap relays excepted). It buys credit with
 proof-of-work when less than a quarter of a relay's allowance is left, or when a relay refuses
 it.
 
-rust-libp2p's floodsub only talks to peers in its "partial view" and redials them whenever their
-connection closes. We add every connected peer to the view and drop floodsub's dials, so it never
-undoes idle timeouts or the relay hang-up after hole punching.
+Gossipsub also speaks floodsub, which nodes used before it, and accepts their unsigned messages:
+the payloads carry their own signatures. Gossipsub keeps connections to its mesh peers open,
+which is what holds the mesh (see *Mesh*) together.
 
 ### Channels
 
@@ -120,11 +121,15 @@ on its own. Spec: [PROTOCOL.md](PROTOCOL.md).
 ### Relays and metering
 
 Relay v2's defaults are sized for hole-punch coordination only (2 min, 128 KiB per circuit).
-A node opts in as a relay with `Config::relay = Some(RelayLimits { … })`, which sets:
+`Config::relay` (`RelayLimits::default()` unless changed) sets:
 
 - bytes and duration per circuit, circuits in total and per peer;
-- the relay only activates once it has a **confirmed external address** (set
-  `Config::external_addrs` on public hosts, or let AutoNAT confirm one).
+- by default (`relay_only_when_reachable`), the node relays only while a **public IPv4 address
+  or DNS name** of its own is confirmed: by AutoNAT, a UPnP port mapping, or
+  `Config::external_addrs` on public hosts. Then every peer can reach it, so every reachable node
+  adds relay capacity. `relay_only_when_reachable = false` relays from the start; `relay = None`
+  never. Until then it refuses reservations, circuits and credit challenges, and doesn't announce
+  itself. `Status::relaying` says which.
 
 That is the enforcement half of "metered". The accounting half is phase 4. "Metered" means
 **reciprocity** (bandwidth for bandwidth), not payment:

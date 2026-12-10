@@ -78,6 +78,15 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
 
+    /// Ask the router to forward a port to us (UPnP), so peers can reach us directly [default: true].
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upnp: Option<bool>,
+    /// Find and connect to peers on the local network (mDNS) [default: true].
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mdns: Option<bool>,
+
     /// Pick relays and reserve on them while not publicly reachable [default: true].
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,7 +106,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<bool>,
 
-    /// Relay for other peers, metered, and answer AutoNAT probes [default: false].
+    /// Relay for other peers, metered: true always, false never [default: while a public IPv4
+    /// address of ours is confirmed].
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_relay: Option<bool>,
@@ -223,10 +233,6 @@ impl Settings {
         self.ws_listen.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 7700)))
     }
 
-    pub fn is_relay(&self) -> bool {
-        self.is_relay.unwrap_or(false)
-    }
-
     /// Relay limits from the flags, defaults for the rest.
     pub fn relay_limits(&self) -> RelayLimits {
         let d = RelayLimits::default();
@@ -287,7 +293,10 @@ impl Settings {
         if let Some(secs) = self.idle_timeout_secs {
             config.idle_timeout = Duration::from_secs(secs);
         }
-        config.relay = self.is_relay().then(|| self.relay_limits());
+        config.relay = (self.is_relay != Some(false)).then(|| self.relay_limits());
+        config.relay_only_when_reachable = self.is_relay.is_none();
+        config.upnp = self.upnp.unwrap_or(true);
+        config.mdns = self.mdns.unwrap_or(true);
         if self.auto_relay.unwrap_or(true) {
             config.auto_relay = Some(AutoRelay {
                 bootstrap: match &self.bootstrap {

@@ -207,7 +207,7 @@ A peer record is a libp2p signed envelope (domain `libp2p-rtc-peer-record`, payl
 address ending in `/p2p/<peer>`; relay circuits and onion addresses are included. It travels
 three ways:
 
-- **Floodsub** topic `/libp2p-rtc/peers/1`. Every node publishes its record when its addresses
+- **Gossipsub** topic `/libp2p-rtc/peers/1` (also reaching floodsub peers). Every node publishes its record when its addresses
   change, every 20 min, and when a peer subscribes (at most every 10 s). Every node caches what
   it hears for 2 h.
 - **Kademlia DHT** on protocol `/libp2p-rtc/kad/1`, separate from IPFS's. The record is stored
@@ -264,9 +264,10 @@ lists them all:
 
 - **Access:** `ws-listen`, `token`, `admin-token`, `allow-origin`.
 - **Network:** `port`, `listen`, `external-ip`, `external-addr`, `dns`, `hole-punching`,
-  `idle-timeout-secs`.
+  `idle-timeout-secs`, `upnp` (router port mappings), `mdns` (peers on the local network).
 - **Relay use:** `auto-relay`, `reservations`, `bootstrap`.
-- **Relaying for others:** `is-relay` plus its limits (`max-circuit-bytes`, `max-circuit-secs`,
+- **Relaying for others:** `is-relay` (unset: while a public IPv4 address is confirmed; `true`:
+  always; `false`: never) plus its limits (`max-circuit-bytes`, `max-circuit-secs`,
   `max-circuits`, `max-circuits-per-peer`, `max-reservations`, `free-allowance`,
   `pow-bytes-per-hash`, `max-pow-bytes`).
 - **Tor**, with `--features tor`: `tor`, `onion-only`, `onion-port`, `tor-config`.

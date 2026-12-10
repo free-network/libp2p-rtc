@@ -30,6 +30,7 @@ impl NodeProc {
         let child = std::process::Command::new(env!("CARGO_BIN_EXE_rtc-node"))
             .args(["--state-dir", dir.to_str().unwrap(), "--ws-listen", &ws.to_string()])
             .args(["--listen", "/ip4/127.0.0.1/tcp/0", "--dns", "false", "--auto-relay", "false"])
+            .args(["--upnp", "false", "--mdns", "false"])
             .spawn()
             .unwrap();
         Self { child, ws, dir }

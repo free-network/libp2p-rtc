@@ -12,7 +12,7 @@ use data_encoding::BASE64URL_NOPAD;
 use libp2p::core::signed_envelope::SignedEnvelope;
 use libp2p::identity::Keypair;
 use libp2p::multiaddr::Protocol;
-use libp2p::{floodsub, kad, Multiaddr, PeerId, StreamProtocol};
+use libp2p::{gossipsub, kad, Multiaddr, PeerId, StreamProtocol};
 
 use crate::{Error, Result};
 
@@ -33,8 +33,8 @@ const PAYLOAD_TYPE: &[u8] = b"/libp2p-rtc/peer-record/1";
 const HINT_PREFIX: &str = "rtc1.";
 const KEY_PREFIX: &[u8] = b"/libp2p-rtc/peer/";
 
-pub(crate) fn topic() -> floodsub::Topic {
-    floodsub::Topic::new(TOPIC)
+pub(crate) fn topic() -> gossipsub::IdentTopic {
+    gossipsub::IdentTopic::new(TOPIC)
 }
 
 /// Where a peer can be dialled, as it said itself.
@@ -138,6 +138,11 @@ pub(crate) fn rank(addr: &Multiaddr) -> u8 {
 /// IPv6, so a node reachable only over IPv6 still needs a relay.
 pub(crate) fn reachable_by_all(addr: &Multiaddr) -> bool {
     !addr.iter().any(|p| matches!(p, Protocol::Ip6(_) | Protocol::P2pCircuit))
+}
+
+/// A confirmed address that makes us worth relaying through: public IPv4 or a DNS name.
+pub(crate) fn publicly_reachable(addr: &Multiaddr) -> bool {
+    reachable_by_all(addr) && rank(addr) == 1 && !addr.iter().any(|p| matches!(p, Protocol::Onion3(_)))
 }
 
 /// The addresses to publish: deduplicated, best first, at most [`MAX_RECORD_ADDRS`]. Within a

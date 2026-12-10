@@ -2,6 +2,7 @@
 //! metered relaying, and message channels. See `DESIGN.md`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::swarm::{ConnectionId, DialError, NetworkBehaviour, SwarmEvent};
 use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport};
-use libp2p::{autonat, floodsub, core::transport::ListenerId, dcutr, identify, kad, noise, ping, relay, tcp, yamux, Swarm};
+use libp2p::{autonat, core::transport::ListenerId, dcutr, gossipsub, identify, kad, mdns, noise, ping, relay, tcp, upnp, yamux, Swarm};
 use libp2p::StreamProtocol;
 use tokio::sync::{mpsc, oneshot};
 
@@ -114,8 +115,16 @@ pub struct Config {
     /// Addresses known to be publicly reachable (e.g. a server's public IP). A relay only serves
     /// reservations once it has a confirmed external address; AutoNAT can also confirm one.
     pub external_addrs: Vec<Multiaddr>,
-    /// `Some` makes this node relay (and answer AutoNAT probes) for other peers.
+    /// `Some` makes this node relay for other peers, with these limits; see
+    /// `relay_only_when_reachable`. `None` never relays.
     pub relay: Option<RelayLimits>,
+    /// Relay only while a public IPv4 address (or DNS name) of ours is confirmed, e.g. by AutoNAT
+    /// or a UPnP port mapping: every peer can reach us then. False relays from the start.
+    pub relay_only_when_reachable: bool,
+    /// Ask the router for port mappings (UPnP IGD), which make NATed nodes directly reachable.
+    pub upnp: bool,
+    /// Find and connect to peers on the local network (mDNS).
+    pub mdns: bool,
     pub idle_timeout: Duration,
     /// Resolve `/dns*` multiaddrs with the system resolver. Off for IP-only setups without one.
     pub dns: bool,
@@ -144,7 +153,10 @@ impl Config {
                 "/ip4/0.0.0.0/tcp/0".parse().expect("valid multiaddr"),
             ],
             external_addrs: Vec::new(),
-            relay: None,
+            relay: Some(RelayLimits::default()),
+            relay_only_when_reachable: true,
+            upnp: true,
+            mdns: true,
             idle_timeout: Duration::from_secs(60),
             dns: true,
             hole_punching: true,
@@ -160,7 +172,16 @@ impl Config {
     /// Privacy mode: reachable only as an onion service, dialling only onion addresses.
     #[cfg(feature = "tor")]
     pub fn onion_only(keypair: Keypair, onion: OnionConfig) -> Self {
-        Self { listen: Vec::new(), dns: false, onion: Some(onion), onion_only: true, ..Self::new(keypair) }
+        Self {
+            listen: Vec::new(),
+            dns: false,
+            relay: None,
+            upnp: false,
+            mdns: false,
+            onion: Some(onion),
+            onion_only: true,
+            ..Self::new(keypair)
+        }
     }
 
     /// Settings that would leak our IP address are refused in onion-only mode, not ignored.
@@ -170,6 +191,8 @@ impl Config {
             (!self.listen.is_empty(), "clearnet listen addresses"),
             (!self.external_addrs.is_empty(), "external addresses"),
             (self.relay.is_some(), "relaying"),
+            (self.upnp, "UPnP"),
+            (self.mdns, "mDNS"),
             (self.dns, "DNS"),
             (self.onion.is_none(), "no onion config"),
         ];
@@ -221,8 +244,11 @@ struct Behaviour {
     ping: ping::Behaviour,
     stream: libp2p_stream::Behaviour,
     metering: request_response::cbor::Behaviour<metering::Request, metering::Response>,
-    /// Relay announcements; every node subscribes and forwards.
-    floodsub: announce::Floodsub,
+    /// Relay announcements and peer records; every node subscribes and forwards. Also speaks
+    /// floodsub, which nodes before gossipsub used.
+    gossipsub: gossipsub::Behaviour,
+    upnp: Toggle<upnp::tokio::Behaviour>,
+    mdns: Toggle<mdns::tokio::Behaviour>,
     /// Peer records by peer id (see `discovery`); off in onion-only mode.
     kad: Toggle<kad::Behaviour<kad::store::MemoryStore>>,
 }
@@ -314,6 +340,8 @@ pub struct Status {
     pub traffic: HashMap<PeerId, Traffic>,
     /// Relays announced on the relay topic within the last few minutes.
     pub relays: Vec<AnnouncedRelay>,
+    /// Whether we relay for other peers right now (see [`Config::relay_only_when_reachable`]).
+    pub relaying: bool,
 }
 
 /// Handle to a running node. Cheap to clone; the node shuts down when every handle is dropped.
@@ -327,6 +355,7 @@ pub struct Node {
     protocols: Shared<channel::Protocols>,
     resumable: Shared<channel::Resumable>,
     relay_book: Shared<RelayBook>,
+    relaying: Arc<AtomicBool>,
 }
 
 /// A [`Node`] that doesn't keep the node running, for background tasks.
@@ -340,6 +369,7 @@ struct WeakNode {
     protocols: Shared<channel::Protocols>,
     resumable: Shared<channel::Resumable>,
     relay_book: Shared<RelayBook>,
+    relaying: Arc<AtomicBool>,
 }
 
 impl WeakNode {
@@ -353,6 +383,7 @@ impl WeakNode {
             protocols: self.protocols.clone(),
             resumable: self.resumable.clone(),
             relay_book: self.relay_book.clone(),
+            relaying: self.relaying.clone(),
         })
     }
 }
@@ -362,6 +393,7 @@ impl Node {
     pub async fn start(config: Config) -> Result<(Node, mpsc::UnboundedReceiver<Event>)> {
         ensure_crypto_provider();
         let ledger: Shared<Ledger> = Arc::new(Mutex::new(config.ledger.clone()));
+        let relaying = Arc::new(AtomicBool::new(config.relay.is_some() && !config.relay_only_when_reachable));
         #[cfg(feature = "tor")]
         let (mut swarm, listen) = {
             if config.onion_only {
@@ -373,10 +405,10 @@ impl Node {
             };
             let mut listen = config.listen.clone();
             listen.extend(config.onion.as_ref().map(|o| tor::listen_addr(o.port)));
-            (build_swarm(&config, &ledger, tor)?, listen)
+            (build_swarm(&config, &ledger, &relaying, tor)?, listen)
         };
         #[cfg(not(feature = "tor"))]
-        let (mut swarm, listen) = (build_swarm(&config, &ledger)?, config.listen.clone());
+        let (mut swarm, listen) = (build_swarm(&config, &ledger, &relaying)?, config.listen.clone());
         let peer_id = *swarm.local_peer_id();
 
         let mut pending: HashMap<ListenerId, Multiaddr> = HashMap::new();
@@ -409,6 +441,7 @@ impl Node {
         let metering = Metering {
             keypair: config.keypair.clone(),
             terms: config.relay.as_ref().map(|r| r.terms.clone()),
+            relaying: relaying.clone(),
             ledger: ledger.clone(),
             meter: meter.clone(),
             epoch: random_u64(),
@@ -416,8 +449,11 @@ impl Node {
         };
         let resumable: Shared<channel::Resumable> = Arc::default();
         let closed = lock(&resumable).closed.clone();
-        tokio::spawn(EventLoop::new(swarm, command_rx, events, metering, config.relay.clone(), closed).run());
-        let node = Node { peer_id, commands, streams, ledger, meter, protocols: Arc::default(), resumable, relay_book: Arc::default() };
+        let relay = config.relay.clone().map(|limits| (limits, config.relay_only_when_reachable));
+        let mut event_loop = EventLoop::new(swarm, command_rx, events, metering, relay, closed);
+        event_loop.update_relaying();
+        tokio::spawn(event_loop.run());
+        let node = Node { peer_id, commands, streams, ledger, meter, protocols: Arc::default(), resumable, relay_book: Arc::default(), relaying };
         let event_rx = match config.auto_relay {
             Some(auto_relay) => {
                 let (app, app_rx) = mpsc::unbounded_channel();
@@ -441,6 +477,7 @@ impl Node {
             protocols: self.protocols.clone(),
             resumable: self.resumable.clone(),
             relay_book: self.relay_book.clone(),
+            relaying: self.relaying.clone(),
         }
     }
 
@@ -566,7 +603,8 @@ impl Node {
         self.command(Command::Status { reply }).await?;
         let (connections, reservations, relays) = rx.await.map_err(|_| Error::Shutdown)?;
         let traffic = lock(&self.meter).traffic.clone();
-        Ok(Status { peer_id: self.peer_id, connections, reservations, traffic, relays })
+        let relaying = self.relaying.load(Ordering::Relaxed);
+        Ok(Status { peer_id: self.peer_id, connections, reservations, traffic, relays, relaying })
     }
 
     pub fn ledger(&self) -> Ledger {
@@ -637,11 +675,13 @@ fn is_onion(addr: &Multiaddr) -> bool {
 fn build_swarm(
     config: &Config,
     ledger: &Shared<Ledger>,
+    relaying: &Arc<AtomicBool>,
     #[cfg(feature = "tor")] tor: Option<tor::TorTransport>,
 ) -> Result<Swarm<Behaviour>> {
     let setup = |e: &dyn std::fmt::Display| Error::Setup(e.to_string());
     let relay_limits = config.relay.clone();
     let hole_punching = config.hole_punching;
+    let (upnp, mdns) = (config.upnp, config.mdns);
     let idle_timeout = config.idle_timeout;
     // The DNS and no-DNS builders have different types; the rest of the chain is identical.
     macro_rules! finish {
@@ -650,7 +690,8 @@ fn build_swarm(
                 .with_relay_client(noise::Config::new, yamux::Config::default)
                 .map_err(|e| setup(&e))?
                 .with_behaviour(|key, relay_client| {
-                    behaviour(key, Some(relay_client), relay_limits.as_ref(), ledger, hole_punching)
+                    let features = Features { hole_punching, upnp, mdns };
+                    behaviour(key, Some(relay_client), relay_limits.as_ref(), ledger, relaying, features)
                 })
                 .map_err(|e| setup(&e))?
                 .with_swarm_config(|c| c.with_idle_connection_timeout(idle_timeout))
@@ -675,7 +716,7 @@ fn build_swarm(
             .with_tokio()
             .with_other_transport(|key| upgrade_tor(tor, key))
             .map_err(|e| setup(&e))?
-            .with_behaviour(|key| behaviour(key, None, None, ledger, false))
+            .with_behaviour(|key| behaviour(key, None, None, ledger, relaying, Features::default()))
             .map_err(|e| setup(&e))?
             .with_swarm_config(|c| c.with_idle_connection_timeout(idle_timeout))
             .build());
@@ -711,20 +752,33 @@ fn upgrade_tor(
         .boxed())
 }
 
+/// Clearnet extras; all off in onion-only mode.
+#[derive(Default, Clone, Copy)]
+struct Features {
+    hole_punching: bool,
+    upnp: bool,
+    mdns: bool,
+}
+
 /// `relay_client` is `None` in onion-only mode, which also turns off DCUtR and AutoNAT.
 fn behaviour(
     key: &Keypair,
     relay_client: Option<relay::client::Behaviour>,
     relay_limits: Option<&RelayLimits>,
     ledger: &Shared<Ledger>,
-    hole_punching: bool,
+    relaying: &Arc<AtomicBool>,
+    features: Features,
 ) -> Behaviour {
     let peer_id = key.public().to_peer_id();
     let clearnet = relay_client.is_some();
-    // Admission: refuse reservations and circuits from peers past their allowance.
+    // Admission: refuse reservations and circuits while we don't relay (not reachable yet), and
+    // from peers past their allowance.
     let gate = |terms: Terms| {
-        let ledger = ledger.clone();
+        let (ledger, relaying) = (ledger.clone(), relaying.clone());
         Box::new(move |peer: PeerId, _: &Multiaddr, _: web_time::Instant| {
+            if !relaying.load(Ordering::Relaxed) {
+                return false;
+            }
             let allowed = lock(&ledger).may_relay_for(&peer, &terms);
             if !allowed {
                 tracing::info!(%peer, "refusing to relay: credit used up");
@@ -749,22 +803,43 @@ fn behaviour(
                 relay::Behaviour::new(peer_id, config)
             })
             .into(),
-        dcutr: (clearnet && hole_punching).then(|| dcutr::Behaviour::new(peer_id)).into(),
+        dcutr: (clearnet && features.hole_punching).then(|| dcutr::Behaviour::new(peer_id)).into(),
         identify: identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), key.public())),
         autonat_client: clearnet.then(autonat::v2::client::Behaviour::default).into(),
-        autonat_server: relay_limits.map(|_| autonat::v2::server::Behaviour::default()).into(),
+        // AutoNAT v2 servers dial back out, which works from behind a NAT too: every node helps.
+        autonat_server: clearnet.then(autonat::v2::server::Behaviour::default).into(),
         ping: ping::Behaviour::default(),
         stream: libp2p_stream::Behaviour::new(),
         metering: request_response::cbor::Behaviour::new(
             [(METERING_PROTOCOL, ProtocolSupport::Full)],
             request_response::Config::default(),
         ),
-        floodsub: {
-            let mut floodsub = floodsub::Behaviour::new(peer_id);
-            floodsub.subscribe(announce::topic());
-            floodsub.subscribe(discovery::topic());
-            announce::Floodsub(floodsub)
+        gossipsub: {
+            let config = gossipsub::ConfigBuilder::default()
+                .support_floodsub()
+                // Floodsub messages carry no signature; our payloads are signed envelopes anyway.
+                .validation_mode(gossipsub::ValidationMode::Permissive)
+                .max_transmit_size(64 * 1024)
+                .build()
+                .expect("valid gossipsub config");
+            let mut gossipsub = gossipsub::Behaviour::new(gossipsub::MessageAuthenticity::Signed(key.clone()), config)
+                .expect("signed gossipsub with a keypair");
+            for topic in [announce::topic(), discovery::topic()] {
+                gossipsub.subscribe(&topic).expect("subscribing to a valid topic");
+            }
+            gossipsub
         },
+        upnp: (clearnet && features.upnp).then(upnp::tokio::Behaviour::default).into(),
+        mdns: (clearnet && features.mdns)
+            .then(|| match mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id) {
+                Ok(mdns) => Some(mdns),
+                Err(e) => {
+                    tracing::warn!(error = %e, "mDNS unavailable; not looking for peers on the local network");
+                    None
+                }
+            })
+            .flatten()
+            .into(),
         kad: clearnet
             .then(|| {
                 let mut config = kad::Config::new(discovery::KAD_PROTOCOL);
@@ -790,8 +865,9 @@ fn random_u64() -> u64 {
 /// The event loop's half of metering: issuing receipts as a payer, answering as a relay.
 struct Metering {
     keypair: Keypair,
-    /// `Some` if we relay for others.
+    /// `Some` if we may relay for others; `relaying` says whether we do now.
     terms: Option<Terms>,
+    relaying: Arc<AtomicBool>,
     ledger: Shared<Ledger>,
     meter: Shared<Meter>,
     /// Our receipts' epoch for this run.
@@ -829,8 +905,10 @@ impl Metering {
         let result = match request {
             metering::Request::Receipt(signed) => ledger.apply_receipt(us, peer, &signed).map(|_| Response::Accepted),
             metering::Request::Challenge { bytes } => match &self.terms {
-                Some(terms) => ledger.issue_challenge(us, peer, bytes, terms).map(Response::Challenge),
-                None => return Response::Rejected("not a relay".into()),
+                Some(terms) if self.relaying.load(Ordering::Relaxed) => {
+                    ledger.issue_challenge(us, peer, bytes, terms).map(Response::Challenge)
+                }
+                _ => return Response::Rejected("not a relay".into()),
             },
             metering::Request::Solution { nonce, counter } => {
                 ledger.redeem(peer, nonce, counter).map(|bytes| Response::Credited { bytes })
@@ -863,8 +941,10 @@ struct EventLoop {
     /// Relay listeners we asked for, and the relays that accepted (active reservations).
     reservation_listeners: HashMap<ListenerId, PeerId>,
     reserved: HashSet<PeerId>,
-    /// Our limits when relaying, which we announce.
-    relay_limits: Option<RelayLimits>,
+    /// Our limits when relaying, which we announce, and whether we relay only while reachable.
+    relay: Option<(RelayLimits, bool)>,
+    /// Peers on the local network (mDNS) and their addresses there.
+    lan: HashMap<PeerId, Vec<Multiaddr>>,
     last_announced: Option<tokio::time::Instant>,
     /// Relays heard on the relay topic, by relay.
     announced: HashMap<PeerId, announce::Announcement>,
@@ -888,7 +968,7 @@ impl EventLoop {
         commands: mpsc::Receiver<Command>,
         events: mpsc::UnboundedSender<Event>,
         metering: Metering,
-        relay_limits: Option<RelayLimits>,
+        relay: Option<(RelayLimits, bool)>,
         closed: tokio::sync::broadcast::Sender<PeerId>,
     ) -> Self {
         Self {
@@ -906,7 +986,8 @@ impl EventLoop {
             connections: HashMap::new(),
             reservation_listeners: HashMap::new(),
             reserved: HashSet::new(),
-            relay_limits,
+            relay,
+            lan: HashMap::new(),
             last_announced: None,
             announced: HashMap::new(),
             peer_records: HashMap::new(),
@@ -997,7 +1078,11 @@ impl EventLoop {
                     }
                 }
             }
-            Command::AddExternalAddr(addr) => self.swarm.add_external_address(addr),
+            Command::AddExternalAddr(addr) => {
+                // Unlike AutoNAT's or UPnP's confirmations, this raises no swarm event.
+                self.swarm.add_external_address(addr);
+                self.update_relaying();
+            }
             Command::WaitIdentified { peer, reply } => {
                 if self.identified.contains(&peer) {
                     let _ = reply.send(());
@@ -1073,8 +1158,6 @@ impl EventLoop {
                 self.connections.insert(connection_id, ConnectionInfo { peer: peer_id, addr: addr.clone(), kind, rtt_ms: None });
                 self.update_route(peer_id, num_established.get());
                 if num_established.get() == 1 {
-                    // Exchange floodsub subscriptions with every peer we're connected to.
-                    self.swarm.behaviour_mut().floodsub.0.add_node_to_partial_view(peer_id);
                     self.emit(Event::Connected { peer: peer_id, relayed, addr });
                 }
             }
@@ -1091,7 +1174,6 @@ impl EventLoop {
                 if num_established == 0 {
                     self.relayed.remove(&peer_id);
                     self.identified.remove(&peer_id);
-                    self.swarm.behaviour_mut().floodsub.0.remove_node_from_partial_view(&peer_id);
                     self.emit(Event::Disconnected { peer: peer_id });
                 }
             }
@@ -1116,7 +1198,11 @@ impl EventLoop {
                     let _ = reply.send(Err(Error::Reservation(why)));
                 }
             }
-            SwarmEvent::ExternalAddrConfirmed { address } => self.emit(Event::ExternalAddrConfirmed { addr: address }),
+            SwarmEvent::ExternalAddrConfirmed { address } => {
+                self.update_relaying();
+                self.emit(Event::ExternalAddrConfirmed { addr: address });
+            }
+            SwarmEvent::ExternalAddrExpired { .. } => self.update_relaying(),
             SwarmEvent::Behaviour(event) => self.on_behaviour_event(event),
             _ => {}
         }
@@ -1171,22 +1257,52 @@ impl EventLoop {
                 }
             }
             BehaviourEvent::Metering(event) => self.on_metering_event(event),
-            BehaviourEvent::Floodsub(floodsub::Event::Message(message)) => {
-                if message.topics.contains(&discovery::topic()) {
+            BehaviourEvent::Gossipsub(gossipsub::Event::Message { propagation_source, message, .. }) => {
+                if message.topic == discovery::topic().hash() {
                     self.on_peer_record(&message.data);
-                } else {
-                    self.on_announcement(message);
+                } else if message.topic == announce::topic().hash() {
+                    self.on_announcement(propagation_source, &message.data);
                 }
             }
             // A newcomer: tell it about us now rather than at the next round, or as soon as the
             // throttle allows (see `newcomers`).
-            BehaviourEvent::Floodsub(floodsub::Event::Subscribed { topic, .. }) => {
-                if topic == discovery::topic() {
+            BehaviourEvent::Gossipsub(gossipsub::Event::Subscribed { topic, .. }) => {
+                if topic == discovery::topic().hash() {
                     self.newcomers.0 = true;
-                } else if topic == announce::topic() {
+                } else if topic == announce::topic().hash() {
                     self.newcomers.1 = true;
                 }
                 self.greet_newcomers();
+            }
+            BehaviourEvent::Upnp(event) => match event {
+                upnp::Event::NewExternalAddr { external_addr, .. } => {
+                    tracing::info!(addr = %external_addr, "UPnP: the router forwards a port to us");
+                }
+                upnp::Event::ExpiredExternalAddr { external_addr, .. } => {
+                    tracing::info!(addr = %external_addr, "UPnP: port mapping expired");
+                }
+                upnp::Event::GatewayNotFound => tracing::debug!("UPnP: no gateway found"),
+                upnp::Event::NonRoutableGateway => tracing::debug!("UPnP: the gateway is behind another NAT"),
+            },
+            BehaviourEvent::Mdns(mdns::Event::Discovered(found)) => {
+                let us = *self.swarm.local_peer_id();
+                for (peer, addr) in found.into_iter().filter(|(p, _)| *p != us) {
+                    self.swarm.add_peer_address(peer, addr.clone());
+                    let addrs = self.lan.entry(peer).or_default();
+                    if !addrs.contains(&addr) {
+                        addrs.push(addr);
+                    }
+                }
+            }
+            BehaviourEvent::Mdns(mdns::Event::Expired(gone)) => {
+                for (peer, addr) in gone {
+                    if let Some(addrs) = self.lan.get_mut(&peer) {
+                        addrs.retain(|a| *a != addr);
+                        if addrs.is_empty() {
+                            self.lan.remove(&peer);
+                        }
+                    }
+                }
             }
             BehaviourEvent::Kad(event) => self.on_kad_event(event),
             BehaviourEvent::RelayServer(event) => tracing::debug!(?event, "relay server"),
@@ -1201,9 +1317,27 @@ impl EventLoop {
 }
 
 impl EventLoop {
+    /// Relays (or stops) as our reachability allows: see [`Config::relay_only_when_reachable`].
+    fn update_relaying(&mut self) {
+        let Some((_, only_when_reachable)) = &self.relay else { return };
+        let now = !only_when_reachable || self.swarm.external_addresses().any(discovery::publicly_reachable);
+        let before = self.metering.relaying.swap(now, Ordering::Relaxed);
+        if now != before {
+            if now {
+                tracing::info!("relaying for other peers: we're publicly reachable");
+                self.announce();
+            } else {
+                tracing::info!("not relaying any more: no confirmed public address");
+            }
+        }
+    }
+
     /// Floods our addresses and limits on the relay topic, if we relay and know a public address.
     fn announce(&mut self) {
-        let Some(limits) = &self.relay_limits else { return };
+        if !self.metering.relaying.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some((limits, _)) = &self.relay else { return };
         if self.swarm.connected_peers().next().is_none() {
             return; // nobody to tell; don't spend the newcomer throttle on it
         }
@@ -1213,15 +1347,22 @@ impl EventLoop {
             return;
         };
         tracing::debug!("announcing ourselves as a relay");
-        self.swarm.behaviour_mut().floodsub.0.publish(announce::topic(), bytes);
+        self.publish(announce::topic(), bytes);
         self.last_announced = Some(tokio::time::Instant::now());
     }
 
-    fn on_announcement(&mut self, message: floodsub::FloodsubMessage) {
-        let (relay, announcement) = match announce::decode(&message.data) {
+    fn publish(&mut self, topic: gossipsub::IdentTopic, bytes: Vec<u8>) {
+        match self.swarm.behaviour_mut().gossipsub.publish(topic, bytes) {
+            Ok(_) | Err(gossipsub::PublishError::NoPeersSubscribedToTopic) => {}
+            Err(e) => tracing::debug!(error = %e, "publishing failed"),
+        }
+    }
+
+    fn on_announcement(&mut self, from: PeerId, data: &[u8]) {
+        let (relay, announcement) = match announce::decode(data) {
             Ok(decoded) => decoded,
             Err(why) => {
-                tracing::debug!(from = %message.source, %why, "ignoring relay announcement");
+                tracing::debug!(%from, %why, "ignoring relay announcement");
                 return;
             }
         };
@@ -1308,7 +1449,7 @@ impl EventLoop {
         }
         let signed = discovery::sign(&self.metering.keypair, &addrs);
         if due {
-            self.swarm.behaviour_mut().floodsub.0.publish(discovery::topic(), signed.clone());
+            self.publish(discovery::topic(), signed.clone());
             self.last_flooded = Some(tokio::time::Instant::now());
             self.published = Some((addrs, tokio::time::Instant::now()));
             self.dht_stored = false;
@@ -1340,7 +1481,7 @@ impl EventLoop {
         let addrs = self.record_addrs();
         if !addrs.is_empty() {
             let signed = discovery::sign(&self.metering.keypair, &addrs);
-            self.swarm.behaviour_mut().floodsub.0.publish(discovery::topic(), signed);
+            self.publish(discovery::topic(), signed);
             self.last_flooded = Some(tokio::time::Instant::now());
         }
     }
@@ -1456,7 +1597,7 @@ mod tests {
     async fn start_installs_a_crypto_provider_when_the_app_links_two() {
         // This test binary links both rustls providers (ring via dev-dependencies), like spore.
         let mut config = Config::new(Keypair::generate_ed25519());
-        config.dns = false;
+        (config.dns, config.upnp, config.mdns) = (false, false, false);
         config.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
         let _node = Node::start(config).await.unwrap();
         assert!(rustls::crypto::CryptoProvider::get_default().is_some());

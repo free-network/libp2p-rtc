@@ -142,7 +142,7 @@ function copyButton(text) {
 function render() {
   const status = admin.status;
   document.getElementById('peer-id').textContent = status.peer_id;
-  const relaying = admin.effective['is-relay'] === true;
+  const relaying = status.relaying;
   document.getElementById('badges').replaceChildren(
     h('span', { class: `badge ${relaying ? 'ok' : ''}` }, relaying ? 'relaying for others' : 'not relaying'),
     h('span', { class: `badge ${status.reservations.length ? 'ok' : (admin.effective['auto-relay'] === false ? '' : 'warn')}` },
@@ -193,16 +193,21 @@ function renderOverview(status, relaying) {
     card('Mode', relaying ? 'Relay' : 'Node', admin.effective['onion-only'] ? 'onion-only' : (admin.effective['auto-relay'] === false ? 'auto-relay off' : 'auto-relay on')));
 
   const flagged = admin.cli['is-relay'] !== undefined;
+  const mode = admin.effective['is-relay'] ?? null; // unset: automatic
+  const choice = (label, value) => h('button', {
+    class: mode === value ? 'primary' : '', disabled: flagged || restarting || mode === value,
+    onclick: () => save({ 'is-relay': value }) }, label);
   const el = document.getElementById('relaying');
   el.replaceChildren(h('div', {},
     h('p', {}, relaying
       ? 'This node carries circuits for peers behind NATs, metered by credit.'
-      : 'This node only uses relays; it doesn’t relay for others.'),
+      : mode === false
+        ? 'This node only uses relays; it doesn’t relay for others.'
+        : 'This node relays for others once a public IPv4 address of it is confirmed (AutoNAT, UPnP or external-ip).'),
     h('div', { class: 'row' },
-      h('button', { class: relaying ? '' : 'primary', disabled: flagged || restarting,
-        onclick: () => save({ 'is-relay': !relaying }) }, relaying ? 'Stop relaying' : 'Start relaying'),
+      choice('Automatic', null), choice('Always', true), choice('Never', false),
       flagged && h('span', { class: 'muted' }, 'set by the --is-relay flag; change it there')),
-    !relaying && !admin.effective['external-ip'] && !admin.effective['external-addr'] &&
+    mode === true && !relaying && !admin.effective['external-ip'] && !admin.effective['external-addr'] &&
       h('p', { class: 'muted' }, 'A relay needs a public address: set external-ip and a fixed port below.')));
 }
 

@@ -39,7 +39,7 @@ async function refresh() {
     if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
     const admin = await response.json(), status = admin.status;
     document.getElementById('who').textContent =
-      `${status.peer_id} · ${admin.sessions} session(s)${admin.effective['is-relay'] ? ' · relaying for others' : ''}`;
+      `${status.peer_id} · ${admin.sessions} session(s)${status.relaying ? ' · relaying for others' : ''}`;
     RtcGraph.render(document.getElementById('graph'), admin);
     const list = document.getElementById('connections');
     list.hidden = status.connections.length === 0;

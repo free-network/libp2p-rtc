@@ -172,7 +172,8 @@ async fn serve(cli: Settings, effective: Settings, config_path: PathBuf, mut ter
         auto_relay.book = load_json(&relays_path)?;
     }
     if let Some(limits) = &config.relay {
-        tracing::info!(?limits, "relaying for other peers");
+        let when = if config.relay_only_when_reachable { "once publicly reachable" } else { "now" };
+        tracing::info!(?limits, "relaying for other peers {when}");
     }
     let (node, mut node_events) = Node::start(config).await?;
     tracing::info!(peer_id = %node.peer_id(), "node started");

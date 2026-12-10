@@ -10,6 +10,8 @@ const T: Duration = Duration::from_secs(30);
 fn config() -> Config {
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
     let mut config = Config::new(Keypair::generate_ed25519());
+    // No router port mappings, LAN discovery or relaying unless a test asks for them.
+    (config.upnp, config.mdns, config.relay) = (false, false, None);
     config.dns = false;
     config.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
     config
@@ -20,6 +22,7 @@ async fn reserves_on_a_bootstrap_relay_and_learns_its_limits() {
     let limits = RelayLimits { max_circuits: 99, ..RelayLimits::default() };
     let mut relay_config = config();
     relay_config.relay = Some(limits.clone());
+    relay_config.relay_only_when_reachable = false;
     let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
     let relay_addr: Multiaddr = relay.listen_addrs().await.unwrap().remove(0);
     relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
@@ -58,6 +61,7 @@ async fn relays_announce_to_newcomers_arriving_together() {
     relay_config.listen = vec![addr.clone()];
     relay_config.external_addrs = vec![addr.clone()];
     relay_config.relay = Some(RelayLimits::default());
+    relay_config.relay_only_when_reachable = false;
     let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
     let bootstrap = addr.with(libp2p::multiaddr::Protocol::P2p(relay.peer_id()));
 
