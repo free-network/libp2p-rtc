@@ -1027,9 +1027,9 @@ impl EventLoop {
                 let _ = reply.send(self.our_addrs());
             }
             Command::Hint { reply } => {
-                let (mut addrs, external) = self.our_addrs();
-                addrs.extend(external.into_iter().filter(|a| !addrs.contains(a)).collect::<Vec<_>>());
-                let _ = reply.send(discovery::encode_hint(&discovery::sign(&self.metering.keypair, &addrs)));
+                let (listen, external) = self.our_addrs();
+                let addrs = discovery::hint_addrs(listen, external);
+                let _ = reply.send(discovery::encode_hint(&discovery::sign_hint(&self.metering.keypair, &addrs)));
             }
             Command::Resolve { peer, reply } => {
                 if let Some(record) = self.peer_records.get(&peer).filter(|r| r.fresh()) {

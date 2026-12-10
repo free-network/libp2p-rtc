@@ -58,10 +58,25 @@ impl PeerRecord {
     }
 }
 
-/// Signs our record: the envelope bytes floodsub, the DHT and hints all carry.
+/// Signs our record: the envelope bytes floodsub and the DHT carry.
 pub(crate) fn sign(key: &Keypair, addrs: &[Multiaddr]) -> Vec<u8> {
     let id = key.public().to_peer_id();
-    let addrs = addrs.iter().filter_map(|a| with_id(a.clone(), id)).collect();
+    seal(key, addrs.iter().filter_map(|a| with_id(a.clone(), id)).collect())
+}
+
+/// Signs a hint: [`hint_addrs`], each without the trailing `/p2p/<our id>` (the signature names
+/// us), so it stays short enough to paste. [`verify`] puts the id back.
+pub(crate) fn sign_hint(key: &Keypair, addrs: &[Multiaddr]) -> Vec<u8> {
+    let id = key.public().to_peer_id();
+    let strip = |a: &Multiaddr| {
+        let mut a = with_id(a.clone(), id)?;
+        a.pop();
+        Some(a)
+    };
+    seal(key, addrs.iter().filter_map(strip).collect())
+}
+
+fn seal(key: &Keypair, addrs: Vec<Multiaddr>) -> Vec<u8> {
     let record = PeerRecord { seq: now_ms(), addrs };
     let payload = serde_json::to_vec(&record).expect("peer record serializes");
     SignedEnvelope::new(key, DOMAIN.into(), PAYLOAD_TYPE.to_vec(), payload)
@@ -69,13 +84,14 @@ pub(crate) fn sign(key: &Keypair, addrs: &[Multiaddr]) -> Vec<u8> {
         .into_protobuf_encoding()
 }
 
-/// The peer that signed `bytes`, and its record with only addresses that name it.
+/// The peer that signed `bytes`, and its record without addresses naming another peer, each
+/// ending in `/p2p/<peer>`.
 pub(crate) fn verify(bytes: &[u8]) -> std::result::Result<(PeerId, PeerRecord), String> {
     let envelope = SignedEnvelope::from_protobuf_encoding(bytes).map_err(|e| e.to_string())?;
     let (payload, key) = envelope.payload_and_signing_key(DOMAIN.into(), PAYLOAD_TYPE).map_err(|e| e.to_string())?;
     let peer = key.to_peer_id();
     let mut record: PeerRecord = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
-    record.addrs.retain(|a| with_id(a.clone(), peer).as_ref() == Some(a));
+    record.addrs = record.addrs.into_iter().filter_map(|a| with_id(a, peer)).collect();
     Ok((peer, record))
 }
 
@@ -146,6 +162,37 @@ pub(crate) fn record_addrs(addrs: Vec<Multiaddr>) -> Vec<Multiaddr> {
         .collect();
     keyed.sort_by_key(|(key, _)| *key);
     keyed.into_iter().map(|(_, a)| a).take(MAX_RECORD_ADDRS).collect()
+}
+
+/// Direct addresses in a hint, at most.
+pub(crate) const HINT_DIRECT_ADDRS: usize = 4;
+
+/// What a hint names, so it stays short enough to copy and paste: one circuit per relay and our
+/// confirmed public addresses. Only a node with neither (a LAN, tests) falls back to its best
+/// listen addresses, loopback last. `connect` resolves the full record if these fail.
+pub(crate) fn hint_addrs(listen: Vec<Multiaddr>, external: Vec<Multiaddr>) -> Vec<Multiaddr> {
+    let mut relays = std::collections::HashSet::new();
+    let circuits = record_addrs(listen.clone()).into_iter().filter(|a| match relay_of(a) {
+        Some(relay) => relays.insert(relay),
+        None => false,
+    });
+    let public = record_addrs(external).into_iter().filter(|a| rank(a) == 1).take(HINT_DIRECT_ADDRS);
+    let picked: Vec<_> = circuits.chain(public).collect();
+    if !picked.is_empty() {
+        return picked;
+    }
+    record_addrs(listen).into_iter().take(HINT_DIRECT_ADDRS).collect()
+}
+
+/// The relay a circuit address goes through.
+fn relay_of(addr: &Multiaddr) -> Option<PeerId> {
+    if !addr.iter().any(|p| p == Protocol::P2pCircuit) {
+        return None;
+    }
+    addr.iter().find_map(|p| match p {
+        Protocol::P2p(id) => Some(id),
+        _ => None,
+    })
 }
 
 pub(crate) fn kad_key(peer: &PeerId) -> kad::RecordKey {
@@ -236,5 +283,36 @@ mod tests {
         assert_eq!(rank(&"/ip4/192.168.1.2/tcp/1".parse().unwrap()), 2);
         assert_eq!(rank(&"/ip6/fe80::1/tcp/1".parse().unwrap()), 3);
         assert_eq!(rank(&"/dns4/example.com/tcp/1".parse().unwrap()), 1);
+    }
+
+    #[test]
+    fn hints_name_one_circuit_per_relay_and_public_addresses_only() {
+        let key = Keypair::generate_ed25519();
+        let peer = key.public().to_peer_id();
+        let mut listen: Vec<Multiaddr> = vec!["/ip4/127.0.0.1/tcp/1".parse().unwrap(), "/ip4/192.168.1.2/udp/1/quic-v1".parse().unwrap()];
+        for i in 0..40u16 {
+            listen.push(format!("/ip6/2001:db8::{i:x}/udp/1/quic-v1").parse().unwrap());
+        }
+        for relay in [PeerId::random(), PeerId::random()] {
+            for base in ["/ip4/65.21.82.174/udp/4001/quic-v1", "/ip4/65.21.82.174/tcp/4001", "/ip6/2a01:4f9::1/tcp/4001"] {
+                listen.push(format!("{base}/p2p/{relay}/p2p-circuit/p2p/{peer}").parse().unwrap());
+            }
+        }
+        let external: Vec<Multiaddr> = vec!["/ip4/203.0.113.7/udp/1/quic-v1".parse().unwrap(), "/ip4/10.0.0.2/tcp/1".parse().unwrap()];
+        let picked = hint_addrs(listen.clone(), external);
+        assert_eq!(picked.len(), 3, "{picked:?}");
+        assert_eq!(picked.iter().filter(|a| relay_of(a).is_some()).count(), 2);
+        assert!(picked.contains(&"/ip4/203.0.113.7/udp/1/quic-v1".parse().unwrap()));
+
+        let hint = encode_hint(&sign_hint(&key, &picked));
+        assert!(hint.len() < 600, "{} chars: {hint}", hint.len());
+        let (p, got) = decode_hint(&hint).unwrap();
+        assert_eq!(p, peer);
+        assert_eq!(got.len(), 3);
+        assert!(got.iter().all(|a| a.iter().last() == Some(Protocol::P2p(peer))), "{got:?}");
+
+        // Nothing public yet: the best listen addresses, loopback last.
+        let lan = hint_addrs(listen[..2].to_vec(), vec![]);
+        assert_eq!(lan, vec![listen[1].clone(), listen[0].clone()]);
     }
 }

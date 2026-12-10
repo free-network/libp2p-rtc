@@ -216,14 +216,17 @@ three ways:
   clients. Servers store a record only if it's signed by the peer its key names and is newer
   than the one they have, so nobody can overwrite another node's addresses.
 - **Hints:** `rtc1.` + base64url (no padding) of the envelope. Hints aren't checked for age:
-  apps may keep them a long time, and a stale address just fails.
+  apps may keep them a long time, and a stale address just fails. So that a hint can be pasted
+  (around 500 characters), it names only one circuit per relay and up to 4 confirmed public
+  addresses; a node with neither names its best 4 listen addresses. Its addresses may leave out
+  the trailing `/p2p/<peer>`, which readers add back. Everything else is in the full record.
 
 To connect to a peer, the node tries the hint's addresses and those it already knows (including
 the DHT routing table). If that fails, it takes the cached flooded record or looks the peer up in
 the DHT, and dials what it finds. Relay circuits are dialled first, then public, private and
 loopback addresses; DCUtR upgrades a relayed connection to a direct one.
 
-A node's record (hint, flood, DHT) names at most 32 of its addresses, in that order, with IPv4
+A node's record (flood, DHT) names at most 32 of its addresses, in that order, with IPv4
 and IPv6, QUIC and TCP taking turns within each class: hosts with many IPv6 addresses would
 otherwise exceed Kademlia's 16 KiB messages. DHT servers keep 8 addresses per peer.
 
