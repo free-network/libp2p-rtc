@@ -20,7 +20,7 @@ let
   relayIp = "198.51.100.10";
   signal = "${relayIp}:7000";
   quota = 4 * 1024 * 1024;
-  demo = lib.getExe package;
+  demo = "${package}/bin/rtc-demo";
   chutney = pkgs.callPackage ./chutney.nix { };
   artiConfig = "/etc/arti-test-network.toml";
   # Clearnet + onion service, or onion-only, both pointed at the private Tor network.
