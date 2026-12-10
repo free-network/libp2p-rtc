@@ -112,6 +112,13 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<bool>,
 
+    /// Report crashes and errors to the project's Sentry [default: true in release builds; never
+    /// in onion-only mode, which must not reveal our IP]. `SENTRY_DSN` sends them elsewhere, and
+    /// turns them on in builds from source. Read at startup.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crash_reports: Option<bool>,
+
     /// Relay for other peers, metered: true always, false never [default: while a public IPv4
     /// address of ours is confirmed].
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
@@ -211,6 +218,12 @@ pub fn state_dir(cli: &Settings) -> PathBuf {
 }
 
 /// The config file: `--config`, or `config.json` in the state dir given on the command line.
+/// The effective settings, or the flags alone when the config file doesn't load (`run` reports
+/// that error): for what's decided before the node starts.
+pub fn effective_or_flags(cli: &Settings) -> Settings {
+    load_file(&config_path(cli)).map(|file| merge(&file, cli)).unwrap_or_else(|_| cli.clone())
+}
+
 pub fn config_path(cli: &Settings) -> PathBuf {
     cli.config.clone().unwrap_or_else(|| state_dir(cli).join("config.json"))
 }

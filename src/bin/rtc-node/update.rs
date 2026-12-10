@@ -3,6 +3,7 @@
 //! it against that sum, and swap it in. Trust rests on GitHub and TLS; there's no signature.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use data_encoding::HEXLOWER;
@@ -18,8 +19,18 @@ pub const RESTART_WITHIN: Duration = Duration::from_secs(24 * 3600);
 /// This build's asset in the release, set by CI. Other builds (cargo, Nix) never update themselves.
 pub const ASSET: Option<&str> = option_env!("RTC_NODE_ASSET");
 
+/// One update at a time: the hourly check and the one after a crash can overlap.
+static UPDATING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static REPLACED: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process replaced its binary, so the code on disk is newer than what runs.
+pub fn replaced() -> bool {
+    REPLACED.load(Ordering::Relaxed)
+}
+
 /// Replaces `exe` with the nightly if that differs; true if it did.
 pub async fn update(exe: &Path) -> Result<bool, Fail> {
+    let _one = UPDATING.lock().await;
     let asset = ASSET.ok_or("this build isn't from a release; update it the way it was installed")?;
     let client = reqwest::Client::builder().timeout(Duration::from_secs(600)).build()?;
     let sums = String::from_utf8(get(&client, "SHA256SUMS").await?)?;
@@ -42,6 +53,7 @@ pub async fn update(exe: &Path) -> Result<bool, Fail> {
     let replaced = self_replace::self_replace(&staged);
     let _ = std::fs::remove_file(&staged);
     replaced?;
+    REPLACED.store(true, Ordering::Relaxed);
     Ok(true)
 }
 

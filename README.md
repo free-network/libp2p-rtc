@@ -29,6 +29,13 @@ binaries update themselves: hourly, they compare their own SHA-256 with the one 
 channel is open (after a day at the latest)
 (`--auto-update false` turns this off; `rtc-node update` updates once). Builds from source never
 update themselves. The NixOS module seeds the nightly into its state dir and lets it update itself.
+If the node stops on a fatal error or panic, it checks for a newer nightly first and restarts
+into it if there is one.
+
+Release binaries also send crash reports to the project's Sentry: panics, rtc-node's own errors
+and warnings, and the error it exits with. They don't send the host name, and nodes in
+onion-only mode never report. `--crash-reports false` turns reports off. `SENTRY_DSN` sends
+them to another Sentry project, and turns them on in builds from source.
 
 [`examples/call`](examples/call) is a browser app for video and audio group calls over
 `rtc-node`, with Playwright tests.

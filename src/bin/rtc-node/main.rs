@@ -10,6 +10,7 @@
 
 mod admin;
 mod session;
+mod report;
 mod settings;
 mod update;
 
@@ -55,25 +56,53 @@ pub struct App {
     pub sessions: AtomicUsize,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,libp2p_rtc=debug")),
-        )
-        .init();
+fn main() -> ExitCode {
     let cli = Settings::parse();
-    let result = match cli.command {
-        Some(settings::Command::Update) => update_now().await,
-        None => run(cli).await,
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("rtc-node: {e}");
-            ExitCode::FAILURE
+    // Before the runtime, so its threads report to this client (Sentry's docs).
+    let _reports = report::init(&cli);
+    // Before any update: once replaced, Linux reports the running binary as "… (deleted)".
+    let exe = std::env::current_exe();
+    let recover = cli.command.is_none() && settings::effective_or_flags(&cli).auto_update.unwrap_or(true);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a tokio runtime");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(async {
+            match cli.command {
+                Some(settings::Command::Update) => update_now().await,
+                None => run(cli).await,
+            }
+        })
+    }))
+    // The panic hook printed it, and Sentry has it.
+    .unwrap_or_else(|_| Err("panicked".into()));
+    let Err(e) = result else { return ExitCode::SUCCESS };
+    eprintln!("rtc-node: {e}");
+    sentry::capture_message(&format!("rtc-node: {e}"), sentry::Level::Error);
+    if let (true, Ok(exe)) = (recover, &exe) {
+        runtime.block_on(update_after_crash(exe));
+    }
+    ExitCode::FAILURE
+}
+
+/// A crash may be fixed in the nightly release: if there's a newer one, restart into it. Once we
+/// run the latest, a crash just exits, so a release that crashes too can't loop.
+async fn update_after_crash(exe: &Path) {
+    if update::ASSET.is_none() {
+        return;
+    }
+    tracing::info!("crashed: checking for a newer nightly release");
+    let outcome = update::update(exe).await;
+    // The hourly check may have replaced the binary already, then found nothing left to do.
+    if update::replaced() {
+        tracing::info!("restarting into the newer nightly release");
+        if let Some(client) = sentry::Hub::current().client() {
+            client.flush(Some(Duration::from_secs(2)));
         }
+        tracing::error!(error = %update::restart(exe), "restarting the new binary failed");
+        return;
+    }
+    match outcome {
+        Ok(_) => tracing::info!("already the nightly release"),
+        Err(e) => tracing::warn!(error = %e, "updating after the crash failed"),
     }
 }
 
