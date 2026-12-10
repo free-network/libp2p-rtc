@@ -40,7 +40,10 @@ web-time = "1"
 
 # Native: every transport, NAT traversal and LAN discovery.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-libp2p = { version = "0.57", features = ["tokio", "tcp", "quic", "dns", "autonat", "dcutr", "mdns", "upnp"] }
+libp2p = { version = "0.57", features = ["tokio", "tcp", "quic", "dns", "websocket", "autonat", "dcutr", "mdns", "upnp"] }
+# Certificates for /tls/ws, so browsers can dial us (see the `nodetrust` feature).
+nodetrust = { path = "../rust-libp2p-nodetrust/crates/nodetrust", default-features = false, features = ["client"], optional = true }
+anyhow = { version = "1", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "signal"] }
 
@@ -58,7 +61,10 @@ tokio-tungstenite = "0.29"
 [features]
 default = ["node"]
 # The rtc-node binary (WebSocket server, CLI). Libraries embedding libp2p-rtc can turn it off.
-node = ["dep:axum", "dep:clap", "dep:dirs", "dep:reqwest", "dep:self-replace", "dep:sentry"]
+node = ["nodetrust", "dep:axum", "dep:clap", "dep:dirs", "dep:reqwest", "dep:self-replace", "dep:sentry"]
+# A CA-signed certificate from a nodetrust issuer for publicly reachable nodes, served on
+# /tls/ws so browsers can dial them. See `Config::nodetrust`.
+nodetrust = ["dep:nodetrust", "dep:anyhow"]
 # Tor fallback transport (Arti) and onion-only privacy mode. See DESIGN.md.
 tor = ["dep:arti-client", "dep:tor-hsservice", "dep:tor-cell", "dep:tor-proto", "dep:tor-rtcompat", "dep:tor-config", "dep:safelog"]
 

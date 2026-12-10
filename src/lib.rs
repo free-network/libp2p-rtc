@@ -20,6 +20,10 @@ use libp2p::StreamProtocol;
 use tokio::sync::{mpsc, oneshot};
 
 mod announce;
+#[cfg(feature = "nodetrust")]
+mod trust;
+#[cfg(feature = "nodetrust")]
+pub use trust::Nodetrust;
 mod platform;
 mod rt;
 mod autorelay;
@@ -148,6 +152,10 @@ pub struct Config {
     /// `Some` lets the node pick relays, reserve on them while it isn't publicly reachable, and
     /// pay them with proof-of-work, instead of the app calling `reserve` and `buy_credit`.
     pub auto_relay: Option<AutoRelay>,
+    /// Once publicly reachable, get a certificate from a nodetrust issuer and serve secure
+    /// websockets with it, so browsers can dial us (see [`Nodetrust`]).
+    #[cfg(feature = "nodetrust")]
+    pub nodetrust: Option<Nodetrust>,
     /// Host an onion service and dial `/onion3` addresses over Tor, as the last resort.
     #[cfg(feature = "tor")]
     pub onion: Option<OnionConfig>,
@@ -182,6 +190,8 @@ impl Config {
             ledger: Ledger::default(),
             peers: PeerBook::default(),
             auto_relay: None,
+            #[cfg(feature = "nodetrust")]
+            nodetrust: None,
             #[cfg(feature = "tor")]
             onion: None,
             #[cfg(feature = "tor")]
@@ -215,6 +225,8 @@ impl Config {
             (self.mdns, "mDNS"),
             (self.dns, "DNS"),
             (self.onion.is_none(), "no onion config"),
+            #[cfg(feature = "nodetrust")]
+            (self.nodetrust.is_some(), "nodetrust (certificates name our IP)"),
         ];
         match leaks.iter().find(|(bad, _)| *bad) {
             Some((_, what)) => Err(Error::Setup(format!("onion-only mode can't be combined with {what}"))),
@@ -282,6 +294,11 @@ enum Command {
     ListenAddrs { reply: oneshot::Sender<(Vec<Multiaddr>, Vec<Multiaddr>)> },
     Status { reply: oneshot::Sender<(Vec<ConnectionInfo>, Vec<PeerId>, Vec<AnnouncedRelay>)> },
     AddExternalAddr(Multiaddr),
+    /// Resolves with the first address the new listener got.
+    Listen { addr: Multiaddr, reply: oneshot::Sender<Result<Multiaddr>> },
+    /// Our nodetrust `/tls/ws` names: external addresses, announced on nodetrust's topic.
+    #[cfg(feature = "nodetrust")]
+    SetTrusted(Vec<Multiaddr>),
     /// Resolves once `peer` has answered identify (immediately if it already has).
     WaitIdentified { peer: PeerId, reply: oneshot::Sender<()> },
     Metering { peer: PeerId, request: metering::Request, reply: oneshot::Sender<Result<metering::Response>> },
@@ -454,21 +471,33 @@ impl Node {
         ensure_crypto_provider();
         let ledger: Shared<Ledger> = Arc::new(Mutex::new(config.ledger.clone()));
         let relaying = Arc::new(AtomicBool::new(config.relay.is_some() && !config.relay_only_when_reachable));
+        #[allow(unused_mut)]
+        let mut listen = config.listen.clone();
         #[cfg(feature = "tor")]
-        let (mut swarm, listen) = {
+        let tor = {
             if config.onion_only {
                 config.check_onion_only()?;
             }
-            let tor = match &config.onion {
+            listen.extend(config.onion.as_ref().map(|o| tor::listen_addr(o.port)));
+            match &config.onion {
                 Some(onion) => Some(tor::TorTransport::bootstrap(onion).await.map_err(|e| Error::Setup(format!("Tor: {e}")))?),
                 None => None,
-            };
-            let mut listen = config.listen.clone();
-            listen.extend(config.onion.as_ref().map(|o| tor::listen_addr(o.port)));
-            (build_swarm(&config, &ledger, &relaying, tor)?, listen)
+            }
         };
-        #[cfg(not(feature = "tor"))]
-        let (mut swarm, listen) = (build_swarm(&config, &ledger, &relaying)?, config.listen.clone());
+        #[cfg(feature = "nodetrust")]
+        let cert = config.nodetrust.as_ref().map(|_| nodetrust::wss::CertHandle::default());
+        #[cfg(not(target_arch = "wasm32"))]
+        let extra = Extra {
+            plain_websocket: false,
+            #[cfg(feature = "tor")]
+            tor,
+            #[cfg(feature = "nodetrust")]
+            cert: cert.clone(),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut swarm = build_swarm(&config, &ledger, &relaying, extra).await?;
+        #[cfg(target_arch = "wasm32")]
+        let mut swarm = build_swarm(&config, &ledger, &relaying)?;
         let peer_id = *swarm.local_peer_id();
 
         let mut pending: HashMap<ListenerId, Multiaddr> = HashMap::new();
@@ -516,6 +545,10 @@ impl Node {
         event_loop.update_relaying();
         rt::spawn(event_loop.run());
         let node = Node { peer_id, commands, streams, ledger, meter, protocols: Arc::default(), resumable, relay_book: Arc::default(), relaying, peer_book, tags: Arc::default() };
+        #[cfg(feature = "nodetrust")]
+        if let (Some(nodetrust), Some(cert)) = (config.nodetrust, cert) {
+            trust::spawn(node.downgrade(), nodetrust, cert);
+        }
         let event_rx = match config.auto_relay {
             Some(auto_relay) => {
                 let (app, app_rx) = mpsc::unbounded_channel();
@@ -550,6 +583,26 @@ impl Node {
     }
 
     /// Addresses this node listens on (with `/p2p/<id>` appended), for publishing to peers.
+    /// Starts listening on `addr`; resolves with the address the listener got (e.g. its port).
+    pub async fn listen(&self, addr: Multiaddr) -> Result<Multiaddr> {
+        let (reply, rx) = oneshot::channel();
+        self.command(Command::Listen { addr, reply }).await?;
+        rx.await.map_err(|_| Error::Shutdown)?
+    }
+
+    /// Listen addresses, and confirmed external ones.
+    #[cfg(feature = "nodetrust")]
+    pub(crate) async fn listen_and_external_addrs(&self) -> Result<(Vec<Multiaddr>, Vec<Multiaddr>)> {
+        let (reply, rx) = oneshot::channel();
+        self.command(Command::ListenAddrs { reply }).await?;
+        rx.await.map_err(|_| Error::Shutdown)
+    }
+
+    #[cfg(feature = "nodetrust")]
+    pub(crate) async fn set_trusted_addrs(&self, addrs: Vec<Multiaddr>) -> Result<()> {
+        self.command(Command::SetTrusted(addrs)).await
+    }
+
     pub async fn listen_addrs(&self) -> Result<Vec<Multiaddr>> {
         let (reply, rx) = oneshot::channel();
         self.command(Command::ListenAddrs { reply }).await?;
@@ -762,18 +815,18 @@ fn is_onion(addr: &Multiaddr) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build_swarm(
+async fn build_swarm(
     config: &Config,
     ledger: &Shared<Ledger>,
     relaying: &Arc<AtomicBool>,
-    #[cfg(feature = "tor")] tor: Option<tor::TorTransport>,
+    mut extra: Extra,
 ) -> Result<Swarm<Behaviour>> {
     let setup = |e: &dyn std::fmt::Display| Error::Setup(e.to_string());
     let relay_limits = config.relay.clone();
     let hole_punching = config.hole_punching;
     let (upnp, mdns) = (config.upnp, config.mdns);
     let idle_timeout = config.idle_timeout;
-    // The DNS and no-DNS builders have different types; the rest of the chain is identical.
+    // The builder's phases have different types; the rest of the chain is identical.
     macro_rules! finish {
         ($builder:expr) => {
             $builder
@@ -788,20 +841,10 @@ fn build_swarm(
                 .build()
         };
     }
-    macro_rules! with_dns_then_finish {
-        ($builder:expr) => {
-            if config.dns {
-                // Reads the system resolver config; fails where there is none (e.g. the Nix build sandbox).
-                finish!($builder.with_dns().map_err(|e| setup(&e))?)
-            } else {
-                finish!($builder)
-            }
-        };
-    }
 
     #[cfg(feature = "tor")]
     if config.onion_only {
-        let tor = tor.ok_or_else(|| Error::Setup("onion-only mode needs an onion config".into()))?;
+        let tor = extra.tor.take().ok_or_else(|| Error::Setup("onion-only mode needs an onion config".into()))?;
         return Ok(libp2p::SwarmBuilder::with_existing_identity(config.keypair.clone())
             .with_tokio()
             .with_other_transport(|key| upgrade_tor(tor, key))
@@ -812,17 +855,84 @@ fn build_swarm(
             .build());
     }
 
+    extra.plain_websocket = !config.dns;
     let builder = libp2p::SwarmBuilder::with_existing_identity(config.keypair.clone())
         .with_tokio()
         .with_tcp(tcp::Config::default().nodelay(true), noise::Config::new, yamux::Config::default)
         .map_err(|e| setup(&e))?
-        .with_quic();
+        .with_quic()
+        .with_other_transport(|key| extra.transport(key))
+        .map_err(|e| setup(&e))?;
+    Ok(if config.dns {
+        // Reads the system resolver config; fails where there is none (e.g. the Nix build sandbox).
+        // Websockets go outside DNS: TLS needs the name a `/dns4/…/tls/ws` address dials.
+        finish!(builder
+            .with_dns()
+            .map_err(|e| setup(&e))?
+            .with_websocket(noise::Config::new, yamux::Config::default)
+            .await
+            .map_err(|e| setup(&e))?)
+    } else {
+        finish!(builder)
+    })
+}
+
+/// Transports besides TCP and QUIC, in one: where the builder has a single slot for them.
+#[cfg(not(target_arch = "wasm32"))]
+struct Extra {
+    /// `/ws` without DNS (with DNS, the builder's websocket transport does `/ws` and `/tls/ws`).
+    plain_websocket: bool,
     #[cfg(feature = "tor")]
-    if let Some(tor) = tor {
-        let builder = builder.with_other_transport(|key| upgrade_tor(tor, key)).map_err(|e| setup(&e))?;
-        return Ok(with_dns_then_finish!(builder));
+    tor: Option<tor::TorTransport>,
+    /// Serves `/tls/ws` with nodetrust's certificate, swapped in place on renewal.
+    #[cfg(feature = "nodetrust")]
+    cert: Option<nodetrust::wss::CertHandle>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type Muxed = libp2p::core::transport::Boxed<(PeerId, libp2p::core::muxing::StreamMuxerBox)>;
+#[cfg(not(target_arch = "wasm32"))]
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Extra {
+    fn transport(self, key: &Keypair) -> std::result::Result<Muxed, BoxError> {
+        use libp2p::Transport as _;
+        let or = |a: Muxed, b: Muxed| a.or_transport(b).map(|either, _| either.into_inner()).boxed();
+        let mut transport: Muxed = libp2p::core::transport::dummy::DummyTransport::new().boxed();
+        if self.plain_websocket {
+            let ws = libp2p::websocket::Config::new(tcp::tokio::Transport::new(tcp::Config::default().nodelay(true)));
+            transport = or(secure(ws, key)?, transport);
+        }
+        #[cfg(feature = "nodetrust")]
+        if let Some(cert) = self.cert {
+            transport = or(secure(nodetrust::wss::WssListener::new(cert).map_err(|e| e.to_string())?, key)?, transport);
+        }
+        #[cfg(feature = "tor")]
+        if let Some(tor) = self.tor {
+            transport = or(transport, upgrade_tor(tor, key)?);
+        }
+        Ok(transport)
     }
-    Ok(with_dns_then_finish!(builder))
+}
+
+/// Noise and yamux over a raw transport.
+#[cfg(not(target_arch = "wasm32"))]
+fn secure<T>(transport: T, key: &Keypair) -> std::result::Result<Muxed, BoxError>
+where
+    T: libp2p::Transport + Send + Unpin + 'static,
+    T::Output: futures::AsyncRead + futures::AsyncWrite + Unpin + Send + 'static,
+    T::Error: Send + Sync,
+    T::Dial: Send,
+    T::ListenerUpgrade: Send,
+{
+    use libp2p::Transport as _;
+    Ok(transport
+        .upgrade(libp2p::core::upgrade::Version::V1)
+        .authenticate(noise::Config::new(key)?)
+        .multiplex(yamux::Config::default())
+        .map(|(peer, muxer), _| (peer, libp2p::core::muxing::StreamMuxerBox::new(muxer)))
+        .boxed())
 }
 
 #[cfg(feature = "tor")]
@@ -944,6 +1054,9 @@ fn behaviour(
             for topic in [announce::topic(), discovery::topic()] {
                 gossipsub.subscribe(&topic).expect("subscribing to a valid topic");
             }
+            // nodetrust's announcements: `/tls/ws` addresses of peers with certificates.
+            #[cfg(feature = "nodetrust")]
+            gossipsub.subscribe(&nodetrust::discovery::topic()).expect("subscribing to a valid topic");
             gossipsub
         },
         upnp: (clearnet && features.upnp).then(platform::upnp).flatten().into(),
@@ -1060,6 +1173,11 @@ struct EventLoop {
     mesh_peers: usize,
     /// Reservations and circuits we hold for each peer, as a relay.
     relaying_for: HashMap<PeerId, usize>,
+    /// `Node::listen` calls waiting for their listener's first address.
+    listening: HashMap<ListenerId, oneshot::Sender<Result<Multiaddr>>>,
+    /// Our nodetrust names (see `Command::SetTrusted`).
+    #[cfg(feature = "nodetrust")]
+    trusted: Vec<Multiaddr>,
     /// Peers we heard of through peer exchange, at most `mesh::REMEMBER`.
     pex: HashMap<PeerId, Vec<Multiaddr>>,
     last_announced: Option<rt::Instant>,
@@ -1110,6 +1228,9 @@ impl EventLoop {
             peer_book: Arc::default(),
             mesh_peers: 0,
             pex: HashMap::new(),
+            listening: HashMap::new(),
+            #[cfg(feature = "nodetrust")]
+            trusted: Vec::new(),
             relaying_for: HashMap::new(),
             last_announced: None,
             announced: HashMap::new(),
@@ -1146,7 +1267,11 @@ impl EventLoop {
                         self.swarm.behaviour_mut().metering.send_request(&relay, metering::Request::Receipt(signed));
                     }
                 }
-                _ = announcements.tick() => self.announce(),
+                _ = announcements.tick() => {
+                    self.announce();
+                    #[cfg(feature = "nodetrust")]
+                    self.announce_trusted();
+                }
                 _ = records.tick() => {
                     self.publish_record();
                     self.greet_newcomers();
@@ -1239,6 +1364,25 @@ impl EventLoop {
             Command::ListenAddrs { reply } => {
                 let _ = reply.send(self.our_addrs());
             }
+            Command::Listen { addr, reply } => match self.swarm.listen_on(addr.clone()) {
+                Ok(id) => {
+                    self.listening.insert(id, reply);
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(Error::Listen(addr, e.to_string())));
+                }
+            },
+            #[cfg(feature = "nodetrust")]
+            Command::SetTrusted(addrs) => {
+                for old in std::mem::take(&mut self.trusted) {
+                    self.swarm.remove_external_address(&old);
+                }
+                for addr in &addrs {
+                    self.swarm.add_external_address(addr.clone());
+                }
+                self.trusted = addrs;
+                self.announce_trusted();
+            }
             Command::Hint { reply } => {
                 let (listen, external) = self.our_addrs();
                 let addrs = discovery::hint_addrs(listen, external);
@@ -1318,7 +1462,16 @@ impl EventLoop {
                     let _ = reply.send(Err(Error::Dial(peer, error.to_string())));
                 }
             }
+            SwarmEvent::NewListenAddr { listener_id, address } => {
+                if let Some(reply) = self.listening.remove(&listener_id) {
+                    let _ = reply.send(Ok(address));
+                }
+            }
             SwarmEvent::ListenerClosed { listener_id, reason, .. } => {
+                if let Some(reply) = self.listening.remove(&listener_id) {
+                    let why = reason.as_ref().err().map_or("closed".to_owned(), ToString::to_string);
+                    let _ = reply.send(Err(Error::Setup(format!("listener closed: {why}"))));
+                }
                 if let Some(relay) = self.reservation_listeners.remove(&listener_id) {
                     self.reserved.remove(&relay);
                 }
@@ -1409,6 +1562,14 @@ impl EventLoop {
                     self.on_peer_record(&message.data);
                 } else if message.topic == announce::topic().hash() {
                     self.on_announcement(propagation_source, &message.data);
+                }
+                #[cfg(feature = "nodetrust")]
+                if message.topic == nodetrust::discovery::topic().hash()
+                    && let (Some(peer), Some(addrs)) = (message.source, nodetrust::discovery::decode(&message.data))
+                {
+                    for addr in addrs {
+                        self.swarm.add_peer_address(peer, addr);
+                    }
                 }
             }
             // A newcomer: tell it about us now rather than at the next round, or as soon as the
@@ -1594,6 +1755,14 @@ impl EventLoop {
     }
 
     /// Floods our addresses and limits on the relay topic, if we relay and know a public address.
+    /// Tells nodetrust peers (browsers among them) where our `/tls/ws` listener is.
+    #[cfg(feature = "nodetrust")]
+    fn announce_trusted(&mut self) {
+        if !self.trusted.is_empty() {
+            self.publish(nodetrust::discovery::topic(), nodetrust::discovery::encode(&self.trusted));
+        }
+    }
+
     fn announce(&mut self) {
         if !self.metering.relaying.load(Ordering::Relaxed) {
             return;

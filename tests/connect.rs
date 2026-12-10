@@ -79,6 +79,22 @@ async fn direct_connection_carries_channels() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn websocket_connection_carries_channels() {
+    // What browsers dial: a node listening on /ws (and Node::listen, added at runtime).
+    let (a, mut a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    let ws = timeout(T, b.listen("/ip4/127.0.0.1/tcp/0/ws".parse().unwrap())).await.expect("timed out").unwrap();
+    assert!(ws.to_string().ends_with("/ws"), "{ws}");
+
+    a.dial(b.peer_id(), vec![ws]).await.unwrap();
+    assert!(!connected_to(&mut a_events, b.peer_id()).await);
+    let status = a.status().await.unwrap();
+    assert!(status.connections.iter().all(|c| c.peer != b.peer_id() || c.addr.to_string().contains("/ws")));
+    exchange(&a, &b, &mut b_in).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn relayed_connection_carries_channels() {
     let mut relay_config = config();
     relay_config.relay = Some(RelayLimits::default());

@@ -119,6 +119,24 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crash_reports: Option<bool>,
 
+    /// Once publicly reachable, get a certificate for our IP's name from a nodetrust issuer and
+    /// serve secure websockets with it, so browsers can dial us [default: true; never in
+    /// onion-only mode].
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nodetrust: Option<bool>,
+
+    /// The nodetrust issue server [default: the public one, zone nt.libp2p-nodetrust.dev].
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nodetrust_issuer: Option<Multiaddr>,
+
+    /// Where to serve secure websockets with the nodetrust certificate
+    /// [default: /ip4/0.0.0.0/tcp/4443/tls/ws].
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wss_listen: Option<Multiaddr>,
+
     /// Relay for other peers, metered: true always, false never [default: while a public IPv4
     /// address of ours is confirmed].
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
@@ -329,6 +347,17 @@ impl Settings {
                 ..AutoRelay::default()
             });
         }
+        if self.nodetrust.unwrap_or(true) {
+            let mut nodetrust = libp2p_rtc::Nodetrust::new(state_dir(self).join("nodetrust"));
+            if let Some(issuer) = &self.nodetrust_issuer {
+                nodetrust.issuer = issuer.clone();
+            }
+            if let Some(listen) = &self.wss_listen {
+                nodetrust.listen = listen.clone();
+            }
+            config.nodetrust = Some(nodetrust);
+        }
+        // Onion-only mode below starts from a fresh config: no nodetrust, which would name our IP.
         #[cfg(feature = "tor")]
         if self.tor.unwrap_or(false) || self.onion_only.unwrap_or(false) {
             let dir = state_dir(self).join("tor");
@@ -418,7 +447,8 @@ mod tests {
                 Some("bool") => serde_json::json!(true),
                 Some("number") => serde_json::json!(1),
                 Some("list") => serde_json::json!([]),
-                _ => serde_json::json!("/tmp/x"),
+                // Valid as a path, a string and a multiaddr.
+                _ => serde_json::json!("/ip4/127.0.0.1/tcp/1"),
             };
             let result = serde_json::from_value::<Settings>(serde_json::json!({ key: value }));
             assert!(result.is_ok() || key == "ws-listen", "{key}: {result:?}");

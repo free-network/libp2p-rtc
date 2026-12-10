@@ -115,6 +115,18 @@ node rejoins through any of them when the bootstrap relays are down.
 Reachability helps every part of this: UPnP asks the router for port mappings and confirms the
 mapped address, which makes a NATed node directly reachable, a DHT server and a relay.
 
+### Browsers
+
+The library also builds for `wasm32-unknown-unknown` (`web/`, `@libp2p-rtc/web`). A browser has
+no sockets but websockets, so its node dials `/tls/ws` (`websocket-websys`), can't listen, punch
+holes or relay, and is reached through relay circuits like any node behind NAT. Spawning,
+timers and clocks go through `src/rt.rs` (tokio natively, the page's event loop on wasm), and the
+native-only behaviours (DCUtR, AutoNAT, UPnP, mDNS) become no-ops (`src/platform.rs`).
+
+Browsers need peers with CA-signed certificates. Publicly reachable nodes get one from a
+nodetrust issuer for a name derived from their IP (`src/trust.rs`) and serve `/tls/ws` with it,
+so browsers dial them directly rather than all crowding onto one relay.
+
 ### Channels
 
 - Apps register protocols (`Node::accept(protocol)`, `accept_raw`) and open channels on them

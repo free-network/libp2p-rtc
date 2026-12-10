@@ -287,7 +287,26 @@ lists them all:
   always; `false`: never) plus its limits (`max-circuit-bytes`, `max-circuit-secs`,
   `max-circuits`, `max-circuits-per-peer`, `max-reservations`, `free-allowance`,
   `pow-bytes-per-hash`, `max-pow-bytes`).
+- **Browsers:** `nodetrust` (default on, never in onion-only mode), `nodetrust-issuer`,
+  `wss-listen` (default `/ip4/0.0.0.0/tcp/4443/tls/ws`). See *Secure websockets*.
 - **Tor**, with `--features tor`: `tor`, `onion-only`, `onion-port`, `tor-config`.
+
+## Secure websockets
+
+Browsers can only dial `/tls/ws` with a CA-signed certificate. Once a node has a confirmed
+public address, it uses [nodetrust](https://github.com/mkg20001/rust-libp2p-nodetrust): proof
+servers vouch for the IPs they see it at, and the issuer (by default
+`/dns4/issue.nt.libp2p-nodetrust.dev/tcp/25893/p2p/12D3KooWLXaMncRkTG9GtCMLnUsTRw1A6VVZoWDqK6XGSKMFGgoC`)
+gets it a certificate for `ip4-1-2-3-4.nt.libp2p-nodetrust.dev` and friends. The node serves
+`/tls/ws` with it on `wss-listen` and adds `/dns4/<name>/tcp/<port>/tls/ws` to its external
+addresses, so it's in the node's record and hint. It also announces them on nodetrust's
+gossipsub topic `_nodetrust_discovery_v2`, and adds the addresses others announce there.
+Certificates renew in place once less than a third of their lifetime is left. Every node also
+listens on and dials plain `/ws`.
+
+Browsers run `@libp2p-rtc/web` (`web/`): the same node, compiled to wasm, dialling only
+websockets and reached through relay circuits. Its default bootstrap relay is the public relay's
+`/dns4/ip4-65-21-82-174.nt.libp2p-nodetrust.dev/tcp/4443/tls/ws/p2p/…`.
 
 ## State dir
 
@@ -297,6 +316,7 @@ lists them all:
 | `identity.key` | protobuf-encoded libp2p keypair |
 | `ledger.json` | credit balances (`Ledger`), saved on change and on shutdown |
 | `relays.json` | known relays: addrs, limits, last seen, last reachable, recent failures |
+| `nodetrust/` | the nodetrust certificate (`cert.json`) and its key (`tls.key`) |
 | `peers.json` | the last 64 peers we were connected to and their addresses (`PeerBook`), to rejoin through |
 | `addrs` | with public addresses: dialable addresses, one per line (for relay operators) |
 | `tor/` | Arti state, with `--features tor` |

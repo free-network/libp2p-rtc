@@ -144,6 +144,28 @@
           PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
         };
 
+        # The browser SDK: `nix develop .#web -c sh -c 'cd web/e2e && npm ci && npx playwright test'`.
+        web = pkgs.mkShell {
+          packages = [
+            ((rust-overlay.lib.mkRustBin { } pkgs).stable.latest.minimal.override {
+              targets = [ "wasm32-unknown-unknown" ];
+            })
+            pkgs.wasm-bindgen-cli_0_2_108
+            pkgs.typescript
+            pkgs.nodejs
+            pkgs.python3
+            # rtc-node, for the relay the browser tests use (as in the default package).
+            pkgs.pkg-config
+            pkgs.aws-lc
+            pkgs.zstd
+            pkgs.xz
+            pkgs.sqlite
+          ];
+          PLAYWRIGHT_BROWSERS_PATH = pkgs.playwright-driver.browsers;
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
+          PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
+        };
+
         # Release cross-builds: `nix develop .#cross -c cargo zigbuild --target <triple>`
         # (see .github/workflows/build.yml).
         cross = pkgs.mkShell {

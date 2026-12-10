@@ -5,6 +5,10 @@ relayed connections, NAT hole punching (DCUtR), relays metered by signed byte re
 proof-of-work repayment, reliable message channels, and an optional Tor fallback
 (Arti onion services) with an onion-only privacy mode.
 
+Browsers run the same node as [`@libp2p-rtc/web`](web/) (wasm, over secure websockets),
+with the TypeScript API apps use with rtc-node. Publicly reachable nodes get certificates from
+[nodetrust](https://github.com/mkg20001/rust-libp2p-nodetrust) so browsers can dial them.
+
 Built as a drop-in for WebRTC in [spore](https://github.com/scobru/spore); see
 [DESIGN.md](DESIGN.md) for the design, status and roadmap.
 
