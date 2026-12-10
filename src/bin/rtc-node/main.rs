@@ -248,9 +248,9 @@ async fn serve(cli: Settings, effective: Settings, config_path: PathBuf, mut ter
     let router = Router::new()
         .route("/v1", get(websocket))
         .route("/", get(admin::ui))
-        .route("/ui/graph.js", get(admin::graph_js))
         .route("/admin", get(admin::show))
         .route("/admin/graph", get(admin::graph))
+        .route("/admin/graph.svg", get(admin::graph_svg))
         .route("/admin/config", patch(admin::change))
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(effective.ws_listen()).await.map_err(|e| format!("{}: {e}", effective.ws_listen()))?;

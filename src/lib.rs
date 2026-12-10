@@ -23,6 +23,7 @@ mod discovery;
 pub use discovery::decode_hint;
 pub use autorelay::{AutoRelay, KnownRelay, RelayBook, BOOTSTRAP_RELAYS};
 mod mesh;
+pub mod graph;
 pub use mesh::{KnownPeer, PeerBook};
 mod channel;
 pub use channel::{
@@ -338,6 +339,37 @@ pub struct ConnectionInfo {
     pub kind: ConnectionKind,
     /// Round-trip time from the latest ping, in milliseconds.
     pub rtt_ms: Option<u64>,
+    /// What the connection is for, sorted: `relay` (we're reserved on it or reach peers through
+    /// it), `relaying` (we relay for it), `mesh`, `dht`, the protocols of open channels and
+    /// whatever apps tagged the peer with ([`Node::tag`]). The same for every connection to a peer.
+    pub purposes: Vec<String>,
+}
+
+/// Purposes apps hold on peers ([`Node::tag`]), counted: two channels on one protocol hold it twice.
+pub(crate) type Tags = HashMap<PeerId, HashMap<String, usize>>;
+
+/// Holds a purpose on a peer (see [`Node::tag`]) until dropped.
+pub struct Tag {
+    tags: Shared<Tags>,
+    peer: PeerId,
+    purpose: String,
+}
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        let mut tags = lock(&self.tags);
+        if let Some(purposes) = tags.get_mut(&self.peer) {
+            if let Some(n) = purposes.get_mut(&self.purpose) {
+                *n -= 1;
+                if *n == 0 {
+                    purposes.remove(&self.purpose);
+                }
+            }
+            if purposes.is_empty() {
+                tags.remove(&self.peer);
+            }
+        }
+    }
 }
 
 /// A snapshot of the node, e.g. for drawing its connections.
@@ -369,6 +401,7 @@ pub struct Node {
     relay_book: Shared<RelayBook>,
     relaying: Arc<AtomicBool>,
     peer_book: Shared<PeerBook>,
+    tags: Shared<Tags>,
 }
 
 /// A [`Node`] that doesn't keep the node running, for background tasks.
@@ -384,6 +417,7 @@ struct WeakNode {
     relay_book: Shared<RelayBook>,
     relaying: Arc<AtomicBool>,
     peer_book: Shared<PeerBook>,
+    tags: Shared<Tags>,
 }
 
 impl WeakNode {
@@ -399,6 +433,7 @@ impl WeakNode {
             relay_book: self.relay_book.clone(),
             relaying: self.relaying.clone(),
             peer_book: self.peer_book.clone(),
+            tags: self.tags.clone(),
         })
     }
 }
@@ -470,7 +505,7 @@ impl Node {
         (event_loop.peer_book, event_loop.mesh_peers) = (peer_book.clone(), config.mesh_peers);
         event_loop.update_relaying();
         tokio::spawn(event_loop.run());
-        let node = Node { peer_id, commands, streams, ledger, meter, protocols: Arc::default(), resumable, relay_book: Arc::default(), relaying, peer_book };
+        let node = Node { peer_id, commands, streams, ledger, meter, protocols: Arc::default(), resumable, relay_book: Arc::default(), relaying, peer_book, tags: Arc::default() };
         let event_rx = match config.auto_relay {
             Some(auto_relay) => {
                 let (app, app_rx) = mpsc::unbounded_channel();
@@ -496,6 +531,7 @@ impl Node {
             relay_book: self.relay_book.clone(),
             relaying: self.relaying.clone(),
             peer_book: self.peer_book.clone(),
+            tags: self.tags.clone(),
         }
     }
 
@@ -619,10 +655,25 @@ impl Node {
     pub async fn status(&self) -> Result<Status> {
         let (reply, rx) = oneshot::channel();
         self.command(Command::Status { reply }).await?;
-        let (connections, reservations, relays) = rx.await.map_err(|_| Error::Shutdown)?;
+        let (mut connections, reservations, relays) = rx.await.map_err(|_| Error::Shutdown)?;
+        let tags = lock(&self.tags);
+        for c in &mut connections {
+            c.purposes.extend(tags.get(&c.peer).into_iter().flat_map(|t| t.keys().cloned()));
+            c.purposes.sort();
+            c.purposes.dedup();
+        }
+        drop(tags);
         let traffic = lock(&self.meter).traffic.clone();
         let relaying = self.relaying.load(Ordering::Relaxed);
         Ok(Status { peer_id: self.peer_id, connections, reservations, traffic, relays, relaying })
+    }
+
+    /// Marks `peer` as used for `purpose` (shown in [`Status`] and the graph) until the returned
+    /// [`Tag`] is dropped. Channels tag their peer with their protocol themselves.
+    pub fn tag(&self, peer: PeerId, purpose: impl Into<String>) -> Tag {
+        let purpose = purpose.into();
+        *lock(&self.tags).entry(peer).or_default().entry(purpose.clone()).or_default() += 1;
+        Tag { tags: self.tags.clone(), peer, purpose }
     }
 
     pub fn ledger(&self) -> Ledger {
@@ -974,6 +1025,8 @@ struct EventLoop {
     mesh_backoff: HashMap<PeerId, tokio::time::Instant>,
     peer_book: Shared<PeerBook>,
     mesh_peers: usize,
+    /// Reservations and circuits we hold for each peer, as a relay.
+    relaying_for: HashMap<PeerId, usize>,
     /// Peers we heard of through peer exchange, at most `mesh::REMEMBER`.
     pex: HashMap<PeerId, Vec<Multiaddr>>,
     last_announced: Option<tokio::time::Instant>,
@@ -1024,6 +1077,7 @@ impl EventLoop {
             peer_book: Arc::default(),
             mesh_peers: 0,
             pex: HashMap::new(),
+            relaying_for: HashMap::new(),
             last_announced: None,
             announced: HashMap::new(),
             peer_records: HashMap::new(),
@@ -1137,7 +1191,10 @@ impl EventLoop {
                 let _ = self.swarm.disconnect_peer_id(peer); // Err just means not connected
             }
             Command::Status { reply } => {
-                let connections = self.connections.values().cloned().collect();
+                let mut connections: Vec<ConnectionInfo> = self.connections.values().cloned().collect();
+                for c in &mut connections {
+                    c.purposes = self.purposes(&c.peer);
+                }
                 self.announced.retain(|_, a| announce::fresh(a.seq));
                 let relays = self.announced.iter().map(|(relay, a)| AnnouncedRelay {
                     relay: *relay,
@@ -1194,7 +1251,7 @@ impl EventLoop {
                     None if is_onion(&addr) => ConnectionKind::Tor,
                     None => ConnectionKind::Direct,
                 };
-                self.connections.insert(connection_id, ConnectionInfo { peer: peer_id, addr: addr.clone(), kind, rtt_ms: None });
+                self.connections.insert(connection_id, ConnectionInfo { peer: peer_id, addr: addr.clone(), kind, rtt_ms: None, purposes: Vec::new() });
                 self.update_route(peer_id, num_established.get());
                 if num_established.get() == 1 {
                     self.emit(Event::Connected { peer: peer_id, relayed, addr });
@@ -1361,7 +1418,24 @@ impl EventLoop {
                 }
             }
             BehaviourEvent::Kad(event) => self.on_kad_event(event),
-            BehaviourEvent::RelayServer(event) => tracing::debug!(?event, "relay server"),
+            BehaviourEvent::RelayServer(event) => {
+                tracing::debug!(?event, "relay server");
+                use relay::Event as R;
+                let (up, peers) = match event {
+                    R::ReservationReqAccepted { src_peer_id, renewed: false, .. } => (true, vec![src_peer_id]),
+                    R::ReservationClosed { src_peer_id } | R::ReservationTimedOut { src_peer_id } => (false, vec![src_peer_id]),
+                    R::CircuitReqAccepted { src_peer_id, dst_peer_id } => (true, vec![src_peer_id, dst_peer_id]),
+                    R::CircuitClosed { src_peer_id, dst_peer_id, .. } => (false, vec![src_peer_id, dst_peer_id]),
+                    _ => (true, vec![]),
+                };
+                for peer in peers {
+                    let n = self.relaying_for.entry(peer).or_default();
+                    *n = if up { *n + 1 } else { n.saturating_sub(1) };
+                    if *n == 0 {
+                        self.relaying_for.remove(&peer);
+                    }
+                }
+            }
             BehaviourEvent::Ping(ping::Event { connection, result: Ok(rtt), .. }) => {
                 if let Some(info) = self.connections.get_mut(&connection) {
                     info.rtt_ms = Some(rtt.as_millis() as u64);
@@ -1448,6 +1522,22 @@ impl EventLoop {
             RrEvent::InboundFailure { peer, error, .. } => tracing::debug!(%peer, %error, "peer exchange request failed"),
             RrEvent::ResponseSent { .. } => {}
         }
+    }
+
+    /// What we use `peer` for, as far as the node itself knows (see [`ConnectionInfo::purposes`]).
+    fn purposes(&mut self, peer: &PeerId) -> Vec<String> {
+        let relay = self.reserved.contains(peer)
+            || self.connections.values().any(|c| matches!(c.kind, ConnectionKind::Relayed { relay } if relay == *peer));
+        let relaying = self.relaying_for.contains_key(peer);
+        let mesh = self.swarm.behaviour().gossipsub.all_mesh_peers().any(|p| p == peer);
+        let dht = self.swarm.behaviour_mut().kad.as_mut().is_some_and(|kad| {
+            kad.kbucket(*peer).is_some_and(|b| b.iter().any(|e| e.node.key.preimage() == peer))
+        });
+        [(relay, "relay"), (relaying, "relaying"), (mesh, "mesh"), (dht, "dht")]
+            .into_iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, name)| name.to_owned())
+            .collect()
     }
 
     /// Relays (or stops) as our reachability allows: see [`Config::relay_only_when_reachable`].

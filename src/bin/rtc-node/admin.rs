@@ -2,7 +2,8 @@
 //!
 //!   GET   /admin         config (file, flags, effective), status, credit balances, addresses,
 //!                        hint, sessions, open channels
-//!   GET   /admin/graph   a live connection graph of the above (`?token=` for --admin-token)
+//!   GET   /admin/graph.svg  the connection graph, rendered by the node (`Node::graph`)
+//!   GET   /admin/graph   a page polling it (`?token=` for --admin-token)
 //!   GET   /              the admin web UI (ui/index.html), built on these endpoints
 //!   PATCH /admin/config  JSON object of settings to change; `null` removes a key. Written to the
 //!                        config file, then the node restarts with it. Flags still win.
@@ -87,8 +88,14 @@ pub async fn graph() -> axum::response::Html<&'static str> {
     axum::response::Html(include_str!("ui/graph.html"))
 }
 
-pub async fn graph_js() -> impl IntoResponse {
-    ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("ui/graph.js"))
+pub async fn graph_svg(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
+    if let Err(denied) = authorize(&app, from, &headers) {
+        return denied;
+    }
+    match app.node.graph().await {
+        Ok(svg) => ([(axum::http::header::CONTENT_TYPE, "image/svg+xml")], svg).into_response(),
+        Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, e),
+    }
 }
 
 pub async fn change(

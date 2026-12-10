@@ -162,7 +162,7 @@ async fn apps_talk_through_two_nodes_and_admin_turns_on_relaying() {
     let b_hint = wb.request(json!({ "op": "get_node_hint" })).await["hint"].clone();
     assert!(b_hint.as_str().unwrap().starts_with("rtc1."));
     assert_eq!(b_hello["hint"].as_str().map(|h| &h[..5]), Some("rtc1."));
-    let opened = wa.request(json!({ "op": "open", "peer": b_hello["peerId"], "protocol": ECHO, "hint": b_hint })).await;
+    let opened = wa.request(json!({ "op": "open", "peer": b_hello["peerId"], "protocol": ECHO, "hint": b_hint, "purpose": "echo test" })).await;
     let ch_a = opened["ch"].as_u64().unwrap();
     assert_eq!(wa.event("credit", Some(ch_a)).await["messages"], 16);
     let incoming = wb.event("incoming", None).await;
@@ -170,6 +170,13 @@ async fn apps_talk_through_two_nodes_and_admin_turns_on_relaying() {
     let ch_b = incoming["ch"].as_u64().unwrap();
 
     assert_eq!(http(a.ws, "GET", "/admin", None).await.1["channels"], 1, "auto-update waits for this");
+    // The channel's protocol and the app's purpose show on B's connections, and in the graph.
+    let status = wa.request(json!({ "op": "status" })).await;
+    let to_b = status["connections"].as_array().unwrap().iter().find(|c| c["peer"] == b_hello["peerId"]).unwrap().clone();
+    let purposes: Vec<&str> = to_b["purposes"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(purposes.contains(&"echo test") && purposes.contains(&ECHO), "{purposes:?}");
+    let svg = wa.request(json!({ "op": "graph" })).await["svg"].as_str().unwrap().to_owned();
+    assert!(svg.starts_with("<svg") && svg.contains("echo test"));
     wa.send(ch_a, b"ping").await;
     assert_eq!(wb.data(ch_b).await, b"ping");
     wb.send(ch_b, b"pong").await;
@@ -207,7 +214,12 @@ async fn apps_talk_through_two_nodes_and_admin_turns_on_relaying() {
     page.write_all(format!("GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", a.ws).as_bytes()).await.unwrap();
     let mut html = String::new();
     page.read_to_string(&mut html).await.unwrap();
-    assert!(html.starts_with("HTTP/1.1 200") && html.contains("/ui/graph.js"));
+    assert!(html.starts_with("HTTP/1.1 200") && html.contains("/admin/graph.svg"));
+    let mut page = tokio::net::TcpStream::connect(a.ws).await.unwrap();
+    page.write_all(format!("GET /admin/graph.svg HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", a.ws).as_bytes()).await.unwrap();
+    let mut svg = String::new();
+    page.read_to_string(&mut svg).await.unwrap();
+    assert!(svg.starts_with("HTTP/1.1 200") && svg.contains("image/svg+xml") && svg.contains("</svg>"));
     assert!(shown["options"].as_array().unwrap().iter().any(|o| o["key"] == "is-relay" && o["kind"] == "bool"));
     // A page on a name that resolves to us (DNS rebinding) is cross-origin, however it looks.
     let rebound = format!("evil.example:{}", a.ws.port());

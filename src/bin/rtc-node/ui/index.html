@@ -24,9 +24,8 @@
   .card .value { font-size: 20px; color: #f5f5f5; }
   .two { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 1.25rem; }
   @media (max-width: 800px) { .two { grid-template-columns: 1fr; } }
-  svg.graph { width: 100%; border: 1px solid var(--line); border-radius: 6px; }
-  .legend { display: flex; flex-wrap: wrap; gap: .25rem 1rem; margin-top: .4rem; font-size: 10px; color: var(--muted); }
-  .legend span { display: flex; align-items: center; gap: .25rem; }
+  #graph svg { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 6px; }
+  .legend { margin-top: .4rem; font-size: 10px; color: var(--muted); }
   table { width: 100%; border-collapse: collapse; }
   th, td { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { font-weight: 500; color: #a3a3a3; font-size: 11px; }
@@ -58,16 +57,32 @@
 <div id="banner"></div>
 <main id="app"><p class="muted">Loading…</p></main>
 
-<script src="/ui/graph.js"></script>
 <script>
 'use strict';
-const { formatBytes, shortId, nameOf } = RtcGraph;
 const REFRESH_MS = 2000;
 let token = sessionStorage.getItem('rtc-node-admin-token') || new URLSearchParams(location.search).get('token');
 let admin = null;          // latest GET /admin
 let restarting = false;    // a config change is restarting the node
 let formFingerprint = '';  // the config file the settings form was built from
 let loggingIn = false;     // the token form is up: don't poll over it
+
+const shortId = (id) => `${id.slice(0, 8)}…${id.slice(-4)}`;
+const nameOf = (admin, id) => (admin.bootstrapRelays || []).includes(id) ? 'bootstrap relay' : shortId(id);
+
+function formatBytes(n) {
+  if (n < 1024) return `${n} B`;
+  const units = ['kB', 'MB', 'GB', 'TB'];
+  let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < units.length - 1);
+  return `${n.toFixed(n < 10 ? 1 : 0)} ${units[i]}`;
+}
+
+function traffic(status, id) {
+  const t = status.traffic[id];
+  return t && (t.sent > 0 || t.received > 0) ? `↑${formatBytes(t.sent)} ↓${formatBytes(t.received)}` : '';
+}
+
+const credit = (balance) => balance ? `credit ${balance > 0 ? '+' : '−'}${formatBytes(Math.abs(balance))}` : '';
 
 /** Builds an element: h('td', { class: 'x' }, 'text', child). Strings become text nodes. */
 function h(tag, attrs = {}, ...children) {
@@ -153,7 +168,7 @@ function render() {
   const app = document.getElementById('app');
   if (!app.dataset.built) buildSkeleton(app);
   renderOverview(status, relaying);
-  RtcGraph.render(document.getElementById('graph'), admin);
+  renderGraph();
   renderPeers(status);
   renderRelays(status);
   renderAddresses();
@@ -177,12 +192,22 @@ function buildSkeleton(app) {
     h('section', {}, h('h2', {}, 'Known relays'), h('div', { id: 'relays' })),
     h('section', {}, h('h2', {}, 'Addresses'), h('div', { id: 'addresses' })),
     h('section', {}, h('h2', {}, 'Settings'), h('div', { id: 'settings' })));
-  app.querySelector('.legend').innerHTML = RtcGraph.legend() +
-    '<span>Traffic: channel bytes sent ↑ / received ↓ since start.</span>';
+  app.querySelector('.legend').textContent = 'Traffic: channel bytes sent ↑ / received ↓ since start. The node draws the graph: GET /admin/graph.svg.';
+}
+
+/** The node renders the graph; we swap it in. */
+async function renderGraph() {
+  try {
+    const response = await fetch('/admin/graph.svg', { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
+    document.getElementById('graph').innerHTML = await response.text();
+  } catch (e) {
+    document.getElementById('graph').replaceChildren(h('p', { class: 'empty' }, `Graph unavailable: ${e.message}`));
+  }
 }
 
 function renderOverview(status, relaying) {
-  const { peers } = RtcGraph.layout(status);
+  const peers = new Set(status.connections.map((c) => c.peer));
   let sent = 0, received = 0;
   for (const t of Object.values(status.traffic)) { sent += t.sent; received += t.received; }
   document.getElementById('overview').replaceChildren(
@@ -229,13 +254,14 @@ function renderPeers(status) {
   const el = document.getElementById('peers');
   if (byPeer.size === 0) return el.replaceChildren(h('p', { class: 'empty' }, 'Not connected to anyone.'));
   el.replaceChildren(h('table', {},
-    h('thead', {}, h('tr', {}, ['Peer', 'Reached', 'RTT', 'Traffic', 'Credit', 'Address'].map((t) => h('th', {}, t)))),
+    h('thead', {}, h('tr', {}, ['Peer', 'Reached', 'For', 'RTT', 'Traffic', 'Credit', 'Address'].map((t) => h('th', {}, t)))),
     h('tbody', {}, [...byPeer.entries()].map(([peer, conns]) => h('tr', {},
       h('td', { class: 'mono', title: peer }, nameOf(admin, peer)),
       h('td', {}, [...new Set(conns.map((c) => c.kind.type === 'relayed' ? `relayed via ${shortId(c.kind.relay)}` : c.kind.type))].join(', ')),
+      h('td', {}, conns[0].purposes.join(', ') || '–'),
       h('td', {}, conns.map((c) => c.rtt_ms).filter((r) => r != null).map((r) => `${r} ms`).join(', ') || '–'),
-      h('td', {}, RtcGraph.traffic(status, peer) || '–'),
-      h('td', {}, RtcGraph.credit(admin.balances[peer]) || '–'),
+      h('td', {}, traffic(status, peer) || '–'),
+      h('td', {}, credit(admin.balances[peer]) || '–'),
       h('td', { class: 'mono muted' }, conns.map((c) => c.addr).join('\n')))))));
 }
 
@@ -250,7 +276,7 @@ function renderRelays(status) {
       h('td', {}, `${r.limits.max_circuits} (${r.limits.max_circuits_per_peer}/peer)`),
       h('td', {}, `${formatBytes(r.limits.max_circuit_bytes)}, ${Math.round(r.limits.max_circuit_duration.secs / 60)} min`),
       h('td', {}, formatBytes(r.limits.terms.free_allowance)),
-      h('td', {}, RtcGraph.credit(admin.balances[r.relay]) || '–'))))));
+      h('td', {}, credit(admin.balances[r.relay]) || '–'))))));
 }
 
 // ---------------------------------------------------------------- settings

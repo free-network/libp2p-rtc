@@ -7,49 +7,28 @@
 <style>
   :root { color-scheme: dark; font: 13px system-ui, sans-serif; }
   body { margin: 0; padding: 1.5rem; background: #0a0a0a; color: #d4d4d4; max-width: 760px; }
-  h1 { font-size: 15px; margin: 0 0 .25rem; }
-  .muted { color: #737373; font-size: 11px; }
+  h1 { font-size: 15px; margin: 0 0 .5rem; }
   .error { color: #fb7185; font-size: 12px; }
-  svg.graph { width: 100%; background: #0a0a0a; border: 1px solid #262626; border-radius: 4px; }
-  .legend { display: flex; flex-wrap: wrap; gap: .25rem 1rem; margin: .5rem 0; font-size: 10px; color: #737373; }
-  .legend span { display: flex; align-items: center; gap: .25rem; }
-  details { font-size: 10px; color: #737373; margin-top: .5rem; }
-  details li { word-break: break-all; }
-  .name { color: #d4d4d4; }
+  #graph svg { display: block; width: 100%; height: auto; border: 1px solid #262626; border-radius: 4px; }
 </style>
 </head>
 <body>
 <h1>rtc-node connections</h1>
-<p class="muted" id="who">Loading…</p>
 <div id="graph"></div>
-<div class="legend" id="legend"></div>
-<details id="connections" hidden><summary></summary><ul></ul></details>
-<script src="/ui/graph.js"></script>
 <script>
-// Polls GET /admin; with an admin token, open this page as /admin/graph?token=<admin-token>.
+// Polls GET /admin/graph.svg, which the node renders; with an admin token, open this page as
+// /admin/graph?token=<admin-token>.
 'use strict';
 const token = new URLSearchParams(location.search).get('token');
-const { esc, shortId, nameOf } = RtcGraph;
-document.getElementById('legend').innerHTML =
-  RtcGraph.legend() + '<span>Traffic: channel bytes sent ↑ / received ↓ since start. Refreshes every 2 s.</span>';
-
 async function refresh() {
+  const el = document.getElementById('graph');
   try {
-    const response = await fetch('/admin', { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    const response = await fetch('/admin/graph.svg', { headers: token ? { Authorization: `Bearer ${token}` } : {} });
     if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
-    const admin = await response.json(), status = admin.status;
-    document.getElementById('who').textContent =
-      `${status.peer_id} · ${admin.sessions} session(s)${status.relaying ? ' · relaying for others' : ''}`;
-    RtcGraph.render(document.getElementById('graph'), admin);
-    const list = document.getElementById('connections');
-    list.hidden = status.connections.length === 0;
-    list.querySelector('summary').textContent = `${status.connections.length} open connection(s)`;
-    list.querySelector('ul').innerHTML = status.connections.map((c) =>
-      `<li><span class="name">${esc(nameOf(admin, c.peer))}</span> ${c.kind.type}` +
-      `${c.kind.type === 'relayed' ? ` via ${shortId(c.kind.relay)}` : ''}` +
-      `${c.rtt_ms != null ? ` · ${c.rtt_ms} ms` : ''} — ${esc(c.addr)}</li>`).join('');
+    el.innerHTML = await response.text();
   } catch (e) {
-    document.getElementById('graph').innerHTML = `<p class="error">Node status unavailable: ${esc(e.message)}</p>`;
+    el.innerHTML = '';
+    el.append(Object.assign(document.createElement('p'), { className: 'error', textContent: `Node status unavailable: ${e.message}` }));
   }
 }
 refresh();

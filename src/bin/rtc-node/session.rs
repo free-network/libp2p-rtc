@@ -67,8 +67,8 @@ enum Opened {
 /// What tasks report back to the session loop.
 enum Ctl {
     Reply { id: Value, result: Result<Value, ApiError> },
-    Opened { id: Value, protocol: String, opened: Result<Opened, ApiError> },
-    Incoming { protocol: String, opened: Opened },
+    Opened { id: Value, protocol: String, purpose: Option<String>, opened: Result<Opened, ApiError> },
+    Incoming { protocol: String, purpose: Option<String>, opened: Opened },
     Credit { ch: u32, n: usize },
     /// A message channel finished.
     Gone { ch: u32, error: Option<ApiError> },
@@ -89,6 +89,8 @@ struct ChanEntry {
     /// Raw streams: whether reading and writing are done.
     raw: Option<(bool, bool)>,
     _open: OpenChannel,
+    /// The app's `purpose` for the channel, shown on the peer's connections.
+    _purpose: Option<libp2p_rtc::Tag>,
 }
 
 /// Channels open across all sessions; auto-update restarts only when there are none.
@@ -240,6 +242,7 @@ impl Session {
             }
             "register" => {
                 let protocol = str_field("protocol")?.to_owned();
+                let purpose = request.get("purpose").and_then(Value::as_str).map(str::to_owned);
                 if self.protocols.contains_key(&protocol) {
                     return Err(api_error("protocol_taken", format!("{protocol} is already registered")));
                 }
@@ -248,7 +251,8 @@ impl Session {
                     let protocol = protocol.clone();
                     tokio::spawn(async move {
                         while let Some(stream) = incoming.next().await {
-                            let _ = ctl.send(Ctl::Incoming { protocol: protocol.clone(), opened: Opened::Raw(stream) });
+                            let (protocol, purpose) = (protocol.clone(), purpose.clone());
+                            let _ = ctl.send(Ctl::Incoming { protocol, purpose, opened: Opened::Raw(stream) });
                         }
                     })
                 } else {
@@ -256,7 +260,8 @@ impl Session {
                     let protocol = protocol.clone();
                     tokio::spawn(async move {
                         while let Some(channel) = incoming.next().await {
-                            let _ = ctl.send(Ctl::Incoming { protocol: protocol.clone(), opened: Opened::Messages(channel) });
+                            let (protocol, purpose) = (protocol.clone(), purpose.clone());
+                            let _ = ctl.send(Ctl::Incoming { protocol, purpose, opened: Opened::Messages(channel) });
                         }
                     })
                 };
@@ -275,13 +280,14 @@ impl Session {
             }
             "open" => {
                 let (peer, protocol) = (peer_field()?, str_field("protocol")?.to_owned());
+                let purpose = request.get("purpose").and_then(Value::as_str).map(str::to_owned);
                 match request.get("kind").and_then(Value::as_str) {
                     None | Some("stream") => {}
                     Some(other) => return Err(api_error("unsupported_kind", format!("{other} channels don't exist yet"))),
                 }
                 tokio::spawn(async move {
                     let opened = open(&node, peer, hint.as_deref(), &protocol, raw).await;
-                    let _ = ctl.send(Ctl::Opened { id, protocol, opened });
+                    let _ = ctl.send(Ctl::Opened { id, protocol, purpose, opened });
                 });
             }
             "close" | "reset" => {
@@ -296,6 +302,12 @@ impl Session {
                     self.finish(ch, Some(api_error("reset", "reset by this session"))).await;
                 }
                 self.reply(id, json!({})).await;
+            }
+            "graph" => {
+                tokio::spawn(async move {
+                    let result = node.graph().await.map(|svg| json!({ "svg": svg })).map_err(Into::into);
+                    let _ = ctl.send(Ctl::Reply { id, result });
+                });
             }
             "status" => {
                 tokio::spawn(async move {
@@ -338,11 +350,11 @@ impl Session {
                 Ok(ok) => self.reply(id, ok).await,
                 Err(err) => self.send_json(json!({ "id": id, "err": err })).await,
             },
-            Ctl::Opened { id, protocol, opened } => match opened {
-                Ok(opened) => self.add(opened, &protocol, Some(id)).await,
+            Ctl::Opened { id, protocol, purpose, opened } => match opened {
+                Ok(opened) => self.add(opened, &protocol, purpose, Some(id)).await,
                 Err(err) => self.send_json(json!({ "id": id, "err": err })).await,
             },
-            Ctl::Incoming { protocol, opened } => self.add(opened, &protocol, None).await,
+            Ctl::Incoming { protocol, purpose, opened } => self.add(opened, &protocol, purpose, None).await,
             Ctl::Credit { ch, n } => {
                 if let Some(entry) = self.channels.get_mut(&ch) {
                     entry.credit += n;
@@ -381,7 +393,7 @@ impl Session {
 
     /// Takes over a channel: assigns its id, announces it (the `open` reply, or an `incoming`
     /// event), starts its tasks and grants the first credit.
-    async fn add(&mut self, opened: Opened, protocol: &str, reply_to: Option<Value>) {
+    async fn add(&mut self, opened: Opened, protocol: &str, purpose: Option<String>, reply_to: Option<Value>) {
         let ch = self.next_ch;
         self.next_ch = self.next_ch.wrapping_add(1).max(1);
         let (peer, framing) = match &opened {
@@ -411,7 +423,8 @@ impl Session {
                 (tokio::spawn(read_raw(ch, read, out, ctl)).abort_handle(), Some((false, false)))
             }
         };
-        self.channels.insert(ch, ChanEntry { tx, credit: WINDOW, reader, raw, _open: OpenChannel::new() });
+        let _purpose = purpose.map(|p| self.app.node.tag(peer, p));
+        self.channels.insert(ch, ChanEntry { tx, credit: WINDOW, reader, raw, _open: OpenChannel::new(), _purpose });
         self.send_json(json!({ "ev": "credit", "ch": ch, "messages": WINDOW })).await;
     }
 

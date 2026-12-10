@@ -11,7 +11,7 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
 use libp2p::{Multiaddr, PeerId, Stream, StreamProtocol};
 use tokio::sync::{broadcast, mpsc, watch, Notify, Semaphore};
 
-use crate::{lock, Error, Meter, Node, Result, Shared, WeakNode, MAX_MESSAGE};
+use crate::{lock, Error, Meter, Node, Result, Shared, Tag, WeakNode, MAX_MESSAGE};
 
 /// Who gets new inbound streams, per protocol. Once a protocol is registered with libp2p it stays
 /// registered: open channels keep working after `unregister` (dropping the `Incoming*` handle).
@@ -78,7 +78,7 @@ impl Node {
     /// Opens a raw stream on `protocol` to a connected peer.
     pub async fn open_raw(&self, peer: PeerId, protocol: &str) -> Result<RawStream> {
         let stream = self.open_stream(peer, parse_protocol(protocol)?).await?;
-        Ok(RawStream { peer, stream, meter: self.meter.clone() })
+        Ok(RawStream { peer, stream, meter: self.meter.clone(), _tag: self.tag(peer, protocol) })
     }
 
     pub(crate) async fn open_stream(&self, peer: PeerId, protocol: StreamProtocol) -> Result<Stream> {
@@ -98,7 +98,8 @@ async fn accept_loop(node: WeakNode, protocol: StreamProtocol, mut incoming: lib
         match sink {
             // Raw streams of an app that dropped its handle are dropped (reset).
             Some(Sink::Raw(tx)) => {
-                let _ = tx.try_send(RawStream { peer, stream, meter: node.meter.clone() });
+                let _tag = node.tag(peer, protocol.to_string());
+                let _ = tx.try_send(RawStream { peer, stream, meter: node.meter.clone(), _tag });
             }
             // Message channels may be resumes of open ones even after unregistering.
             Some(Sink::Messages(tx)) => {
@@ -139,6 +140,7 @@ pub struct RawStream {
     peer: PeerId,
     stream: Stream,
     meter: Shared<Meter>,
+    _tag: Tag,
 }
 
 impl RawStream {
@@ -551,6 +553,8 @@ enum Sent {
 }
 
 struct Driver {
+    /// Holds the protocol as a purpose on the peer while the channel lasts.
+    _tag: Tag,
     node: Node,
     id: [u8; 16],
     peer: PeerId,
@@ -583,12 +587,14 @@ impl Driver {
         let (state, state_rx) = watch::channel(ChannelState::Open);
         let consumed = Arc::new(Consumed { count: AtomicU64::new(0), notify: Notify::new() });
         let credit = Arc::new(Semaphore::new(WINDOW));
+        let _tag = node.tag(peer, protocol.to_string());
         lock(&node.resumable).channels.insert(id, (peer, attach_tx));
         let channel = Channel {
             reader: ChannelReader { inbound: inbound_rx, consumed: consumed.clone(), state: state_rx.clone(), finished: false },
             writer: ChannelWriter { peer, protocol: protocol.clone(), outbound: outbound_tx, credit: credit.clone(), state: state_rx, closed: false },
         };
         let driver = Driver {
+            _tag,
             node,
             id,
             peer,

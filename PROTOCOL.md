@@ -60,17 +60,26 @@ back in any order. `hello` must be the first request; anything sent before it is
 |---|---|---|
 | `hello` | `version: 1` | `peerId`, `hint`, `limits: {maxMessage, window}` |
 | `get_node_hint` | | `hint` |
-| `register` | `protocol`, `framing?` | `{}` |
+| `register` | `protocol`, `framing?`, `purpose?` | `{}` |
 | `unregister` | `protocol` | `{}` |
-| `open` | `peer`, `protocol`, `hint?`, `framing?`, `kind?` | `ch` |
+| `open` | `peer`, `protocol`, `hint?`, `framing?`, `kind?`, `purpose?` | `ch` |
 | `close` | `ch` | `{}`: half-close, we send nothing more |
 | `reset` | `ch` | `{}`: abort both directions |
 | `status` | | the node's `Status` (connections, reservations, traffic, relays) |
+| `graph` | | `svg`: the connection graph as a standalone SVG document |
 
 - `framing` is `"messages"` (default) or `"raw"`. On `register` it applies to inbound channels.
 - `kind` is reserved. The only accepted value is `"stream"` (the default); any other value fails
   with `unsupported_kind`. Unreliable datagrams would need datagram support in `libp2p-quic`
   (0.14 turns it off) and would work only on direct QUIC connections.
+- `purpose` is a short label, e.g. `"chat"`. While the channel is open it's listed in its peer's
+  connection `purposes` and shown on the graph. On `register` it applies to inbound channels.
+  Every connection's `purposes` also name the protocols of open channels, plus what the node
+  uses the peer for: `relay` (reserved on it, or reaching peers through it), `relaying` (we
+  relay for it), `mesh` (gossipsub mesh) and `dht` (in our routing table).
+- The graph puts us in the middle, relays above, peers reached through a relay beyond their
+  relay, and directly connected peers below. Line style shows how a peer is reached, and edge
+  labels show purposes. Rust apps get the same drawing from `Node::graph`.
 - `open` connects to `peer` if needed. It tries the hint's addresses and the ones the node
   already knows first, then discovery. A hint for another peer fails with `bad_hint`; a peer
   nobody knows fails with `not_found`.
@@ -253,8 +262,8 @@ that, the node's own pages count as same-origin, but only when loaded from an IP
   when one is set.
 - `GET /admin` also lists every option (`options`: key, help, kind), which the UI's form is
   built from.
-- `GET /admin/graph` is a live connection graph (relays with reserved slots and credit, peers by
-  how they're reached, traffic), ported from spore. With an admin token, open it as
+- `GET /admin/graph.svg` is the connection graph (the `graph` op's SVG), with reserved slots,
+  credit and traffic. `GET /admin/graph` is a page that polls it; with an admin token, open it as
   `/admin/graph?token=<admin-token>`.
 - `PATCH /admin/config` takes a JSON object of settings to change (`null` removes a key). They're
   validated and written to the config file, then the node restarts with them: sessions close
