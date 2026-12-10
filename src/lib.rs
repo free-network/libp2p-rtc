@@ -13,11 +13,14 @@ use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{ConnectionId, DialError, NetworkBehaviour, SwarmEvent};
 use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport};
-use libp2p::{autonat, core::transport::ListenerId, dcutr, gossipsub, identify, kad, mdns, noise, ping, relay, tcp, upnp, yamux, Swarm};
+use libp2p::{core::transport::ListenerId, gossipsub, identify, kad, noise, ping, relay, yamux, Swarm};
+#[cfg(not(target_arch = "wasm32"))]
+use libp2p::{autonat, dcutr, mdns, tcp, upnp};
 use libp2p::StreamProtocol;
 use tokio::sync::{mpsc, oneshot};
 
 mod announce;
+mod platform;
 mod rt;
 mod autorelay;
 mod discovery;
@@ -158,15 +161,20 @@ impl Config {
     pub fn new(keypair: Keypair) -> Self {
         Self {
             keypair,
-            listen: vec![
-                "/ip4/0.0.0.0/udp/0/quic-v1".parse().expect("valid multiaddr"),
-                "/ip4/0.0.0.0/tcp/0".parse().expect("valid multiaddr"),
-            ],
+            // Browsers can't listen: they're reached through relays.
+            listen: if cfg!(target_arch = "wasm32") {
+                Vec::new()
+            } else {
+                vec![
+                    "/ip4/0.0.0.0/udp/0/quic-v1".parse().expect("valid multiaddr"),
+                    "/ip4/0.0.0.0/tcp/0".parse().expect("valid multiaddr"),
+                ]
+            },
             external_addrs: Vec::new(),
-            relay: Some(RelayLimits::default()),
+            relay: (!cfg!(target_arch = "wasm32")).then(RelayLimits::default),
             relay_only_when_reachable: true,
-            upnp: true,
-            mdns: true,
+            upnp: !cfg!(target_arch = "wasm32"),
+            mdns: !cfg!(target_arch = "wasm32"),
             mesh_peers: mesh::TARGET,
             idle_timeout: Duration::from_secs(60),
             dns: true,
@@ -249,10 +257,10 @@ struct Behaviour {
     // Toggled off in onion-only mode, where they'd reveal or probe our clearnet address.
     relay_client: Toggle<relay::client::Behaviour>,
     relay_server: Toggle<relay::Behaviour>,
-    dcutr: Toggle<dcutr::Behaviour>,
+    dcutr: Toggle<platform::Dcutr>,
     identify: identify::Behaviour,
-    autonat_client: Toggle<autonat::v2::client::Behaviour>,
-    autonat_server: Toggle<autonat::v2::server::Behaviour>,
+    autonat_client: Toggle<platform::AutonatClient>,
+    autonat_server: Toggle<platform::AutonatServer>,
     ping: ping::Behaviour,
     stream: libp2p_stream::Behaviour,
     metering: request_response::cbor::Behaviour<metering::Request, metering::Response>,
@@ -261,8 +269,8 @@ struct Behaviour {
     /// Relay announcements and peer records; every node subscribes and forwards. Also speaks
     /// floodsub, which nodes before gossipsub used.
     gossipsub: gossipsub::Behaviour,
-    upnp: Toggle<upnp::tokio::Behaviour>,
-    mdns: Toggle<mdns::tokio::Behaviour>,
+    upnp: Toggle<platform::Upnp>,
+    mdns: Toggle<platform::Mdns>,
     /// Peer records by peer id (see `discovery`); off in onion-only mode.
     kad: Toggle<kad::Behaviour<kad::store::MemoryStore>>,
 }
@@ -442,6 +450,7 @@ impl WeakNode {
 impl Node {
     /// Starts the node and returns once it's listening on every `config.listen` address.
     pub async fn start(config: Config) -> Result<(Node, mpsc::UnboundedReceiver<Event>)> {
+        #[cfg(not(target_arch = "wasm32"))]
         ensure_crypto_provider();
         let ledger: Shared<Ledger> = Arc::new(Mutex::new(config.ledger.clone()));
         let relaying = Arc::new(AtomicBool::new(config.relay.is_some() && !config.relay_only_when_reachable));
@@ -694,9 +703,13 @@ impl Node {
             other => return Err(Error::Metering(format!("expected a challenge, got {other:?}"))),
         };
         let nonce = challenge.nonce;
+        #[cfg(not(target_arch = "wasm32"))]
         let counter = tokio::task::spawn_blocking(move || challenge.solve())
             .await
             .map_err(|e| Error::Metering(format!("proof-of-work task: {e}")))?;
+        // ponytail: blocks the page while solving; a Web Worker if credit purchases get big.
+        #[cfg(target_arch = "wasm32")]
+        let counter = challenge.solve();
         match self.metering(relay, metering::Request::Solution { nonce, counter }).await? {
             metering::Response::Credited { bytes } => {
                 lock(&self.ledger).record_paid(relay, bytes);
@@ -723,6 +736,7 @@ impl Node {
 /// rustls needs a process-wide crypto provider, and can't pick one when an app links both of its
 /// backends (libp2p's aws-lc-rs next to e.g. webrtc-rs' ring); Arti then panics. Install aws-lc-rs
 /// unless the app already chose one.
+#[cfg(not(target_arch = "wasm32"))]
 fn ensure_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none()
         && rustls::crypto::aws_lc_rs::default_provider().install_default().is_err()
@@ -747,6 +761,7 @@ fn is_onion(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| matches!(p, Protocol::Onion3(_)))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_swarm(
     config: &Config,
     ledger: &Shared<Ledger>,
@@ -827,6 +842,32 @@ fn upgrade_tor(
         .boxed())
 }
 
+/// Browsers dial secure websockets (the only sockets they have) and are reached through relay
+/// circuits; they can't listen, punch holes or relay.
+#[cfg(target_arch = "wasm32")]
+fn build_swarm(config: &Config, ledger: &Shared<Ledger>, relaying: &Arc<AtomicBool>) -> Result<Swarm<Behaviour>> {
+    use libp2p::Transport as _;
+    let setup = |e: &dyn std::fmt::Display| Error::Setup(e.to_string());
+    Ok(libp2p::SwarmBuilder::with_existing_identity(config.keypair.clone())
+        .with_wasm_bindgen()
+        .with_other_transport(|key| {
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                libp2p::websocket_websys::Transport::default()
+                    .upgrade(libp2p::core::upgrade::Version::V1)
+                    .authenticate(noise::Config::new(key)?)
+                    .multiplex(yamux::Config::default())
+                    .boxed(),
+            )
+        })
+        .map_err(|e| setup(&e))?
+        .with_relay_client(noise::Config::new, yamux::Config::default)
+        .map_err(|e| setup(&e))?
+        .with_behaviour(|key, relay_client| behaviour(key, Some(relay_client), None, ledger, relaying, Features::default()))
+        .map_err(|e| setup(&e))?
+        .with_swarm_config(|c| c.with_idle_connection_timeout(config.idle_timeout))
+        .build())
+}
+
 /// Clearnet extras; all off in onion-only mode.
 #[derive(Default, Clone, Copy)]
 struct Features {
@@ -878,11 +919,11 @@ fn behaviour(
                 relay::Behaviour::new(peer_id, config)
             })
             .into(),
-        dcutr: (clearnet && features.hole_punching).then(|| dcutr::Behaviour::new(peer_id)).into(),
+        dcutr: (clearnet && features.hole_punching).then(|| platform::dcutr(peer_id)).flatten().into(),
         identify: identify::Behaviour::new(identify::Config::new(IDENTIFY_PROTOCOL.into(), key.public())),
-        autonat_client: clearnet.then(autonat::v2::client::Behaviour::default).into(),
+        autonat_client: clearnet.then(platform::autonat_client).flatten().into(),
         // AutoNAT v2 servers dial back out, which works from behind a NAT too: every node helps.
-        autonat_server: clearnet.then(autonat::v2::server::Behaviour::default).into(),
+        autonat_server: clearnet.then(platform::autonat_server).flatten().into(),
         ping: ping::Behaviour::default(),
         stream: libp2p_stream::Behaviour::new(),
         metering: request_response::cbor::Behaviour::new(
@@ -905,17 +946,8 @@ fn behaviour(
             }
             gossipsub
         },
-        upnp: (clearnet && features.upnp).then(upnp::tokio::Behaviour::default).into(),
-        mdns: (clearnet && features.mdns)
-            .then(|| match mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id) {
-                Ok(mdns) => Some(mdns),
-                Err(e) => {
-                    tracing::warn!(error = %e, "mDNS unavailable; not looking for peers on the local network");
-                    None
-                }
-            })
-            .flatten()
-            .into(),
+        upnp: (clearnet && features.upnp).then(platform::upnp).flatten().into(),
+        mdns: (clearnet && features.mdns).then(|| platform::mdns(peer_id)).flatten().into(),
         kad: clearnet
             .then(|| {
                 let mut config = kad::Config::new(discovery::KAD_PROTOCOL);
@@ -1318,6 +1350,7 @@ impl EventLoop {
                 }
                 self.emit(Event::Reserved { relay: relay_peer_id, renewal });
             }
+            #[cfg(not(target_arch = "wasm32"))]
             BehaviourEvent::Dcutr(dcutr::Event { remote_peer_id, result }) => match result {
                 Ok(_) => {
                     let relayed = self.relayed.get(&remote_peer_id).cloned().unwrap_or_default();
@@ -1336,6 +1369,7 @@ impl EventLoop {
                     self.emit(Event::HolePunchFailed { peer: remote_peer_id, error: e.to_string() })
                 }
             },
+            #[cfg(not(target_arch = "wasm32"))]
             BehaviourEvent::AutonatClient(autonat::v2::client::Event { tested_addr, result, .. }) => {
                 self.emit(Event::Reachability { addr: tested_addr, reachable: result.is_ok() })
             }
@@ -1387,6 +1421,7 @@ impl EventLoop {
                 }
                 self.greet_newcomers();
             }
+            #[cfg(not(target_arch = "wasm32"))]
             BehaviourEvent::Upnp(event) => match event {
                 upnp::Event::NewExternalAddr { external_addr, .. } => {
                     tracing::info!(addr = %external_addr, "UPnP: the router forwards a port to us");
@@ -1397,6 +1432,7 @@ impl EventLoop {
                 upnp::Event::GatewayNotFound => tracing::debug!("UPnP: no gateway found"),
                 upnp::Event::NonRoutableGateway => tracing::debug!("UPnP: the gateway is behind another NAT"),
             },
+            #[cfg(not(target_arch = "wasm32"))]
             BehaviourEvent::Mdns(mdns::Event::Discovered(found)) => {
                 let us = *self.swarm.local_peer_id();
                 for (peer, addr) in found.into_iter().filter(|(p, _)| *p != us) {
@@ -1408,6 +1444,7 @@ impl EventLoop {
                 }
                 self.grow_mesh();
             }
+            #[cfg(not(target_arch = "wasm32"))]
             BehaviourEvent::Mdns(mdns::Event::Expired(gone)) => {
                 for (peer, addr) in gone {
                     if let Some(addrs) = self.lan.get_mut(&peer) {

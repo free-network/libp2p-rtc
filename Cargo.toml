@@ -15,10 +15,9 @@ dirs = { version = "7.0.0", optional = true }
 futures = "0.3"
 futures-timer = "3"
 getrandom = "0.4"
-libp2p = { version = "0.57", features = ["tokio", "tcp", "quic", "noise", "yamux", "identify", "autonat", "relay", "dcutr", "ping", "macros", "dns", "request-response", "cbor", "serde", "floodsub", "kad", "gossipsub", "mdns", "upnp"] }
+libp2p = { version = "0.57", features = ["noise", "yamux", "identify", "relay", "ping", "macros", "request-response", "cbor", "serde", "kad", "gossipsub"] }
 libp2p-stream = "0.5.0-alpha"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 safelog = { version = "0.10", optional = true }
 self-replace = { version = "1.5.1", optional = true }
 sentry = { version = "0.49.6", default-features = false, features = ["backtrace", "contexts", "logs", "panic", "release-health", "reqwest", "rustls", "tracing"], optional = true }
@@ -26,7 +25,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["macros", "sync"] }
 tor-cell = { version = "0.49", optional = true }
 tor-config = { version = "0.49", optional = true }
 tor-hsservice = { version = "0.49", optional = true }
@@ -35,6 +34,19 @@ tor-rtcompat = { version = "0.49", optional = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 web-time = "1"
+
+# Native: every transport, NAT traversal and LAN discovery.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libp2p = { version = "0.57", features = ["tokio", "tcp", "quic", "dns", "autonat", "dcutr", "mdns", "upnp"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "signal"] }
+
+# Browsers: secure websockets out, relay circuits in.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+futures-timer = { version = "3", features = ["wasm-bindgen"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
+libp2p = { version = "0.57", features = ["websocket-websys"] }
+wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
