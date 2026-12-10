@@ -94,6 +94,25 @@ Gossipsub also speaks floodsub, which nodes used before it, and accepts their un
 the payloads carry their own signatures. Gossipsub keeps connections to its mesh peers open,
 which is what holds the mesh (see *Mesh*) together.
 
+### Mesh
+
+Without it, a node behind NAT talks to its relays and to whoever an app asked for, so the network
+is a star around the relays. Instead every node stays directly connected to `Config::mesh_peers`
+peers (6, relays included). Every 30 s, and whenever it hears of a new peer, it dials up to 3
+candidates: peers on its LAN (mDNS) first, then peers with a public address, then peers behind
+relays (hole punching makes those direct). Candidates come from flooded and DHT records, relay
+announcements, the DHT routing table and the `PeerBook`. Peers it can't dial, or only reaches
+through a relay, wait 30 min. Gossipsub keeps mesh connections open and prunes beyond 12, so
+the mesh carries records and announcements peer to peer. Relayed-only mesh links stay up until
+the relay's circuit limit ends them.
+
+The `PeerBook` remembers the last 64 peers that answered identify, with their best 8 addresses.
+Apps persist it (`Node::peer_book`, `Config::peers`; rtc-node: `peers.json`), so a restarted
+node rejoins through any of them when the bootstrap relays are down.
+
+Reachability helps every part of this: UPnP asks the router for port mappings and confirms the
+mapped address, which makes a NATed node directly reachable, a DHT server and a relay.
+
 ### Channels
 
 - Apps register protocols (`Node::accept(protocol)`, `accept_raw`) and open channels on them

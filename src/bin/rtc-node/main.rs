@@ -4,8 +4,9 @@
 //!   rtc-node [--state-dir DIR] [--ws-listen 127.0.0.1:7700] [--is-relay --port 4001 --external-ip IP] …
 //!
 //! Every option is also a key in `<state-dir>/config.json`; flags override the file. `rtc-node
-//! --help` lists them. The state dir holds `identity.key`, `ledger.json`, `relays.json`, and for
-//! nodes with public addresses `addrs`: their dialable addresses, one per line.
+//! --help` lists them. The state dir holds `identity.key`, `ledger.json`, `relays.json`,
+//! `peers.json` (peers we were connected to), and for nodes with public addresses `addrs`: their
+//! dialable addresses, one per line.
 
 mod admin;
 mod session;
@@ -165,11 +166,11 @@ fn spawn_auto_update(exe: PathBuf, updated: watch::Sender<bool>, terminate: watc
 async fn serve(cli: Settings, effective: Settings, config_path: PathBuf, mut terminate: watch::Receiver<bool>) -> Result<(), Fail> {
     let state_dir = effective.state_dir.clone().unwrap_or_else(|| settings::state_dir(&cli));
     std::fs::create_dir_all(&state_dir)?;
-    let (ledger_path, relays_path) = (state_dir.join("ledger.json"), state_dir.join("relays.json"));
     let mut config = effective.node_config(load_or_create_keypair(&state_dir.join("identity.key"))?)?;
-    config.ledger = load_json(&ledger_path)?;
+    config.ledger = load_json(&state_dir.join("ledger.json"))?;
+    config.peers = load_json(&state_dir.join("peers.json"))?;
     if let Some(auto_relay) = &mut config.auto_relay {
-        auto_relay.book = load_json(&relays_path)?;
+        auto_relay.book = load_json(&state_dir.join("relays.json"))?;
     }
     if let Some(limits) = &config.relay {
         let when = if config.relay_only_when_reachable { "once publicly reachable" } else { "now" };
@@ -233,13 +234,13 @@ async fn serve(cli: Settings, effective: Settings, config_path: PathBuf, mut ter
         })
     };
     let saver = {
-        let (node, ledger_path, relays_path) = (node.clone(), ledger_path.clone(), relays_path.clone());
+        let (node, state_dir) = (node.clone(), state_dir.clone());
         tokio::spawn(async move {
             let mut save = tokio::time::interval(SAVE_INTERVAL);
             save.tick().await;
             loop {
                 save.tick().await;
-                persist(&node, &ledger_path, &relays_path);
+                persist(&node, &state_dir);
             }
         })
     };
@@ -267,7 +268,7 @@ async fn serve(cli: Settings, effective: Settings, config_path: PathBuf, mut ter
 
     pump.abort();
     saver.abort();
-    persist(&node, &ledger_path, &relays_path);
+    persist(&node, &state_dir);
     node.shutdown().await;
     Ok(())
 }
@@ -276,16 +277,20 @@ fn strings(addrs: &[libp2p_rtc::Multiaddr]) -> Vec<String> {
     addrs.iter().map(ToString::to_string).collect()
 }
 
-fn persist(node: &Node, ledger_path: &Path, relays_path: &Path) {
+fn persist(node: &Node, state_dir: &Path) {
     let save = |path: &Path, json: serde_json::Result<Vec<u8>>| {
         if let Err(e) = json.map_err(|e| e.to_string()).and_then(|j| settings::write_atomically(path, &j).map_err(|e| e.to_string())) {
             tracing::error!(path = %path.display(), error = %e, "saving state failed");
         }
     };
-    save(ledger_path, serde_json::to_vec(&node.ledger()));
+    save(&state_dir.join("ledger.json"), serde_json::to_vec(&node.ledger()));
     let book = node.relay_book();
     if !book.relays.is_empty() {
-        save(relays_path, serde_json::to_vec_pretty(&book));
+        save(&state_dir.join("relays.json"), serde_json::to_vec_pretty(&book));
+    }
+    let peers = node.peer_book();
+    if !peers.peers.is_empty() {
+        save(&state_dir.join("peers.json"), serde_json::to_vec_pretty(&peers));
     }
 }
 

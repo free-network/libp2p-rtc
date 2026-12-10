@@ -10,7 +10,7 @@ use futures::StreamExt;
 use libp2p::core::ConnectedPoint;
 use libp2p::multiaddr::Protocol;
 use libp2p::swarm::behaviour::toggle::Toggle;
-use libp2p::swarm::dial_opts::DialOpts;
+use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{ConnectionId, DialError, NetworkBehaviour, SwarmEvent};
 use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport};
 use libp2p::{autonat, core::transport::ListenerId, dcutr, gossipsub, identify, kad, mdns, noise, ping, relay, tcp, upnp, yamux, Swarm};
@@ -22,6 +22,8 @@ mod autorelay;
 mod discovery;
 pub use discovery::decode_hint;
 pub use autorelay::{AutoRelay, KnownRelay, RelayBook, BOOTSTRAP_RELAYS};
+mod mesh;
+pub use mesh::{KnownPeer, PeerBook};
 mod channel;
 pub use channel::{
     Channel, ChannelReader, ChannelState, ChannelWriter, CloseReason, IncomingChannels, IncomingStreams, RawStream,
@@ -125,6 +127,9 @@ pub struct Config {
     pub upnp: bool,
     /// Find and connect to peers on the local network (mDNS).
     pub mdns: bool,
+    /// Peers to stay directly connected to, relays included, so the network holds together
+    /// without them (see `mesh`). 0 only connects when asked.
+    pub mesh_peers: usize,
     pub idle_timeout: Duration,
     /// Resolve `/dns*` multiaddrs with the system resolver. Off for IP-only setups without one.
     pub dns: bool,
@@ -132,6 +137,9 @@ pub struct Config {
     pub hole_punching: bool,
     /// Credit balances from a previous run (see [`Node::ledger`]); persist it to keep them.
     pub ledger: Ledger,
+    /// Peers from a previous run (see [`Node::peer_book`]); persist it to find the network again
+    /// even when the bootstrap relays are down.
+    pub peers: PeerBook,
     /// `Some` lets the node pick relays, reserve on them while it isn't publicly reachable, and
     /// pay them with proof-of-work, instead of the app calling `reserve` and `buy_credit`.
     pub auto_relay: Option<AutoRelay>,
@@ -157,10 +165,12 @@ impl Config {
             relay_only_when_reachable: true,
             upnp: true,
             mdns: true,
+            mesh_peers: mesh::TARGET,
             idle_timeout: Duration::from_secs(60),
             dns: true,
             hole_punching: true,
             ledger: Ledger::default(),
+            peers: PeerBook::default(),
             auto_relay: None,
             #[cfg(feature = "tor")]
             onion: None,
@@ -356,6 +366,7 @@ pub struct Node {
     resumable: Shared<channel::Resumable>,
     relay_book: Shared<RelayBook>,
     relaying: Arc<AtomicBool>,
+    peer_book: Shared<PeerBook>,
 }
 
 /// A [`Node`] that doesn't keep the node running, for background tasks.
@@ -370,6 +381,7 @@ struct WeakNode {
     resumable: Shared<channel::Resumable>,
     relay_book: Shared<RelayBook>,
     relaying: Arc<AtomicBool>,
+    peer_book: Shared<PeerBook>,
 }
 
 impl WeakNode {
@@ -384,6 +396,7 @@ impl WeakNode {
             resumable: self.resumable.clone(),
             relay_book: self.relay_book.clone(),
             relaying: self.relaying.clone(),
+            peer_book: self.peer_book.clone(),
         })
     }
 }
@@ -450,10 +463,12 @@ impl Node {
         let resumable: Shared<channel::Resumable> = Arc::default();
         let closed = lock(&resumable).closed.clone();
         let relay = config.relay.clone().map(|limits| (limits, config.relay_only_when_reachable));
+        let peer_book: Shared<PeerBook> = Arc::new(Mutex::new(config.peers));
         let mut event_loop = EventLoop::new(swarm, command_rx, events, metering, relay, closed);
+        (event_loop.peer_book, event_loop.mesh_peers) = (peer_book.clone(), config.mesh_peers);
         event_loop.update_relaying();
         tokio::spawn(event_loop.run());
-        let node = Node { peer_id, commands, streams, ledger, meter, protocols: Arc::default(), resumable, relay_book: Arc::default(), relaying };
+        let node = Node { peer_id, commands, streams, ledger, meter, protocols: Arc::default(), resumable, relay_book: Arc::default(), relaying, peer_book };
         let event_rx = match config.auto_relay {
             Some(auto_relay) => {
                 let (app, app_rx) = mpsc::unbounded_channel();
@@ -478,6 +493,7 @@ impl Node {
             resumable: self.resumable.clone(),
             relay_book: self.relay_book.clone(),
             relaying: self.relaying.clone(),
+            peer_book: self.peer_book.clone(),
         }
     }
 
@@ -609,6 +625,11 @@ impl Node {
 
     pub fn ledger(&self) -> Ledger {
         lock(&self.ledger).clone()
+    }
+
+    /// Peers we've been connected to, to persist and pass back in [`Config::peers`] next run.
+    pub fn peer_book(&self) -> PeerBook {
+        lock(&self.peer_book).clone()
     }
 
     /// Buys about `bytes` of credit from `relay` with proof-of-work (SHA-256 with leading zero
@@ -945,6 +966,11 @@ struct EventLoop {
     relay: Option<(RelayLimits, bool)>,
     /// Peers on the local network (mDNS) and their addresses there.
     lan: HashMap<PeerId, Vec<Multiaddr>>,
+    /// Mesh dials in flight, and peers not to dial for the mesh again until then (see `mesh`).
+    mesh_dialing: HashMap<PeerId, tokio::time::Instant>,
+    mesh_backoff: HashMap<PeerId, tokio::time::Instant>,
+    peer_book: Shared<PeerBook>,
+    mesh_peers: usize,
     last_announced: Option<tokio::time::Instant>,
     /// Relays heard on the relay topic, by relay.
     announced: HashMap<PeerId, announce::Announcement>,
@@ -988,6 +1014,10 @@ impl EventLoop {
             reserved: HashSet::new(),
             relay,
             lan: HashMap::new(),
+            mesh_dialing: HashMap::new(),
+            mesh_backoff: HashMap::new(),
+            peer_book: Arc::default(),
+            mesh_peers: 0,
             last_announced: None,
             announced: HashMap::new(),
             peer_records: HashMap::new(),
@@ -1004,6 +1034,7 @@ impl EventLoop {
         let mut receipts = tokio::time::interval(RECEIPT_INTERVAL);
         let mut announcements = tokio::time::interval(announce::INTERVAL);
         let mut records = tokio::time::interval(discovery::CHECK);
+        let mut mesh = tokio::time::interval(mesh::TICK);
         loop {
             tokio::select! {
                 command = self.commands.recv() => match command {
@@ -1027,6 +1058,7 @@ impl EventLoop {
                     self.publish_record();
                     self.greet_newcomers();
                 }
+                _ = mesh.tick() => self.grow_mesh(),
             }
         }
     }
@@ -1138,6 +1170,7 @@ impl EventLoop {
     fn on_swarm_event(&mut self, event: SwarmEvent<BehaviourEvent>) {
         match event {
             SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, num_established, .. } => {
+                self.mesh_dialing.remove(&peer_id);
                 for reply in self.dials.remove(&peer_id).unwrap_or_default() {
                     let _ = reply.send(Ok(()));
                 }
@@ -1178,6 +1211,10 @@ impl EventLoop {
                 }
             }
             SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), error, .. } => {
+                if self.mesh_dialing.remove(&peer).is_some() {
+                    tracing::debug!(%peer, %error, "mesh dial failed");
+                    self.mesh_backoff.insert(peer, tokio::time::Instant::now() + mesh::BACKOFF);
+                }
                 if self.swarm.is_connected(&peer) {
                     return; // e.g. a losing hole-punch attempt; the peer is reachable
                 }
@@ -1229,12 +1266,19 @@ impl EventLoop {
                         }
                     }
                 }
-                Err(e) => self.emit(Event::HolePunchFailed { peer: remote_peer_id, error: e.to_string() }),
+                Err(e) => {
+                    // Only relayed: not worth a mesh slot (or relay capacity) again soon.
+                    self.mesh_backoff.insert(remote_peer_id, tokio::time::Instant::now() + mesh::BACKOFF);
+                    self.emit(Event::HolePunchFailed { peer: remote_peer_id, error: e.to_string() })
+                }
             },
             BehaviourEvent::AutonatClient(autonat::v2::client::Event { tested_addr, result, .. }) => {
                 self.emit(Event::Reachability { addr: tested_addr, reachable: result.is_ok() })
             }
             BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. }) => {
+                if info.protocol_version == IDENTIFY_PROTOCOL {
+                    lock(&self.peer_book).seen(peer_id, info.listen_addrs.clone());
+                }
                 // DHT servers advertise the protocol; they go in our routing table.
                 if info.protocols.contains(&discovery::KAD_PROTOCOL)
                     && let Some(kad) = self.swarm.behaviour_mut().kad.as_mut()
@@ -1293,6 +1337,7 @@ impl EventLoop {
                         addrs.push(addr);
                     }
                 }
+                self.grow_mesh();
             }
             BehaviourEvent::Mdns(mdns::Event::Expired(gone)) => {
                 for (peer, addr) in gone {
@@ -1317,6 +1362,58 @@ impl EventLoop {
 }
 
 impl EventLoop {
+    /// Dials a few more peers while we're directly connected to fewer than `mesh_peers`.
+    fn grow_mesh(&mut self) {
+        let now = tokio::time::Instant::now();
+        self.mesh_backoff.retain(|_, until| *until > now);
+        self.mesh_dialing.retain(|_, since| now.duration_since(*since) < Duration::from_secs(60));
+        let direct: HashSet<PeerId> = self
+            .connections
+            .values()
+            .filter(|c| !matches!(c.kind, ConnectionKind::Relayed { .. }))
+            .map(|c| c.peer)
+            .collect();
+        let budget = self
+            .mesh_peers
+            .saturating_sub(direct.len())
+            .min(mesh::DIALS_AT_ONCE.saturating_sub(self.mesh_dialing.len()));
+        if budget == 0 {
+            return;
+        }
+        let us = *self.swarm.local_peer_id();
+        let skip: HashSet<PeerId> = self
+            .swarm
+            .connected_peers()
+            .chain(self.mesh_dialing.keys())
+            .chain(self.mesh_backoff.keys())
+            .copied()
+            .chain([us])
+            .collect();
+        let candidate = |peer: PeerId, addrs: Vec<Multiaddr>, lan: bool| mesh::Candidate { peer, addrs, lan };
+        let mut candidates: Vec<mesh::Candidate> = Vec::new();
+        candidates.extend(self.lan.iter().map(|(p, a)| candidate(*p, a.clone(), true)));
+        candidates.extend(self.peer_records.iter().filter(|(_, r)| r.fresh()).map(|(p, r)| candidate(*p, r.addrs.clone(), false)));
+        candidates.extend(self.announced.iter().map(|(p, a)| candidate(*p, a.addrs.clone(), false)));
+        candidates.extend(lock(&self.peer_book).peers.iter().map(|(p, k)| candidate(*p, k.addrs.clone(), false)));
+        if let Some(kad) = self.swarm.behaviour_mut().kad.as_mut() {
+            for bucket in kad.kbuckets() {
+                for entry in bucket.iter() {
+                    candidates.push(candidate(*entry.node.key.preimage(), entry.node.value.iter().cloned().collect(), false));
+                }
+            }
+        }
+        for (peer, addrs) in mesh::pick(candidates, |p| skip.contains(p), budget, random_u64()) {
+            let opts = DialOpts::peer_id(peer).addresses(addrs).condition(PeerCondition::DisconnectedAndNotDialing).build();
+            match self.swarm.dial(opts) {
+                Ok(()) => {
+                    tracing::debug!(%peer, "dialling for the mesh");
+                    self.mesh_dialing.insert(peer, now);
+                }
+                Err(e) => tracing::debug!(%peer, error = %e, "not dialling for the mesh"),
+            }
+        }
+    }
+
     /// Relays (or stops) as our reachability allows: see [`Config::relay_only_when_reachable`].
     fn update_relaying(&mut self) {
         let Some((_, only_when_reachable)) = &self.relay else { return };
@@ -1490,7 +1587,10 @@ impl EventLoop {
         match discovery::verify(bytes) {
             Ok((peer, record)) if peer != *self.swarm.local_peer_id() && record.fresh() => {
                 if self.peer_records.get(&peer).is_none_or(|known| known.seq < record.seq) {
-                    self.peer_records.insert(peer, record);
+                    let new = self.peer_records.insert(peer, record).is_none();
+                    if new {
+                        self.grow_mesh();
+                    }
                 }
             }
             Ok(_) => {}
@@ -1597,7 +1697,7 @@ mod tests {
     async fn start_installs_a_crypto_provider_when_the_app_links_two() {
         // This test binary links both rustls providers (ring via dev-dependencies), like spore.
         let mut config = Config::new(Keypair::generate_ed25519());
-        (config.dns, config.upnp, config.mdns) = (false, false, false);
+        (config.dns, config.upnp, config.mdns, config.mesh_peers) = (false, false, false, 0);
         config.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
         let _node = Node::start(config).await.unwrap();
         assert!(rustls::crypto::CryptoProvider::get_default().is_some());

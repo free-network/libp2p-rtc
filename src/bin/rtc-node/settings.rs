@@ -87,6 +87,12 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mdns: Option<bool>,
 
+    /// Peers to stay directly connected to, relays included, so the network holds together
+    /// without them; 0 connects only when asked [default: 6].
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_peers: Option<usize>,
+
     /// Pick relays and reserve on them while not publicly reachable [default: true].
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -297,6 +303,9 @@ impl Settings {
         config.relay_only_when_reachable = self.is_relay.is_none();
         config.upnp = self.upnp.unwrap_or(true);
         config.mdns = self.mdns.unwrap_or(true);
+        if let Some(n) = self.mesh_peers {
+            config.mesh_peers = n;
+        }
         if self.auto_relay.unwrap_or(true) {
             config.auto_relay = Some(AutoRelay {
                 bootstrap: match &self.bootstrap {

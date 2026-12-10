@@ -14,8 +14,8 @@ const MIB: u64 = 1024 * 1024;
 fn config() -> Config {
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
     let mut config = Config::new(Keypair::generate_ed25519());
-    // No router port mappings, LAN discovery or relaying unless a test asks for them.
-    (config.upnp, config.mdns, config.relay) = (false, false, None);
+    // No router port mappings, LAN discovery, mesh or relaying unless a test asks for them.
+    (config.upnp, config.mdns, config.mesh_peers, config.relay) = (false, false, 0, None);
     config.dns = false;
     config.hole_punching = false; // on loopback DCUtR always wins, and we want to stay relayed
     config.listen = vec!["/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()];

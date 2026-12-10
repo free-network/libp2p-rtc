@@ -264,7 +264,8 @@ lists them all:
 
 - **Access:** `ws-listen`, `token`, `admin-token`, `allow-origin`.
 - **Network:** `port`, `listen`, `external-ip`, `external-addr`, `dns`, `hole-punching`,
-  `idle-timeout-secs`, `upnp` (router port mappings), `mdns` (peers on the local network).
+  `idle-timeout-secs`, `upnp` (router port mappings), `mdns` (peers on the local network),
+  `mesh-peers` (peers to stay connected to, default 6).
 - **Relay use:** `auto-relay`, `reservations`, `bootstrap`.
 - **Relaying for others:** `is-relay` (unset: while a public IPv4 address is confirmed; `true`:
   always; `false`: never) plus its limits (`max-circuit-bytes`, `max-circuit-secs`,
@@ -280,6 +281,7 @@ lists them all:
 | `identity.key` | protobuf-encoded libp2p keypair |
 | `ledger.json` | credit balances (`Ledger`), saved on change and on shutdown |
 | `relays.json` | known relays: addrs, limits, last seen, last reachable, recent failures |
+| `peers.json` | the last 64 peers we were connected to and their addresses (`PeerBook`), to rejoin through |
 | `addrs` | with public addresses: dialable addresses, one per line (for relay operators) |
 | `tor/` | Arti state, with `--features tor` |
 

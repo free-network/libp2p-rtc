@@ -10,8 +10,8 @@ const T: Duration = Duration::from_secs(20);
 fn config() -> Config {
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
     let mut config = Config::new(Keypair::generate_ed25519());
-    // No router port mappings, LAN discovery or relaying unless a test asks for them.
-    (config.upnp, config.mdns, config.relay) = (false, false, None);
+    // No router port mappings, LAN discovery, mesh or relaying unless a test asks for them.
+    (config.upnp, config.mdns, config.mesh_peers, config.relay) = (false, false, 0, None);
     config.dns = false;
     config.hole_punching = false;
     config.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
@@ -32,7 +32,7 @@ async fn peers_are_found_by_id_through_the_dht() {
     let server_addr: Multiaddr = server.listen_addrs().await.unwrap().remove(0);
     server.add_external_addr(server_addr.iter().take(2).collect()).await.unwrap();
 
-    // B publishes its record through the server. Floodsub doesn't keep messages, so A, joining
+    // B publishes its record through the server. Gossipsub doesn't keep messages, so A, joining
     // later, can only learn B's addresses from the DHT.
     let (b, _b_events) = Node::start(config()).await.unwrap();
     let _b_in = b.accept("/test/found/1").unwrap();
@@ -82,4 +82,41 @@ async fn hints_connect_peers_that_know_nothing_else() {
     assert!(connected(&a, b.peer_id()).await);
     // Connected already: no hint needed.
     a.connect(b.peer_id(), None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_mesh_with_peers_they_hear_of_and_remember_them() {
+    let mut relay_config = config();
+    relay_config.relay = Some(RelayLimits::default());
+    relay_config.relay_only_when_reachable = false;
+    let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
+    let relay_addr: Multiaddr = relay.listen_addrs().await.unwrap().remove(0);
+    relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
+
+    // A is reachable through the relay; B only knows the relay. Neither app asks for the other.
+    let mut a_config = config();
+    a_config.mesh_peers = 6;
+    let (a, _a_events) = Node::start(a_config).await.unwrap();
+    timeout(T, a.reserve(relay_addr.clone())).await.unwrap().unwrap();
+    let mut b_config = config();
+    b_config.mesh_peers = 6;
+    let (b, _b_events) = Node::start(b_config).await.unwrap();
+    b.dial(relay.peer_id(), vec![relay_addr]).await.unwrap();
+
+    timeout(T, async {
+        while !connected(&b, a.peer_id()).await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("B never meshed with A");
+    // Both remember each other (and the relay) for next time.
+    timeout(T, async {
+        while !b.peer_book().peers.contains_key(&a.peer_id()) || !a.peer_book().peers.contains_key(&b.peer_id()) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("peer books");
+    assert!(b.peer_book().peers.contains_key(&relay.peer_id()));
 }
