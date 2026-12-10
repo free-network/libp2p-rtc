@@ -19,6 +19,8 @@
         "aarch64-linux"
       ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      # The nodetrust git dependency (Cargo.lock), fetched for both Rust builds.
+      nodetrustHash = "sha256-APjmtZGPLlr7sVERFaXWi0ORdI9BV8sSFnJo7XJQxmQ=";
     in
     {
       packages = forAll (
@@ -40,7 +42,10 @@
                   ./web/src
                 ];
               };
-              cargoLock.lockFile = ./Cargo.lock;
+              cargoLock = {
+                lockFile = ./Cargo.lock;
+                outputHashes."nodetrust-0.2.0" = nodetrustHash;
+              };
               # Features must go in here: buildRustPackage turns them into other attributes,
               # so overrideAttrs { buildFeatures = …; } has no effect.
               buildFeatures = features;
@@ -91,7 +96,10 @@
                   ./web/README.md
                 ];
               };
-              cargoLock.lockFile = ./Cargo.lock;
+              cargoLock = {
+                lockFile = ./Cargo.lock;
+                outputHashes."nodetrust-0.2.0" = nodetrustHash;
+              };
               # Pinned by web/Cargo.toml (libp2p-swarm pins wasm-bindgen).
               nativeBuildInputs = [
                 pkgs.wasm-bindgen-cli_0_2_108

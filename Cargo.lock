@@ -4087,6 +4087,7 @@ dependencies = [
 [[package]]
 name = "nodetrust"
 version = "0.2.0"
+source = "git+https://github.com/mkg20001/rust-libp2p-nodetrust?rev=f19a9fe#f19a9fec5d8fcdca20d91399dfbdc5ba762165c6"
 dependencies = [
  "anyhow",
  "arc-swap",
