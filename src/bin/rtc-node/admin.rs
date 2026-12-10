@@ -1,7 +1,7 @@
 //! Admin API, next to the WebSocket: show the config and node, change the config file.
 //!
 //!   GET   /admin         config (file, flags, effective), status, credit balances, addresses,
-//!                        hint, sessions
+//!                        hint, sessions, open channels
 //!   GET   /admin/graph   a live connection graph of the above (`?token=` for --admin-token)
 //!   GET   /              the admin web UI (ui/index.html), built on these endpoints
 //!   PATCH /admin/config  JSON object of settings to change; `null` removes a key. Written to the
@@ -72,6 +72,7 @@ pub async fn show(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<So
         "addrs": app.node.addresses().await.map(|a| a.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap_or_default(),
         "hint": *app.hint.borrow(),
         "sessions": app.sessions.load(Ordering::Relaxed),
+        "channels": crate::session::OPEN_CHANNELS.load(Ordering::Relaxed),
     }))
     .into_response()
 }

@@ -24,7 +24,8 @@ DHT), picks relays and keeps channels running. `--is-relay` makes it a public re
 Every push to `trunk` publishes static binaries for Linux, macOS and Windows as the
 [`nightly`](https://github.com/free-network/libp2p-rtc/releases/tag/nightly) release. Those
 binaries update themselves: hourly, they compare their own SHA-256 with the one in the release's
-`SHA256SUMS`, and when it differs they download the new binary, swap it in and restart
+`SHA256SUMS`, and when it differs they download the new binary, swap it in and restart once no
+channel is open (after a day at the latest)
 (`--auto-update false` turns this off; `rtc-node update` updates once). Builds from source never
 update themselves. The NixOS module seeds the nightly into its state dir and lets it update itself.
 

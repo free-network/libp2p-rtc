@@ -168,6 +168,7 @@ async fn apps_talk_through_two_nodes_and_admin_turns_on_relaying() {
     assert_eq!((&incoming["peer"], incoming["protocol"].as_str()), (&a_hello["peerId"], Some(ECHO)));
     let ch_b = incoming["ch"].as_u64().unwrap();
 
+    assert_eq!(http(a.ws, "GET", "/admin", None).await.1["channels"], 1, "auto-update waits for this");
     wa.send(ch_a, b"ping").await;
     assert_eq!(wb.data(ch_b).await, b"ping");
     wb.send(ch_b, b"pong").await;
@@ -182,6 +183,7 @@ async fn apps_talk_through_two_nodes_and_admin_turns_on_relaying() {
     assert_eq!(wa.event("closed", Some(ch_a)).await["error"], Value::Null);
     assert_eq!(wb.event("closed", Some(ch_b)).await["error"], Value::Null);
 
+    assert_eq!(http(a.ws, "GET", "/admin", None).await.1["channels"], 0);
     let status = wa.request(json!({ "op": "status" })).await;
     assert!(status["connections"].as_array().unwrap().iter().any(|c| c["peer"] == b_hello["peerId"]));
 

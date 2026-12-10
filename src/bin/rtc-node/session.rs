@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
@@ -87,6 +88,26 @@ struct ChanEntry {
     reader: AbortHandle,
     /// Raw streams: whether reading and writing are done.
     raw: Option<(bool, bool)>,
+    _open: OpenChannel,
+}
+
+/// Channels open across all sessions; auto-update restarts only when there are none.
+pub static OPEN_CHANNELS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts its channel in [`OPEN_CHANNELS`] while it lives.
+struct OpenChannel;
+
+impl OpenChannel {
+    fn new() -> Self {
+        OPEN_CHANNELS.fetch_add(1, Ordering::Relaxed);
+        OpenChannel
+    }
+}
+
+impl Drop for OpenChannel {
+    fn drop(&mut self) {
+        OPEN_CHANNELS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 struct Session {
@@ -390,7 +411,7 @@ impl Session {
                 (tokio::spawn(read_raw(ch, read, out, ctl)).abort_handle(), Some((false, false)))
             }
         };
-        self.channels.insert(ch, ChanEntry { tx, credit: WINDOW, reader, raw });
+        self.channels.insert(ch, ChanEntry { tx, credit: WINDOW, reader, raw, _open: OpenChannel::new() });
         self.send_json(json!({ "ev": "credit", "ch": ch, "messages": WINDOW })).await;
     }
 

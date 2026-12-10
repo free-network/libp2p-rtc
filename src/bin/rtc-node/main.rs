@@ -118,8 +118,25 @@ async fn run(cli: Settings) -> Result<(), Fail> {
     }
 }
 
-/// Checks for a new nightly hourly. Once it has replaced our binary, stops the node, which `run`
-/// then starts again from the new binary.
+/// Until no channel is open, so a restart drops no call; at most [`update::RESTART_WITHIN`].
+async fn wait_for_idle() {
+    let open = || session::OPEN_CHANNELS.load(std::sync::atomic::Ordering::Relaxed);
+    if open() == 0 {
+        return;
+    }
+    tracing::info!(channels = open(), "auto-update: restarting once no channel is open");
+    let idle = async {
+        while open() > 0 {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    };
+    if tokio::time::timeout(update::RESTART_WITHIN, idle).await.is_err() {
+        tracing::info!(channels = open(), "auto-update: still busy after a day, restarting anyway");
+    }
+}
+
+/// Checks for a new nightly hourly. Once it has replaced our binary and no channel is open, stops
+/// the node, which `run` then starts again from the new binary.
 fn spawn_auto_update(exe: PathBuf, updated: watch::Sender<bool>, terminate: watch::Sender<bool>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if update::ASSET.is_none() {
@@ -133,6 +150,7 @@ fn spawn_auto_update(exe: PathBuf, updated: watch::Sender<bool>, terminate: watc
                 Ok(false) => tracing::debug!("auto-update: already the nightly release"),
                 Ok(true) => {
                     tracing::info!("auto-update: replaced the binary with the nightly release");
+                    wait_for_idle().await;
                     updated.send_replace(true);
                     terminate.send_replace(true);
                     return;

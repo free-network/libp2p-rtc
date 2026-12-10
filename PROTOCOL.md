@@ -239,7 +239,7 @@ that, the node's own pages count as same-origin, but only when loaded from an IP
 
 - `GET /admin` returns the config path, the config file's settings, the flags, the effective
   settings, `status`, credit `balances` per peer, the bootstrap relays, addresses, the hint, and
-  the session count.
+  the counts of sessions and open channels (`channels`).
 - `GET /` is the admin web UI: an overview, the connection graph, peers, known relays,
   addresses and the hint, a relaying switch, and a form for every setting. It's plain HTML and
   JavaScript (`src/bin/rtc-node/ui/`) on top of the endpoints here. It asks for the admin token

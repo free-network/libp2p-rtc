@@ -12,6 +12,8 @@ use crate::Fail;
 
 const RELEASE: &str = "https://github.com/free-network/libp2p-rtc/releases/download/nightly";
 pub const CHECK_EVERY: Duration = Duration::from_secs(3600);
+/// A staged update waits for open channels to close, but restarts after this regardless.
+pub const RESTART_WITHIN: Duration = Duration::from_secs(24 * 3600);
 
 /// This build's asset in the release, set by CI. Other builds (cargo, Nix) never update themselves.
 pub const ASSET: Option<&str> = option_env!("RTC_NODE_ASSET");
