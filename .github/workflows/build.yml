@@ -5,16 +5,18 @@ on:
 
 jobs:
   # Cross-compiles rtc-node with cargo-zigbuild from the flake's `cross` dev shell
-  # (Rust with all four targets, zig, macOS SDK as SDKROOT).
+  # (Rust with all four targets, zig, macOS SDK as SDKROOT). Linux builds are static (musl), so
+  # they run anywhere, NixOS included. RTC_NODE_ASSET names the build's release asset, which it
+  # updates itself from (src/bin/rtc-node/update.rs).
   zigbuild:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-musl
             name: rtc-node-linux-x86_64
-          - target: aarch64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-musl
             name: rtc-node-linux-aarch64
           - target: aarch64-apple-darwin
             name: rtc-node-macos-aarch64
@@ -43,6 +45,8 @@ jobs:
           restore-keys: zigbuild-${{ matrix.target }}-
 
       - name: Build
+        env:
+          RTC_NODE_ASSET: ${{ matrix.name }}
         run: |
           nix develop .#cross -c cargo zigbuild --locked --release --features tor --bin rtc-node --target ${{ matrix.target }}
           bin=target/${{ matrix.target }}/release/rtc-node
@@ -87,4 +91,5 @@ jobs:
           gh release view nightly >/dev/null 2>&1 \
             || gh release create nightly --prerelease --title Nightly --notes "$notes"
           gh release edit nightly --prerelease --notes "$notes"
+          (cd dist && sha256sum rtc-node-* > SHA256SUMS)
           gh release upload nightly dist/* --clobber

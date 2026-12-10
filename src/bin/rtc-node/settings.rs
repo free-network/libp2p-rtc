@@ -20,6 +20,9 @@ use crate::Fail;
 #[command(name = "rtc-node", version)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Settings {
+    #[command(subcommand)]
+    #[serde(skip)]
+    pub command: Option<Command>,
     /// Config file (JSON, keys as the flags' names) [default: <state-dir>/config.json].
     #[arg(long)]
     #[serde(skip)]
@@ -88,6 +91,12 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bootstrap: Option<Vec<Multiaddr>>,
 
+    /// Replace this binary with the nightly release hourly when it differs, then restart
+    /// [default: true]. Only release builds do.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<bool>,
+
     /// Relay for other peers, metered, and answer AutoNAT probes [default: false].
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -145,6 +154,12 @@ pub struct Settings {
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tor_config: Option<PathBuf>,
+}
+
+#[derive(clap::Subcommand, Debug, Clone, PartialEq)]
+pub enum Command {
+    /// Replace this binary with the nightly release if it differs, and exit.
+    Update,
 }
 
 /// As JSON with only the keys that are set.

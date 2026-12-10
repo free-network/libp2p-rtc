@@ -65,15 +65,9 @@
         }
       );
 
-      # services.libp2p-rtc-relay (nix/relay-module.nix), defaulting to this flake's package.
-      nixosModules.relay =
-        { lib, pkgs, ... }:
-        {
-          imports = [ ./nix/relay-module.nix ];
-          services.libp2p-rtc-relay.package =
-            lib.mkDefault
-              self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-        };
+      # services.libp2p-rtc-relay (nix/relay-module.nix): the self-updating nightly build by
+      # default, or this flake's package with `package = libp2p-rtc.packages.<system>.default`.
+      nixosModules.relay = ./nix/relay-module.nix;
 
       checks = forAll (pkgs: {
         vm = import ./nix/vm-test.nix {
@@ -105,8 +99,8 @@
           packages = [
             ((rust-overlay.lib.mkRustBin { } pkgs).stable.latest.minimal.override {
               targets = [
-                "x86_64-unknown-linux-gnu"
-                "aarch64-unknown-linux-gnu"
+                "x86_64-unknown-linux-musl"
+                "aarch64-unknown-linux-musl"
                 "aarch64-apple-darwin"
                 "x86_64-pc-windows-gnu"
               ];

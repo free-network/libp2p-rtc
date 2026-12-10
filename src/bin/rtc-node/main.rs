@@ -10,6 +10,7 @@
 mod admin;
 mod session;
 mod settings;
+mod update;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -62,7 +63,11 @@ async fn main() -> ExitCode {
         )
         .init();
     let cli = Settings::parse();
-    match run(cli).await {
+    let result = match cli.command {
+        Some(settings::Command::Update) => update_now().await,
+        None => run(cli).await,
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("rtc-node: {e}");
@@ -71,23 +76,71 @@ async fn main() -> ExitCode {
     }
 }
 
+async fn update_now() -> Result<(), Fail> {
+    if update::update(&std::env::current_exe()?).await? {
+        println!("updated to the nightly release");
+    } else {
+        println!("already the nightly release");
+    }
+    Ok(())
+}
+
 async fn run(cli: Settings) -> Result<(), Fail> {
+    // Before any update: once replaced, Linux reports the running binary as "… (deleted)".
+    let exe = std::env::current_exe()?;
     let (terminate_tx, terminate) = watch::channel(false);
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        let _ = terminate_tx.send(true);
-    });
+    let (updated_tx, mut updated) = watch::channel(false);
+    {
+        let terminate_tx = terminate_tx.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            let _ = terminate_tx.send(true);
+        });
+    }
+    let mut auto_update = None;
     loop {
         let config_path = settings::config_path(&cli);
         let file = settings::load_file(&config_path)?;
         let effective = settings::merge(&file, &cli);
+        if auto_update.is_none() && effective.auto_update.unwrap_or(true) {
+            auto_update = Some(spawn_auto_update(exe.clone(), updated_tx.clone(), terminate_tx.clone()));
+        }
         serve(cli.clone(), effective, config_path, terminate.clone()).await?;
+        if *updated.borrow_and_update() {
+            tracing::info!("restarting the new binary");
+            return Err(update::restart(&exe));
+        }
         if *terminate.borrow() {
             tracing::info!("stopped");
             return Ok(());
         }
         tracing::info!("restarting with the new config");
     }
+}
+
+/// Checks for a new nightly hourly. Once it has replaced our binary, stops the node, which `run`
+/// then starts again from the new binary.
+fn spawn_auto_update(exe: PathBuf, updated: watch::Sender<bool>, terminate: watch::Sender<bool>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if update::ASSET.is_none() {
+            tracing::debug!("not a release build: auto-update off");
+            return;
+        }
+        let mut check = tokio::time::interval(update::CHECK_EVERY);
+        loop {
+            check.tick().await;
+            match update::update(&exe).await {
+                Ok(false) => tracing::debug!("auto-update: already the nightly release"),
+                Ok(true) => {
+                    tracing::info!("auto-update: replaced the binary with the nightly release");
+                    updated.send_replace(true);
+                    terminate.send_replace(true);
+                    return;
+                }
+                Err(e) => tracing::warn!(error = %e, "auto-update failed"),
+            }
+        }
+    })
 }
 
 /// Runs one node until shutdown or an admin restart.

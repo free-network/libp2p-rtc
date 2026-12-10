@@ -16,8 +16,10 @@ futures = "0.3"
 getrandom = "0.4"
 libp2p = { version = "0.57", features = ["tokio", "tcp", "quic", "noise", "yamux", "identify", "autonat", "relay", "dcutr", "ping", "macros", "dns", "request-response", "cbor", "serde", "floodsub", "kad"] }
 libp2p-stream = "0.5.0-alpha"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 safelog = { version = "0.10", optional = true }
+self-replace = { version = "1.5.1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -39,7 +41,7 @@ tokio-tungstenite = "0.29"
 [features]
 default = ["node"]
 # The rtc-node binary (WebSocket server, CLI). Libraries embedding libp2p-rtc can turn it off.
-node = ["dep:axum", "dep:clap", "dep:dirs"]
+node = ["dep:axum", "dep:clap", "dep:dirs", "dep:reqwest", "dep:self-replace"]
 # Tor fallback transport (Arti) and onion-only privacy mode. See DESIGN.md.
 tor = ["dep:arti-client", "dep:tor-hsservice", "dep:tor-cell", "dep:tor-proto", "dep:tor-rtcompat", "dep:tor-config", "dep:safelog"]
 

@@ -1,6 +1,11 @@
 # services.libp2p-rtc-relay: a public libp2p-rtc relay (`rtc-node --is-relay`, src/bin/rtc-node).
 # Clients add one of the addresses in /var/lib/libp2p-rtc-relay/addrs to their relay settings.
 # Its WebSocket and admin API listen on `wsListen` (loopback): `curl localhost:7700/admin`.
+#
+# By default the binary isn't built by Nix: the first start seeds the nightly release's static
+# build into the state dir (checked against the release's SHA256SUMS), and from then on rtc-node
+# replaces it with each new nightly and restarts itself. Set `package` to run a Nix build instead
+# (it never updates itself).
 {
   config,
   lib,
@@ -10,6 +15,27 @@
 let
   cfg = config.services.libp2p-rtc-relay;
   stateDir = "/var/lib/libp2p-rtc-relay";
+  release = "https://github.com/free-network/libp2p-rtc/releases/download/nightly";
+  asset =
+    {
+      x86_64-linux = "rtc-node-linux-x86_64";
+      aarch64-linux = "rtc-node-linux-aarch64";
+    }
+    .${pkgs.stdenv.hostPlatform.system}
+      or (throw "services.libp2p-rtc-relay: no nightly build for ${pkgs.stdenv.hostPlatform.system}; set `package`");
+  seeded = "${stateDir}/bin/rtc-node";
+  seed = pkgs.writeShellScript "libp2p-rtc-relay-seed" ''
+    set -euo pipefail
+    [ -x ${seeded} ] && exit 0
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    cd "$tmp"
+    curl -fsSL --retry 5 -o ${asset} ${release}/${asset}
+    curl -fsSL --retry 5 -o SHA256SUMS ${release}/SHA256SUMS
+    grep " ${asset}$" SHA256SUMS | sha256sum -c -
+    install -D -m 0755 ${asset} ${seeded}
+  '';
+  rtcNode = if cfg.package == null then seeded else lib.getExe' cfg.package "rtc-node";
   optionalFlag =
     name: value:
     lib.optionals (value != null) [
@@ -21,8 +47,9 @@ in
   options.services.libp2p-rtc-relay = {
     enable = lib.mkEnableOption "a public libp2p-rtc relay";
     package = lib.mkOption {
-      type = lib.types.package;
-      description = "libp2p-rtc package providing `rtc-node`.";
+      type = lib.types.nullOr lib.types.package;
+      default = null;
+      description = "libp2p-rtc package providing `rtc-node`; null runs the self-updating nightly build.";
     };
     externalAddress = lib.mkOption {
       type = lib.types.str;
@@ -93,10 +120,16 @@ in
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
       environment.RUST_LOG = cfg.logLevel;
+      path = lib.optionals (cfg.package == null) [
+        pkgs.coreutils
+        pkgs.curl
+        pkgs.gnugrep
+      ];
       serviceConfig = {
+        ExecStartPre = lib.mkIf (cfg.package == null) "${seed}";
         ExecStart = lib.escapeShellArgs (
           [
-            (lib.getExe' cfg.package "rtc-node")
+            rtcNode
             "--is-relay"
             "--dns"
             "false" # a relay never dials by name
