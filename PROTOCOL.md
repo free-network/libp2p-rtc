@@ -226,6 +226,13 @@ the DHT routing table). If that fails, it takes the cached flooded record or loo
 the DHT, and dials what it finds. Relay circuits are dialled first, then public, private and
 loopback addresses; DCUtR upgrades a relayed connection to a direct one.
 
+**Peer exchange**, `/libp2p-rtc/pex/1`, is a libp2p request-response protocol with CBOR bodies.
+The request is `null`. The answer is up to 16 `[peer id, [address, ...]]` pairs from the
+responder's peer book: the most recently seen peers, without the asker, on circuit, public and DNS
+addresses only. The pairs aren't signed. Dials authenticate the peer id, so a wrong address only
+fails. Nodes looking for mesh peers ask once per connection and keep at most 8 addresses for each
+of 16 peers.
+
 A node's record (flood, DHT) names at most 32 of its addresses, in that order, with IPv4
 and IPv6, QUIC and TCP taking turns within each class: hosts with many IPv6 addresses would
 otherwise exceed Kademlia's 16 KiB messages. DHT servers keep 8 addresses per peer.

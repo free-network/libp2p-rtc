@@ -6,13 +6,15 @@
 //! Candidates come from peers on the local network (mDNS), peer records (flooded or from the DHT),
 //! announced relays, the DHT routing table, and the [`PeerBook`]: peers we were connected to,
 //! which apps persist so a restarted node finds the network even if its bootstrap relays are down.
+//! Peer exchange fills in the rest: on connecting, a node asks the peer for peers from its book
+//! ([`PEX_PROTOCOL`]), so a newcomer knows many peers after its first connection.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use libp2p::multiaddr::Protocol;
-use libp2p::{Multiaddr, PeerId};
+use libp2p::{Multiaddr, PeerId, StreamProtocol};
 
 use crate::discovery;
 
@@ -26,6 +28,14 @@ pub(crate) const BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// The peer book keeps the peers seen most recently, at most this many, with this many addresses.
 pub const REMEMBER: usize = 64;
 const ADDRS_PER_PEER: usize = 8;
+
+/// Asks for peers from the other side's [`PeerBook`]; the answer is a [`Peers`] list. Answers are
+/// hints, not proof: dials are authenticated against the peer id, so a wrong address costs one
+/// failed dial.
+pub(crate) const PEX_PROTOCOL: StreamProtocol = StreamProtocol::new("/libp2p-rtc/pex/1");
+/// Peers per answer.
+pub(crate) const PEX_PEERS: usize = 16;
+pub(crate) type Peers = Vec<(PeerId, Vec<Multiaddr>)>;
 
 /// Peers we were connected to, and where. Persist it ([`crate::Node::peer_book`]) and pass it back
 /// in [`crate::Config::peers`].
@@ -58,6 +68,35 @@ impl PeerBook {
             self.peers.remove(&stalest);
         }
     }
+}
+
+impl PeerBook {
+    /// What we answer `asker`: the peers seen most recently, without it, on addresses that work
+    /// beyond our network (circuits, public and DNS ones).
+    pub(crate) fn share(&self, asker: &PeerId) -> Peers {
+        let mut known: Vec<_> = self.peers.iter().filter(|(p, _)| *p != asker).collect();
+        known.sort_by_key(|(_, k)| std::cmp::Reverse(k.last_seen));
+        known
+            .into_iter()
+            .map(|(p, k)| (*p, k.addrs.iter().filter(|a| discovery::rank(a) <= 1).cloned().collect::<Vec<_>>()))
+            .filter(|(_, addrs)| !addrs.is_empty())
+            .take(PEX_PEERS)
+            .collect()
+    }
+}
+
+/// An answer cut to what we asked for: at most [`PEX_PEERS`] peers other than `us`, with at most
+/// [`ADDRS_PER_PEER`] addresses each.
+pub(crate) fn heard(peers: Peers, us: &PeerId) -> Peers {
+    peers
+        .into_iter()
+        .filter(|(p, addrs)| p != us && !addrs.is_empty())
+        .take(PEX_PEERS)
+        .map(|(p, mut addrs)| {
+            addrs.truncate(ADDRS_PER_PEER);
+            (p, addrs)
+        })
+        .collect()
 }
 
 fn now() -> u64 {
@@ -158,5 +197,23 @@ mod tests {
         }
         assert_eq!(book.peers.len(), REMEMBER);
         assert!(!book.peers.contains_key(&first), "the stalest goes");
+    }
+
+    #[test]
+    fn peer_exchange_shares_recent_peers_on_outside_addresses_and_caps_answers() {
+        let mut book = PeerBook::default();
+        let (asker, lan_only, public) = (PeerId::random(), PeerId::random(), PeerId::random());
+        book.seen(asker, vec![addr("/ip4/203.0.113.1/tcp/1")]);
+        book.seen(lan_only, vec![addr("/ip4/192.168.1.5/tcp/1"), addr("/ip4/127.0.0.1/tcp/1")]);
+        book.seen(public, vec![addr("/ip4/203.0.113.7/tcp/1"), addr("/ip4/10.0.0.1/tcp/1")]);
+        assert_eq!(book.share(&asker), vec![(public, vec![addr("/ip4/203.0.113.7/tcp/1")])]);
+
+        let us = PeerId::random();
+        let many: Peers = (0..40).map(|_| (PeerId::random(), vec![addr("/ip4/203.0.113.8/tcp/1"); 20])).collect();
+        let mut answer = vec![(us, vec![addr("/ip4/203.0.113.9/tcp/1")])];
+        answer.extend(many);
+        let kept = heard(answer, &us);
+        assert_eq!(kept.len(), PEX_PEERS);
+        assert!(kept.iter().all(|(p, a)| *p != us && a.len() == ADDRS_PER_PEER));
     }
 }

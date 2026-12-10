@@ -254,6 +254,8 @@ struct Behaviour {
     ping: ping::Behaviour,
     stream: libp2p_stream::Behaviour,
     metering: request_response::cbor::Behaviour<metering::Request, metering::Response>,
+    /// Peer exchange (see `mesh`).
+    pex: request_response::cbor::Behaviour<(), mesh::Peers>,
     /// Relay announcements and peer records; every node subscribes and forwards. Also speaks
     /// floodsub, which nodes before gossipsub used.
     gossipsub: gossipsub::Behaviour,
@@ -835,6 +837,7 @@ fn behaviour(
             [(METERING_PROTOCOL, ProtocolSupport::Full)],
             request_response::Config::default(),
         ),
+        pex: request_response::cbor::Behaviour::new([(mesh::PEX_PROTOCOL, ProtocolSupport::Full)], request_response::Config::default()),
         gossipsub: {
             let config = gossipsub::ConfigBuilder::default()
                 .support_floodsub()
@@ -971,6 +974,8 @@ struct EventLoop {
     mesh_backoff: HashMap<PeerId, tokio::time::Instant>,
     peer_book: Shared<PeerBook>,
     mesh_peers: usize,
+    /// Peers we heard of through peer exchange, at most `mesh::REMEMBER`.
+    pex: HashMap<PeerId, Vec<Multiaddr>>,
     last_announced: Option<tokio::time::Instant>,
     /// Relays heard on the relay topic, by relay.
     announced: HashMap<PeerId, announce::Announcement>,
@@ -1018,6 +1023,7 @@ impl EventLoop {
             mesh_backoff: HashMap::new(),
             peer_book: Arc::default(),
             mesh_peers: 0,
+            pex: HashMap::new(),
             last_announced: None,
             announced: HashMap::new(),
             peer_records: HashMap::new(),
@@ -1279,6 +1285,10 @@ impl EventLoop {
                 if info.protocol_version == IDENTIFY_PROTOCOL {
                     lock(&self.peer_book).seen(peer_id, info.listen_addrs.clone());
                 }
+                // Once per connection, while we look for mesh peers: ask whom it knows.
+                if self.mesh_peers > 0 && !self.identified.contains(&peer_id) && info.protocols.contains(&mesh::PEX_PROTOCOL) {
+                    self.swarm.behaviour_mut().pex.send_request(&peer_id, ());
+                }
                 // DHT servers advertise the protocol; they go in our routing table.
                 if info.protocols.contains(&discovery::KAD_PROTOCOL)
                     && let Some(kad) = self.swarm.behaviour_mut().kad.as_mut()
@@ -1301,6 +1311,7 @@ impl EventLoop {
                 }
             }
             BehaviourEvent::Metering(event) => self.on_metering_event(event),
+            BehaviourEvent::Pex(event) => self.on_pex_event(event),
             BehaviourEvent::Gossipsub(gossipsub::Event::Message { propagation_source, message, .. }) => {
                 if message.topic == discovery::topic().hash() {
                     self.on_peer_record(&message.data);
@@ -1394,6 +1405,7 @@ impl EventLoop {
         candidates.extend(self.lan.iter().map(|(p, a)| candidate(*p, a.clone(), true)));
         candidates.extend(self.peer_records.iter().filter(|(_, r)| r.fresh()).map(|(p, r)| candidate(*p, r.addrs.clone(), false)));
         candidates.extend(self.announced.iter().map(|(p, a)| candidate(*p, a.addrs.clone(), false)));
+        candidates.extend(self.pex.iter().map(|(p, a)| candidate(*p, a.clone(), false)));
         candidates.extend(lock(&self.peer_book).peers.iter().map(|(p, k)| candidate(*p, k.addrs.clone(), false)));
         if let Some(kad) = self.swarm.behaviour_mut().kad.as_mut() {
             for bucket in kad.kbuckets() {
@@ -1411,6 +1423,30 @@ impl EventLoop {
                 }
                 Err(e) => tracing::debug!(%peer, error = %e, "not dialling for the mesh"),
             }
+        }
+    }
+
+    fn on_pex_event(&mut self, event: request_response::Event<(), mesh::Peers>) {
+        use request_response::{Event as RrEvent, Message};
+        match event {
+            RrEvent::Message { peer, message: Message::Request { channel, .. }, .. } => {
+                let peers = lock(&self.peer_book).share(&peer);
+                let _ = self.swarm.behaviour_mut().pex.send_response(channel, peers);
+            }
+            RrEvent::Message { peer, message: Message::Response { response, .. }, .. } => {
+                let heard = mesh::heard(response, self.swarm.local_peer_id());
+                tracing::debug!(%peer, peers = heard.len(), "peer exchange");
+                self.pex.extend(heard);
+                // ponytail: evicts arbitrary entries; they're only dial candidates.
+                while self.pex.len() > mesh::REMEMBER {
+                    let some = *self.pex.keys().next().expect("not empty");
+                    self.pex.remove(&some);
+                }
+                self.grow_mesh();
+            }
+            RrEvent::OutboundFailure { peer, error, .. } => tracing::debug!(%peer, %error, "peer exchange failed"),
+            RrEvent::InboundFailure { peer, error, .. } => tracing::debug!(%peer, %error, "peer exchange request failed"),
+            RrEvent::ResponseSent { .. } => {}
         }
     }
 
