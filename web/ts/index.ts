@@ -1,0 +1,236 @@
+// libp2p-rtc in the browser: a node in the page, reaching peers over secure websockets and relay
+// circuits. The API is the one apps use with rtc-node (spore's rtcNode.ts), started instead of
+// connected:
+//
+//   const node = await RtcNode.start();
+//   await node.register('/chat/1', (channel) => channel.addEventListener('message', ...));
+//   const channel = await node.open(peerId, '/chat/1', { hint });
+//   await channel.write(bytes);
+
+import init, { generateKey, WasmChannel, WasmNode } from '../pkg/libp2p_rtc_web.js';
+
+const encoder = new TextEncoder();
+
+export class RtcError extends Error {
+  readonly code: string;
+  constructor({ code, message }: { code: string; message: string }) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export interface ChannelError {
+  code: string;
+  message: string;
+}
+
+export interface StartOptions {
+  /** Relays to start from (`/dns4/…/tls/ws/p2p/<id>`); default: the public relay. */
+  bootstrap?: string[];
+  /** Peers to stay connected to besides relays (default 6). */
+  meshPeers?: number;
+  /** Where the identity and known peers are kept: a localStorage key prefix, or `false` for a
+   * new identity every time. Default `"libp2p-rtc"`. */
+  storage?: string | false;
+  /** The identity (libp2p protobuf encoding), instead of the stored one. */
+  key?: Uint8Array;
+  /** Where to load the wasm module from, if not next to this file. */
+  wasm?: string | URL;
+}
+
+const SAVE_EVERY_MS = 30_000;
+let loaded: Promise<unknown> | undefined;
+
+/** A libp2p-rtc node running in this page. Events: `hint` (detail: the new hint), `node`
+ * (detail: a node event, e.g. `{type: 'connected', peer}`), `close`. */
+export class RtcNode extends EventTarget {
+  peerId = '';
+  hint = '';
+  closed = false;
+  private wasm!: WasmNode;
+  private nextId = 1;
+  private storage: string | false = false;
+  private saver?: ReturnType<typeof setInterval>;
+
+  static async start(options: StartOptions = {}): Promise<RtcNode> {
+    loaded ??= init(options.wasm ? { module_or_path: options.wasm } : undefined);
+    await loaded;
+    const node = new RtcNode();
+    node.storage = options.storage ?? 'libp2p-rtc';
+    const key = options.key ?? node.storedKey();
+    const state = node.load('state');
+    node.wasm = await WasmNode.start(key, { bootstrap: options.bootstrap, meshPeers: options.meshPeers, state }, (event: any) =>
+      node.onEvent(event)
+    );
+    node.peerId = node.wasm.peerId;
+    node.hint = await node.wasm.hint();
+    if (node.storage) {
+      node.saver = setInterval(() => node.save(), SAVE_EVERY_MS);
+      addEventListener('pagehide', () => node.save());
+    }
+    return node;
+  }
+
+  /** Accepts channels peers open on `protocol`; `onChannel` gets each one. */
+  async register(protocol: string, onChannel: (channel: RtcChannel) => void): Promise<void> {
+    try {
+      this.wasm.accept(protocol, (wasm: WasmChannel) => onChannel(new RtcChannel(wasm, this.nextId++)));
+    } catch (e) {
+      throw rtcError(e, 'protocol_taken');
+    }
+  }
+
+  /** Opens a channel to `peer` (connecting first; `hint` speeds that up). */
+  async open(peer: string, protocol: string, { hint }: { hint?: string } = {}): Promise<RtcChannel> {
+    try {
+      return new RtcChannel(await this.wasm.open(peer, protocol, hint), this.nextId++);
+    } catch (e) {
+      throw rtcError(e, 'open_failed');
+    }
+  }
+
+  /** Connections (with what each is for), reservations, traffic and known relays. */
+  status<T>(): Promise<T> {
+    return this.wasm.status();
+  }
+
+  /** The connection graph as an SVG document, e.g. for `element.innerHTML`. */
+  graph(): Promise<string> {
+    return this.wasm.graph();
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    clearInterval(this.saver);
+    this.save();
+    this.wasm.shutdown().finally(() => this.dispatchEvent(new CustomEvent('close', { detail: { code: 1000, reason: 'closed' } })));
+  }
+
+  private async onEvent(event: { type: string }) {
+    this.dispatchEvent(new CustomEvent('node', { detail: event }));
+    // Our hint names our relays and public addresses: these change it.
+    if (['reserved', 'externalAddrConfirmed'].includes(event.type) && !this.closed) {
+      const hint = await this.wasm.hint();
+      if (hint !== this.hint) {
+        this.hint = hint;
+        this.dispatchEvent(new CustomEvent('hint', { detail: hint }));
+      }
+    }
+  }
+
+  private storedKey(): Uint8Array {
+    const stored = this.load('key');
+    if (typeof stored === 'string') return Uint8Array.from(atob(stored), (c) => c.charCodeAt(0));
+    const key = generateKey();
+    this.store('key', btoa(String.fromCharCode(...key)));
+    return key;
+  }
+
+  private save() {
+    if (this.storage) this.store('state', this.wasm.state());
+  }
+
+  private load(name: string): any {
+    if (!this.storage) return undefined;
+    const value = localStorage.getItem(`${this.storage}:${name}`);
+    return value === null ? undefined : JSON.parse(value);
+  }
+
+  private store(name: string, value: unknown) {
+    if (this.storage) localStorage.setItem(`${this.storage}:${name}`, JSON.stringify(value));
+  }
+}
+
+/**
+ * One channel. Events: `message` (detail: Uint8Array), `eof`, `stalled`, `resumed`, `credit`,
+ * `closed` (detail: null or {code, message}).
+ */
+export class RtcChannel extends EventTarget {
+  readonly peer: string;
+  readonly protocol: string;
+  closed = false;
+  private writes: Promise<unknown> = Promise.resolve();
+
+  constructor(
+    private readonly wasm: WasmChannel,
+    readonly id: number
+  ) {
+    super();
+    this.peer = wasm.peer;
+    this.protocol = wasm.protocol;
+    this.read();
+    this.watch();
+  }
+
+  /** Messages that can be sent before the peer's app reads some. */
+  get credit(): number {
+    return this.closed ? 0 : this.wasm.credit;
+  }
+
+  /** Sends now if there's credit; `false` if not (the caller drops it: live audio). */
+  send(data: Uint8Array | string): boolean {
+    if (this.closed) return false;
+    try {
+      return this.wasm.trySend(toBytes(data));
+    } catch {
+      return false;
+    }
+  }
+
+  /** Sends in order once credit allows; resolves when the node has taken it. */
+  write(data: Uint8Array | string): Promise<void> {
+    if (this.closed) return Promise.reject(new Error(`channel ${this.id} is closed`));
+    const sent = this.wasm.send(toBytes(data)).then(() => {
+      this.dispatchEvent(new Event('credit'));
+    });
+    this.writes = sent.catch(() => {});
+    return sent;
+  }
+
+  /** Half-close once queued messages are out: we send nothing more. */
+  close(): void {
+    if (this.closed) return;
+    // Errors mean the channel is gone already; its `closed` event says why.
+    this.writes.then(() => this.wasm.close()).catch(() => {});
+  }
+
+  reset(): void {
+    if (this.closed) return;
+    this.wasm.reset();
+  }
+
+  private async read() {
+    try {
+      for (;;) {
+        const message: Uint8Array | undefined = await this.wasm.recv();
+        if (message === undefined) break;
+        this.dispatchEvent(new CustomEvent('message', { detail: message }));
+      }
+      this.dispatchEvent(new Event('eof'));
+    } catch {
+      // The channel failed; `watch` reports why.
+    }
+  }
+
+  private async watch() {
+    while (!this.closed) {
+      const state: string = await this.wasm.stateChanged();
+      if (state === 'stalled') this.dispatchEvent(new Event('stalled'));
+      else if (state === 'open') this.dispatchEvent(new Event('resumed'));
+      else this.finish(state === 'closed' ? null : { code: 'closed', message: state.replace(/^closed: /, '') });
+    }
+  }
+
+  private finish(error: ChannelError | null) {
+    if (this.closed) return;
+    this.closed = true;
+    this.dispatchEvent(new CustomEvent('closed', { detail: error }));
+  }
+}
+
+function rtcError(e: unknown, code: string): RtcError {
+  return new RtcError({ code, message: e instanceof Error ? e.message : String(e) });
+}
+
+const toBytes = (data: Uint8Array | string): Uint8Array => (typeof data === 'string' ? encoder.encode(data) : data);

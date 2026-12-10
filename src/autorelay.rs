@@ -18,8 +18,14 @@ use crate::{lock, Event, Node, RelayLimits, Shared, WeakNode};
 
 /// Relays the node starts from: the free-network public relay (freenet-prod-mkg). Its identity is
 /// persistent, so the address is stable. Kept in every [`RelayBook`] for good.
+#[cfg(not(target_arch = "wasm32"))]
 pub const BOOTSTRAP_RELAYS: &[&str] =
     &["/ip4/65.21.82.174/udp/4001/quic-v1/p2p/12D3KooWSmjaPQihdewZJfqxdDP2GMBmgSZrWw3SVwX2yKdy7USt"];
+/// Browsers reach the same relay over secure websockets, on its nodetrust name and certificate.
+#[cfg(target_arch = "wasm32")]
+pub const BOOTSTRAP_RELAYS: &[&str] = &[
+    "/dns4/ip4-65-21-82-174.nt.libp2p-nodetrust.dev/tcp/4443/tls/ws/p2p/12D3KooWSmjaPQihdewZJfqxdDP2GMBmgSZrWw3SVwX2yKdy7USt",
+];
 
 /// Relays we haven't heard of or reached for this long are forgotten (bootstrap ones never are).
 const FORGET_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);

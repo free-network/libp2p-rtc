@@ -500,6 +500,29 @@ impl ChannelWriter {
         self.outbound.send(Outbound::Data(message.to_vec())).map_err(|_| self.ended())
     }
 
+    /// Like [`ChannelWriter::send`] without waiting: `false`, and nothing queued, while the
+    /// window is full. For live data that's better dropped than late.
+    pub fn try_send(&mut self, message: &[u8]) -> Result<bool> {
+        if message.len() > MAX_MESSAGE {
+            return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "message too large")));
+        }
+        if self.closed {
+            return Err(Error::Channel(CloseReason::Closed));
+        }
+        match self.credit.try_acquire() {
+            Ok(permit) => permit.forget(),
+            Err(tokio::sync::TryAcquireError::NoPermits) => return Ok(false),
+            Err(tokio::sync::TryAcquireError::Closed) => return Err(self.ended()),
+        }
+        self.outbound.send(Outbound::Data(message.to_vec())).map_err(|_| self.ended())?;
+        Ok(true)
+    }
+
+    /// Messages we may send before the peer's app reads some (at most [`WINDOW`]).
+    pub fn credit(&self) -> usize {
+        self.credit.available_permits()
+    }
+
     /// Closes our side once the messages already queued are sent; the peer's `recv` returns `None`.
     pub async fn close(&mut self) -> Result<()> {
         self.closed = true;

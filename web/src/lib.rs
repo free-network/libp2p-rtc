@@ -1,0 +1,265 @@
+//! The wasm side of `@libp2p-rtc/web`: a libp2p-rtc node in the page. `ts/index.ts` wraps it in
+//! the same `RtcNode`/`RtcChannel` API apps use with rtc-node. Every async method returns a
+//! Promise built from cloned handles, since wasm-bindgen can't hold `&self` across an await.
+
+use std::rc::Rc;
+
+use futures::lock::Mutex;
+use js_sys::{Function, Promise, Uint8Array};
+use libp2p_rtc::{AutoRelay, Channel, ChannelReader, ChannelState, ChannelWriter, Config, Keypair, Multiaddr, Node, PeerBook, PeerId, RelayBook};
+use serde::{Deserialize, Serialize};
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::future_to_promise;
+
+#[wasm_bindgen(start)]
+fn init() {
+    console_error_panic_hook::set_once();
+}
+
+/// A new identity, as libp2p's protobuf encoding: keep it (e.g. in IndexedDB) to stay the same peer.
+#[wasm_bindgen(js_name = generateKey)]
+pub fn generate_key() -> Uint8Array {
+    let key = Keypair::generate_ed25519().to_protobuf_encoding().expect("ed25519 keys encode");
+    Uint8Array::from(key.as_slice())
+}
+
+/// What a page passes to `start`, and gets from `state` to pass back next time.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Options {
+    /// Relays to start from (`/…/tls/ws/p2p/<id>`); the default is the public relay.
+    bootstrap: Option<Vec<String>>,
+    /// Peers to stay connected to besides relays.
+    mesh_peers: Option<usize>,
+    /// `state()` from an earlier run: known peers and relays.
+    state: Option<Saved>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Saved {
+    peers: PeerBook,
+    relays: RelayBook,
+}
+
+fn js_err(e: impl std::fmt::Display) -> JsValue {
+    JsError::new(&e.to_string()).into()
+}
+
+#[wasm_bindgen]
+pub struct WasmNode {
+    node: Node,
+}
+
+#[wasm_bindgen]
+impl WasmNode {
+    /// Starts a node with `key` (from `generateKey`) and `options` (see `Options`). `onEvent` gets
+    /// every node event (`{type: "connected", peer, …}`; see libp2p-rtc's `Event`).
+    pub fn start(key: Uint8Array, options: JsValue, on_event: Function) -> Promise {
+        future_to_promise(async move {
+            let keypair = Keypair::from_protobuf_encoding(&key.to_vec()).map_err(js_err)?;
+            let options: Options =
+                if options.is_undefined() || options.is_null() { Options::default() } else { serde_wasm_bindgen::from_value(options)? };
+            let mut config = Config::new(keypair);
+            let saved = options.state.unwrap_or_default();
+            config.peers = saved.peers;
+            if let Some(n) = options.mesh_peers {
+                config.mesh_peers = n;
+            }
+            let mut auto_relay = AutoRelay { book: saved.relays, ..AutoRelay::default() };
+            if let Some(bootstrap) = options.bootstrap {
+                auto_relay.bootstrap = bootstrap.iter().map(|a| a.parse::<Multiaddr>()).collect::<Result<_, _>>().map_err(js_err)?;
+            }
+            config.auto_relay = Some(auto_relay);
+            let (node, mut events) = Node::start(config).await.map_err(js_err)?;
+            wasm_bindgen_futures::spawn_local(async move {
+                while let Some(event) = events.recv().await {
+                    if let Ok(event) = serde_wasm_bindgen::to_value(&event) {
+                        let _ = on_event.call1(&JsValue::NULL, &event);
+                    }
+                }
+            });
+            Ok(WasmNode { node }.into())
+        })
+    }
+
+    #[wasm_bindgen(getter, js_name = peerId)]
+    pub fn peer_id(&self) -> String {
+        self.node.peer_id().to_string()
+    }
+
+    /// Resolves to a hint other peers pass to `open` to reach us.
+    pub fn hint(&self) -> Promise {
+        let node = self.node.clone();
+        future_to_promise(async move { Ok(node.hint().await.map_err(js_err)?.into()) })
+    }
+
+    /// Accepts message channels peers open on `protocol`; `onChannel` gets each `WasmChannel`.
+    pub fn accept(&self, protocol: &str, on_channel: Function) -> Result<(), JsValue> {
+        let mut incoming = self.node.accept(protocol).map_err(js_err)?;
+        wasm_bindgen_futures::spawn_local(async move {
+            while let Some(channel) = incoming.next().await {
+                let _ = on_channel.call1(&JsValue::NULL, &WasmChannel::new(channel).into());
+            }
+        });
+        Ok(())
+    }
+
+    /// Opens a channel to `peer` on `protocol`, connecting first (`hint` helps).
+    pub fn open(&self, peer: String, protocol: String, hint: Option<String>) -> Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let peer: PeerId = peer.parse().map_err(js_err)?;
+            node.connect(peer, hint.as_deref()).await.map_err(js_err)?;
+            let channel = node.open_channel(peer, &protocol).await.map_err(js_err)?;
+            Ok(WasmChannel::new(channel).into())
+        })
+    }
+
+    /// The node's `Status`: connections (with purposes), reservations, traffic, relays.
+    pub fn status(&self) -> Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let status = node.status().await.map_err(js_err)?;
+            Ok(serde_wasm_bindgen::to_value(&status)?)
+        })
+    }
+
+    /// The connection graph as an SVG document.
+    pub fn graph(&self) -> Promise {
+        let node = self.node.clone();
+        future_to_promise(async move { Ok(node.graph().await.map_err(js_err)?.into()) })
+    }
+
+    /// Known peers and relays, to pass back as `options.state` next time.
+    pub fn state(&self) -> Result<JsValue, JsValue> {
+        let saved = Saved { peers: self.node.peer_book(), relays: self.node.relay_book() };
+        let json = serde_json::to_string(&saved).map_err(js_err)?;
+        js_sys::JSON::parse(&json)
+    }
+
+    pub fn shutdown(&self) -> Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            node.shutdown().await;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+}
+
+/// One message channel.
+#[wasm_bindgen]
+pub struct WasmChannel {
+    peer: PeerId,
+    protocol: String,
+    reader: Rc<Mutex<ChannelReader>>,
+    writer: Rc<Mutex<Option<ChannelWriter>>>,
+    state: Rc<Mutex<tokio::sync::watch::Receiver<ChannelState>>>,
+}
+
+impl WasmChannel {
+    fn new(channel: Channel) -> Self {
+        let (peer, protocol, state) = (channel.peer(), channel.protocol().to_owned(), channel.state());
+        let (reader, writer) = channel.split();
+        let state = Rc::new(Mutex::new(state));
+        Self { peer, protocol, reader: Rc::new(Mutex::new(reader)), writer: Rc::new(Mutex::new(Some(writer))), state }
+    }
+}
+
+/// `"open"`, `"stalled"`, `"closed"`, or `"closed: <why>"`.
+fn describe(state: &ChannelState) -> String {
+    match state {
+        ChannelState::Open => "open".into(),
+        ChannelState::Stalled => "stalled".into(),
+        ChannelState::Closed(None) => "closed".into(),
+        ChannelState::Closed(Some(why)) => format!("closed: {why}"),
+    }
+}
+
+#[wasm_bindgen]
+impl WasmChannel {
+    #[wasm_bindgen(getter)]
+    pub fn peer(&self) -> String {
+        self.peer.to_string()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn protocol(&self) -> String {
+        self.protocol.clone()
+    }
+
+    /// Resolves to the next message, or `undefined` once the peer closed its side.
+    pub fn recv(&self) -> Promise {
+        let reader = self.reader.clone();
+        future_to_promise(async move {
+            match reader.lock().await.recv().await.map_err(js_err)? {
+                Some(message) => Ok(Uint8Array::from(message.as_slice()).into()),
+                None => Ok(JsValue::UNDEFINED),
+            }
+        })
+    }
+
+    /// Queues `message` now if the peer's window has room: `false` if it hasn't (or a `send` is
+    /// waiting), and nothing is queued.
+    #[wasm_bindgen(js_name = trySend)]
+    pub fn try_send(&self, message: &[u8]) -> Result<bool, JsValue> {
+        let Some(mut writer) = self.writer.try_lock() else { return Ok(false) };
+        let writer = writer.as_mut().ok_or_else(|| js_err("channel is closed"))?;
+        writer.try_send(message).map_err(js_err)
+    }
+
+    /// Resolves once `message` is queued, waiting for the peer's window.
+    pub fn send(&self, message: Vec<u8>) -> Promise {
+        let writer = self.writer.clone();
+        future_to_promise(async move {
+            let mut writer = writer.lock().await;
+            writer.as_mut().ok_or_else(|| js_err("channel is closed"))?.send(&message).await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// Messages we may send before the peer's app reads some.
+    #[wasm_bindgen(getter)]
+    pub fn credit(&self) -> usize {
+        self.writer.try_lock().and_then(|w| w.as_ref().map(ChannelWriter::credit)).unwrap_or(0)
+    }
+
+    /// Half-close once queued messages are out: we send nothing more.
+    pub fn close(&self) -> Promise {
+        let writer = self.writer.clone();
+        future_to_promise(async move {
+            if let Some(writer) = writer.lock().await.as_mut() {
+                writer.close().await.map_err(js_err)?;
+            }
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// Aborts both directions.
+    pub fn reset(&self) {
+        let writer = self.writer.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Some(writer) = writer.lock().await.take() {
+                writer.reset();
+            }
+        });
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn state(&self) -> String {
+        // Locked only while `stateChanged` waits, and then the state is about to be reported.
+        self.state.try_lock().map_or_else(|| "open".into(), |s| describe(&s.borrow()))
+    }
+
+    /// Resolves to the next state (see `state`) once it changes.
+    #[wasm_bindgen(js_name = stateChanged)]
+    pub fn state_changed(&self) -> Promise {
+        let state = self.state.clone();
+        future_to_promise(async move {
+            let mut state = state.lock().await;
+            // An error means the driver is gone; the last state says how it ended.
+            let _ = state.changed().await;
+            Ok(describe(&state.borrow_and_update()).into())
+        })
+    }
+}

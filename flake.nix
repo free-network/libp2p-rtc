@@ -36,6 +36,8 @@
                   ./Cargo.lock
                   ./src
                   ./tests
+                  ./web/Cargo.toml
+                  ./web/src
                 ];
               };
               cargoLock.lockFile = ./Cargo.lock;
@@ -59,6 +61,55 @@
           default = build "libp2p-rtc" [ ];
           # With the Tor fallback transport and onion-only mode (Arti, bundled SQLite).
           tor = build "libp2p-rtc-tor" [ "tor" ];
+          # @libp2p-rtc/web: the wasm node (wasm-bindgen) and its TypeScript API, ready to publish
+          # or import (result/dist/index.js).
+          web =
+            let
+              toolchain = (rust-overlay.lib.mkRustBin { } pkgs).stable.latest.minimal.override {
+                targets = [ "wasm32-unknown-unknown" ];
+              };
+              rustPlatform = pkgs.makeRustPlatform {
+                cargo = toolchain;
+                rustc = toolchain;
+              };
+            in
+            rustPlatform.buildRustPackage {
+              pname = "libp2p-rtc-web";
+              version = "0.1.0";
+              src = pkgs.lib.fileset.toSource {
+                root = ./.;
+                fileset = pkgs.lib.fileset.unions [
+                  ./Cargo.toml
+                  ./Cargo.lock
+                  ./src
+                  ./tests
+                  ./web/Cargo.toml
+                  ./web/src
+                  ./web/ts
+                  ./web/package.json
+                  ./web/tsconfig.json
+                  ./web/README.md
+                ];
+              };
+              cargoLock.lockFile = ./Cargo.lock;
+              # Pinned by web/Cargo.toml (libp2p-swarm pins wasm-bindgen).
+              nativeBuildInputs = [
+                pkgs.wasm-bindgen-cli_0_2_108
+                pkgs.typescript
+              ];
+              # Release builds carry line tables for native crash reports; not worth their size here.
+              CARGO_PROFILE_RELEASE_DEBUG = "false";
+              buildPhase = ''
+                cargo build --release --offline --target wasm32-unknown-unknown -p libp2p-rtc-web
+                wasm-bindgen --target web --out-dir web/pkg target/wasm32-unknown-unknown/release/libp2p_rtc_web.wasm
+                (cd web && tsc -p .)
+              '';
+              doCheck = false;
+              installPhase = ''
+                mkdir -p $out
+                cp -r web/pkg web/dist web/package.json web/README.md $out/
+              '';
+            };
           # Unpacked macOS SDK (a plain fetchurl, no darwin stdenv needed): SDKROOT for
           # cargo-zigbuild's Apple targets, which link -framework SystemConfiguration etc.
           macosx-sdk = (import nixpkgs { system = "aarch64-darwin"; }).apple-sdk_26.src;

@@ -1,0 +1,11 @@
+{
+  "name": "@libp2p-rtc/web",
+  "version": "0.1.0",
+  "description": "libp2p-rtc in the browser: a node in the page, over secure websockets and relay circuits",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": ["dist", "pkg"],
+  "sideEffects": false
+}
