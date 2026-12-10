@@ -6,7 +6,9 @@
 //! it). We relay for a peer while `balance + free_allowance > 0`.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::rt::Instant;
 
 use libp2p::identity::{Keypair, PublicKey};
 use libp2p::PeerId;

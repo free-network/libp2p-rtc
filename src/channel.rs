@@ -68,7 +68,7 @@ impl Node {
                     .clone()
                     .accept(protocol.clone())
                     .map_err(|_| Error::ProtocolTaken(protocol.to_string()))?;
-                tokio::spawn(accept_loop(self.downgrade(), protocol.clone(), incoming));
+                crate::rt::spawn(accept_loop(self.downgrade(), protocol.clone(), incoming));
             }
         }
         protocols.0.insert(protocol, sink);
@@ -104,7 +104,7 @@ async fn accept_loop(node: WeakNode, protocol: StreamProtocol, mut incoming: lib
             // Message channels may be resumes of open ones even after unregistering.
             Some(Sink::Messages(tx)) => {
                 let tx = (!tx.is_closed()).then_some(tx);
-                tokio::spawn(accept_channel(node, peer, protocol.clone(), stream, tx));
+                crate::rt::spawn(accept_channel(node, peer, protocol.clone(), stream, tx));
             }
             None => tracing::debug!(%peer, %protocol, "dropping a stream for an unregistered protocol"),
         }
@@ -281,7 +281,7 @@ async fn read_frame(read: &mut (impl AsyncRead + Unpin), peer: PeerId, meter: &S
 }
 
 async fn handshake(stream: &mut Stream, peer: PeerId, meter: &Shared<Meter>) -> std::io::Result<Option<Frame>> {
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(stream, peer, meter)).await {
+    match crate::rt::timeout(HANDSHAKE_TIMEOUT, read_frame(stream, peer, meter)).await {
         Ok(frame) => frame,
         Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no HELLO from the peer")),
     }
@@ -333,7 +333,7 @@ impl Node {
             Some(other) => return Err(Error::OpenChannel(format!("{peer} answered {other:?} to HELLO"))),
         }
         let (channel, driver) = Driver::new(self.clone(), id, peer, protocol, true);
-        tokio::spawn(driver.run(Attach { stream, peer_received: 0, say_hello: false }));
+        crate::rt::spawn(driver.run(Attach { stream, peer_received: 0, say_hello: false }));
         Ok(channel)
     }
 }
@@ -360,7 +360,7 @@ async fn accept_channel(node: Node, peer: PeerId, protocol: StreamProtocol, mut 
             let (channel, driver) = Driver::new(node.clone(), id, peer, protocol, false);
             match sink.try_send(channel) {
                 Ok(()) => {
-                    tokio::spawn(driver.run(attach));
+                    crate::rt::spawn(driver.run(attach));
                 }
                 Err(_) => refuse(attach.stream, peer, &node.meter).await,
             }
@@ -527,7 +527,7 @@ impl ChannelWriter {
 struct Link {
     write: futures::io::WriteHalf<Stream>,
     frames: mpsc::UnboundedReceiver<std::io::Result<Frame>>,
-    reader: tokio::task::JoinHandle<()>,
+    reader: crate::rt::JoinHandle,
 }
 
 impl Drop for Link {
@@ -655,7 +655,7 @@ impl Driver {
         self.drop_acked(attach.peer_received);
         let (frames_tx, frames) = mpsc::unbounded_channel();
         let (peer, meter) = (self.peer, self.node.meter.clone());
-        let reader = tokio::spawn(async move {
+        let reader = crate::rt::spawn(async move {
             let mut read = read;
             loop {
                 match read_frame(&mut read, peer, &meter).await {
@@ -705,7 +705,7 @@ impl Driver {
             if self.done() {
                 // Let the peer read our last ACK, then wait for it to close its side too.
                 let _ = link.write.close().await;
-                let _ = tokio::time::timeout(LINGER, async { while link.frames.recv().await.is_some() {} }).await;
+                let _ = crate::rt::timeout(LINGER, async { while link.frames.recv().await.is_some() {} }).await;
                 return Pumped::Done;
             }
             let written = tokio::select! {
@@ -815,14 +815,14 @@ impl Driver {
     async fn resume(&mut self) -> std::result::Result<Attach, CloseReason> {
         self.state.send_replace(ChannelState::Stalled);
         tracing::debug!(peer = %self.peer, protocol = %self.protocol, opener = self.opener, "resuming channel");
-        let deadline = tokio::time::Instant::now() + RESUME_TIMEOUT;
+        let deadline = crate::rt::Instant::now() + RESUME_TIMEOUT;
         let mut tries = 0u32;
         loop {
             let node = self.node.clone();
             let (peer, protocol, id, received, opener) = (self.peer, self.protocol.clone(), self.id, self.received, self.opener);
             let attempt = async move {
                 if tries > 0 {
-                    tokio::time::sleep(RETRY).await;
+                    crate::rt::sleep(RETRY).await;
                 }
                 reconnect(&node, peer).await;
                 if !opener {
@@ -831,7 +831,7 @@ impl Driver {
                 reopen(&node, peer, protocol, id, received).await
             };
             tokio::select! {
-                () = tokio::time::sleep_until(deadline) => return Err(CloseReason::ResumeTimeout),
+                () = crate::rt::sleep_until(deadline) => return Err(CloseReason::ResumeTimeout),
                 Some(attach) = self.attach.recv() => return Ok(attach),
                 outcome = attempt => match outcome {
                     Ok(attach) => return Ok(attach),
@@ -857,14 +857,14 @@ enum Reopen {
 
 /// Connects to `peer` again: known addresses first, then discovery. A no-op while connected.
 async fn reconnect(node: &Node, peer: PeerId) {
-    if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(20), node.connect(peer, None)).await {
+    if let Ok(Err(e)) = crate::rt::timeout(Duration::from_secs(20), node.connect(peer, None)).await {
         tracing::debug!(%peer, error = %e, "reconnecting failed");
     }
 }
 
 async fn reopen(node: &Node, peer: PeerId, protocol: StreamProtocol, id: [u8; 16], received: u64) -> std::result::Result<Attach, Reopen> {
     let retry = |e: &dyn std::fmt::Display| Reopen::Retry(e.to_string());
-    let mut stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, node.open_stream(peer, protocol))
+    let mut stream = crate::rt::timeout(HANDSHAKE_TIMEOUT, node.open_stream(peer, protocol))
         .await
         .map_err(|e| retry(&e))?
         .map_err(|e| retry(&e))?;

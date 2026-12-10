@@ -5,7 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+
+use crate::rt::{SystemTime, UNIX_EPOCH};
 
 use libp2p::multiaddr::Protocol;
 use libp2p::{Multiaddr, PeerId};
@@ -153,7 +155,7 @@ pub(crate) fn spawn(
     }
     let manager =
         Manager { node, target: config.reservations, reachable, busy: Arc::default() };
-    tokio::spawn(manager.run(events, app));
+    crate::rt::spawn(manager.run(events, app));
 }
 
 struct Manager {
@@ -167,7 +169,7 @@ struct Manager {
 
 impl Manager {
     async fn run(mut self, mut events: mpsc::UnboundedReceiver<Event>, app: mpsc::UnboundedSender<Event>) {
-        let mut tick = tokio::time::interval(TICK);
+        let mut tick = crate::rt::interval(TICK);
         loop {
             tokio::select! {
                 event = events.recv() => match event {
@@ -260,8 +262,8 @@ impl Manager {
     {
         lock(&self.busy).insert(relay);
         let (node, book, busy) = (node.clone(), node.relay_book.clone(), self.busy.clone());
-        tokio::spawn(async move {
-            let ok = match tokio::time::timeout(ATTEMPT_TIMEOUT * 2, work(node, relay)).await {
+        crate::rt::spawn(async move {
+            let ok = match crate::rt::timeout(ATTEMPT_TIMEOUT * 2, work(node, relay)).await {
                 Ok(Ok(())) => true,
                 Ok(Err(e)) => {
                     tracing::debug!(%relay, error = %e, "relay attempt failed");
@@ -297,7 +299,7 @@ async fn reserve(node: &Node, relay: PeerId, known: &KnownRelay) -> crate::Resul
     let try_all = || async {
         let mut last = crate::Error::Reservation("no addresses".into());
         for addr in &known.addrs {
-            match tokio::time::timeout(ATTEMPT_TIMEOUT, node.reserve(addr.clone())).await {
+            match crate::rt::timeout(ATTEMPT_TIMEOUT, node.reserve(addr.clone())).await {
                 Ok(Ok(_)) => return Ok(()),
                 Ok(Err(e)) => last = e,
                 Err(_) => last = crate::Error::Reservation(format!("{addr} timed out")),

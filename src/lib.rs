@@ -18,6 +18,7 @@ use libp2p::StreamProtocol;
 use tokio::sync::{mpsc, oneshot};
 
 mod announce;
+mod rt;
 mod autorelay;
 mod discovery;
 pub use discovery::decode_hint;
@@ -504,7 +505,7 @@ impl Node {
         let mut event_loop = EventLoop::new(swarm, command_rx, events, metering, relay, closed);
         (event_loop.peer_book, event_loop.mesh_peers) = (peer_book.clone(), config.mesh_peers);
         event_loop.update_relaying();
-        tokio::spawn(event_loop.run());
+        rt::spawn(event_loop.run());
         let node = Node { peer_id, commands, streams, ledger, meter, protocols: Arc::default(), resumable, relay_book: Arc::default(), relaying, peer_book, tags: Arc::default() };
         let event_rx = match config.auto_relay {
             Some(auto_relay) => {
@@ -600,7 +601,7 @@ impl Node {
                 self.command(Command::WaitIdentified { peer: relay, reply }).await?;
                 rx.await.map_err(|_| Error::Shutdown)
             };
-            match tokio::time::timeout(RELAY_WARMUP, warm).await {
+            match rt::timeout(RELAY_WARMUP, warm).await {
                 Ok(Ok(())) => {}
                 // The circuit dial below reports the real failure; hole punching just gets less likely.
                 Ok(Err(e)) => tracing::warn!(%relay, error = %e, "couldn't reach relay before dialling through it"),
@@ -1021,22 +1022,22 @@ struct EventLoop {
     /// Peers on the local network (mDNS) and their addresses there.
     lan: HashMap<PeerId, Vec<Multiaddr>>,
     /// Mesh dials in flight, and peers not to dial for the mesh again until then (see `mesh`).
-    mesh_dialing: HashMap<PeerId, tokio::time::Instant>,
-    mesh_backoff: HashMap<PeerId, tokio::time::Instant>,
+    mesh_dialing: HashMap<PeerId, rt::Instant>,
+    mesh_backoff: HashMap<PeerId, rt::Instant>,
     peer_book: Shared<PeerBook>,
     mesh_peers: usize,
     /// Reservations and circuits we hold for each peer, as a relay.
     relaying_for: HashMap<PeerId, usize>,
     /// Peers we heard of through peer exchange, at most `mesh::REMEMBER`.
     pex: HashMap<PeerId, Vec<Multiaddr>>,
-    last_announced: Option<tokio::time::Instant>,
+    last_announced: Option<rt::Instant>,
     /// Relays heard on the relay topic, by relay.
     announced: HashMap<PeerId, announce::Announcement>,
     /// Peer records heard on the peers topic or found in the DHT.
     peer_records: HashMap<PeerId, discovery::PeerRecord>,
     /// The addresses we last published, and when; when we last flooded our record.
-    published: Option<(Vec<Multiaddr>, tokio::time::Instant)>,
-    last_flooded: Option<tokio::time::Instant>,
+    published: Option<(Vec<Multiaddr>, rt::Instant)>,
+    last_flooded: Option<rt::Instant>,
     /// Peers subscribed to (peers topic, relay topic) since we last flooded there.
     newcomers: (bool, bool),
     /// Whether a DHT server stored our current record, and whether we know any DHT server.
@@ -1091,10 +1092,10 @@ impl EventLoop {
     }
 
     async fn run(mut self) {
-        let mut receipts = tokio::time::interval(RECEIPT_INTERVAL);
-        let mut announcements = tokio::time::interval(announce::INTERVAL);
-        let mut records = tokio::time::interval(discovery::CHECK);
-        let mut mesh = tokio::time::interval(mesh::TICK);
+        let mut receipts = rt::interval(RECEIPT_INTERVAL);
+        let mut announcements = rt::interval(announce::INTERVAL);
+        let mut records = rt::interval(discovery::CHECK);
+        let mut mesh = rt::interval(mesh::TICK);
         loop {
             tokio::select! {
                 command = self.commands.recv() => match command {
@@ -1276,7 +1277,7 @@ impl EventLoop {
             SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), error, .. } => {
                 if self.mesh_dialing.remove(&peer).is_some() {
                     tracing::debug!(%peer, %error, "mesh dial failed");
-                    self.mesh_backoff.insert(peer, tokio::time::Instant::now() + mesh::BACKOFF);
+                    self.mesh_backoff.insert(peer, rt::Instant::now() + mesh::BACKOFF);
                 }
                 if self.swarm.is_connected(&peer) {
                     return; // e.g. a losing hole-punch attempt; the peer is reachable
@@ -1331,7 +1332,7 @@ impl EventLoop {
                 }
                 Err(e) => {
                     // Only relayed: not worth a mesh slot (or relay capacity) again soon.
-                    self.mesh_backoff.insert(remote_peer_id, tokio::time::Instant::now() + mesh::BACKOFF);
+                    self.mesh_backoff.insert(remote_peer_id, rt::Instant::now() + mesh::BACKOFF);
                     self.emit(Event::HolePunchFailed { peer: remote_peer_id, error: e.to_string() })
                 }
             },
@@ -1449,7 +1450,7 @@ impl EventLoop {
 impl EventLoop {
     /// Dials a few more peers while we're directly connected to fewer than `mesh_peers`.
     fn grow_mesh(&mut self) {
-        let now = tokio::time::Instant::now();
+        let now = rt::Instant::now();
         self.mesh_backoff.retain(|_, until| *until > now);
         self.mesh_dialing.retain(|_, since| now.duration_since(*since) < Duration::from_secs(60));
         let direct: HashSet<PeerId> = self
@@ -1571,7 +1572,7 @@ impl EventLoop {
         };
         tracing::debug!("announcing ourselves as a relay");
         self.publish(announce::topic(), bytes);
-        self.last_announced = Some(tokio::time::Instant::now());
+        self.last_announced = Some(rt::Instant::now());
     }
 
     fn publish(&mut self, topic: gossipsub::IdentTopic, bytes: Vec<u8>) {
@@ -1673,8 +1674,8 @@ impl EventLoop {
         let signed = discovery::sign(&self.metering.keypair, &addrs);
         if due {
             self.publish(discovery::topic(), signed.clone());
-            self.last_flooded = Some(tokio::time::Instant::now());
-            self.published = Some((addrs, tokio::time::Instant::now()));
+            self.last_flooded = Some(rt::Instant::now());
+            self.published = Some((addrs, rt::Instant::now()));
             self.dht_stored = false;
         }
         let us = *self.swarm.local_peer_id();
@@ -1705,7 +1706,7 @@ impl EventLoop {
         if !addrs.is_empty() {
             let signed = discovery::sign(&self.metering.keypair, &addrs);
             self.publish(discovery::topic(), signed);
-            self.last_flooded = Some(tokio::time::Instant::now());
+            self.last_flooded = Some(rt::Instant::now());
         }
     }
 

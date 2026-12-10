@@ -2,7 +2,9 @@
 //! topic every node subscribes to, so peers learn relays (and their limits and credit terms) from
 //! whoever they're connected to.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+
+use crate::rt::{SystemTime, UNIX_EPOCH};
 
 use libp2p::core::signed_envelope::SignedEnvelope;
 use libp2p::gossipsub;

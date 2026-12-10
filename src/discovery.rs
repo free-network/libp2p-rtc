@@ -6,7 +6,9 @@
 //!
 //! Records are signed by the peer they describe, so nobody can forge or overwrite another's.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+
+use crate::rt::{SystemTime, UNIX_EPOCH};
 
 use data_encoding::BASE64URL_NOPAD;
 use libp2p::core::signed_envelope::SignedEnvelope;

@@ -3604,6 +3604,7 @@ dependencies = [
  "data-encoding",
  "dirs 7.0.0",
  "futures",
+ "futures-timer",
  "getrandom 0.4.4",
  "libp2p",
  "libp2p-stream",
