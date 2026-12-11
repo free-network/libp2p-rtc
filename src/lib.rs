@@ -1197,6 +1197,9 @@ fn behaviour(
                 config.set_publication_interval(Some(discovery::REPUBLISH));
                 // Anyone can PUT; we only store records their peer signed (see on_kad_event).
                 config.set_record_filtering(kad::StoreInserts::FilterBoth);
+                // Only identify adds peers (with their direct addresses): on connect, libp2p would
+                // insert the address we dialled, a relay circuit when that's how we reached them.
+                config.set_kbucket_inserts(kad::BucketInserts::Manual);
                 // Above the 16 KiB default: replies list peers with their addresses, and nodes
                 // from before DHT_PEER_ADDRS listed every address their peers had.
                 config.set_max_packet_size(64 * 1024);
@@ -1728,6 +1731,9 @@ impl EventLoop {
                     // naming this peer carries them all.
                     kad.remove_peer(&peer_id);
                     let mut addrs = info.listen_addrs;
+                    // Never relay circuits or onion addresses: every query would dial them, and
+                    // replies would hand them on, through relays (or Tor) for every lookup.
+                    addrs.retain(|a| !a.iter().any(|p| matches!(p, Protocol::P2pCircuit | Protocol::Onion3(_))));
                     addrs.sort_by_key(discovery::rank);
                     for addr in addrs.into_iter().take(discovery::DHT_PEER_ADDRS) {
                         kad.add_address(&peer_id, addr);
@@ -1933,7 +1939,21 @@ impl EventLoop {
     }
 
     /// Relays (or stops) as our reachability allows: see [`Config::relay_only_when_reachable`].
+    /// A DHT server only with a confirmed address that isn't a relay circuit or an onion address.
+    /// libp2p's automatic mode also counts a reservation's circuit address, which made every node
+    /// behind NAT a server: everyone's queries then dialled it through relay circuits (browsers'
+    /// among them, spending the circuit allowance their calls need). Every node has an onion
+    /// address, so counting those would do the same over Tor. Clients still query and store.
+    fn update_dht_mode(&mut self) {
+        let direct = |a: &Multiaddr| !a.iter().any(|p| matches!(p, Protocol::P2pCircuit | Protocol::Onion3(_)));
+        let server = self.swarm.external_addresses().any(direct);
+        if let Some(kad) = self.swarm.behaviour_mut().kad.as_mut() {
+            kad.set_mode(Some(if server { kad::Mode::Server } else { kad::Mode::Client }));
+        }
+    }
+
     fn update_relaying(&mut self) {
+        self.update_dht_mode();
         let Some((_, only_when_reachable)) = &self.relay else { return };
         let now = !only_when_reachable || self.swarm.external_addresses().any(discovery::publicly_reachable);
         let before = self.metering.relaying.swap(now, Ordering::Relaxed);
