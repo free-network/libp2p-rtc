@@ -155,7 +155,8 @@ type Services = Arc<std::sync::Mutex<HashMap<HsNickname, (Arc<RunningOnionServic
 /// A Tor client (Arti), shared by clones.
 #[derive(Clone)]
 pub struct Tor {
-    client: Arc<TorClient<PreferredRuntime>>,
+    /// `None` when offline: no Arti at all, so nothing touches the network or the disk.
+    client: Option<Arc<TorClient<PreferredRuntime>>>,
     offline: bool,
     /// Running onion services by nickname, with their incoming stream requests.
     services: Services,
@@ -182,6 +183,9 @@ impl Tor {
     /// the directory download) goes on in the background, and onion dials wait for it.
     pub async fn start(config: &OnionConfig) -> io::Result<Self> {
         crate::ensure_crypto_provider();
+        if config.offline {
+            return Ok(Self { client: None, offline: true, services: Arc::default(), _bootstrapping: None });
+        }
         let tor_config = match &config.config_file {
             None => TorClientConfigBuilder::from_directories(&config.state_dir, &config.cache_dir)
                 .build()
@@ -202,14 +206,14 @@ impl Tor {
             }
         };
         let client = TorClient::builder().config(tor_config).create_unbootstrapped_async().await.map_err(io::Error::other)?;
-        let bootstrapping = (!config.offline).then(|| Arc::new(AbortOnDrop(tokio::spawn(bootstrap(client.clone())))));
-        Ok(Self { client, offline: config.offline, services: Arc::default(), _bootstrapping: bootstrapping })
+        let bootstrapping = Some(Arc::new(AbortOnDrop(tokio::spawn(bootstrap(client.clone())))));
+        Ok(Self { client: Some(client), offline: false, services: Arc::default(), _bootstrapping: bootstrapping })
     }
 
     /// The same Tor client, whose circuits are never shared with this one's: activity through
     /// the two can't be linked on the Tor network. Its onion services are its own.
     pub fn isolated(&self) -> Self {
-        Self { client: self.client.isolated_client(), services: Arc::default(), ..self.clone() }
+        Self { client: self.client.as_ref().map(|c| c.isolated_client()), services: Arc::default(), ..self.clone() }
     }
 
     /// The onion service named `nickname`, launched on first use.
@@ -219,8 +223,8 @@ impl Tor {
             return Ok(running.clone());
         }
         let config = OnionServiceConfigBuilder::default().nickname(nickname.clone()).build().map_err(io::Error::other)?;
-        let (service, rend_requests) = self
-            .client
+        let client = self.client.as_ref().ok_or_else(|| io::Error::other("Tor is offline (OnionConfig::offline)"))?;
+        let (service, rend_requests) = client
             .launch_onion_service(config)
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::other("onion services are disabled in the Tor config"))?;
@@ -283,10 +287,9 @@ impl Transport for TorTransport {
         };
         let host = format!("{}.onion", data_encoding::BASE32_NOPAD.encode(onion.hash()).to_ascii_lowercase());
         let port = onion.port();
-        if self.tor.offline {
+        let Some(client) = self.tor.client.clone() else {
             return Err(TransportError::Other(io::Error::other("Tor is offline (OnionConfig::offline)")));
-        }
-        let client = self.tor.client.clone();
+        };
         Ok(Box::pin(async move { client.connect((host, port)).await.map_err(io::Error::other) }))
     }
 
