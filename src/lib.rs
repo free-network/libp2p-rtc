@@ -717,6 +717,11 @@ impl Node {
             };
         }
         self.remember(peer, &addrs);
+        // Connected already (e.g. a channel resuming after hole punching replaced the relayed
+        // connection): nothing to dial, and no relays to warm up, which can take 10 s each.
+        if self.connection_for(peer, policy).await?.is_some() {
+            return Ok(());
+        }
         let (onion, clear): (Vec<_>, Vec<_>) = addrs.into_iter().partition(is_onion);
         if clear.is_empty() {
             return self.dial_once(peer, onion, false).await;

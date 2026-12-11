@@ -945,8 +945,10 @@ enum Reopen {
 
 /// Connects to `peer` again: known addresses first, then discovery. A no-op while connected.
 async fn reconnect(node: &Node, peer: PeerId, policy: TorPolicy) {
-    if let Ok(Err(e)) = crate::rt::timeout(Duration::from_secs(20), node.connect_with(peer, None, policy)).await {
-        tracing::debug!(%peer, error = %e, "reconnecting failed");
+    match crate::rt::timeout(Duration::from_secs(20), node.connect_with(peer, None, policy)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::debug!(%peer, error = %e, "reconnecting failed"),
+        Err(_) => tracing::debug!(%peer, "reconnecting timed out"),
     }
 }
 

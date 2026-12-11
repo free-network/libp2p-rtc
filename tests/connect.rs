@@ -209,6 +209,24 @@ async fn probes_measure_direct_and_relayed_paths() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn dialling_a_connected_peer_returns_at_once() {
+    // As a channel resuming after hole punching does: the peer is connected (directly), and the
+    // addresses we know for it name relays that don't answer. Warming those up first took 10 s
+    // per relay, so the resumed call stayed silent.
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    // Accepts TCP connections and never says a word: dials to it hang until they time out.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_relay = Keypair::generate_ed25519().public().to_peer_id();
+    let circuit: Multiaddr =
+        format!("/ip4/127.0.0.1/tcp/{}/p2p/{silent_relay}/p2p-circuit/p2p/{}", silent.local_addr().unwrap().port(), b.peer_id()).parse().unwrap();
+    let started = std::time::Instant::now();
+    timeout(T, a.dial(b.peer_id(), vec![circuit])).await.expect("timed out").unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn split_channels_send_and_receive_concurrently() {
     let (a, _a_events) = Node::start(config()).await.unwrap();
     let (b, _b_events) = Node::start(config()).await.unwrap();
