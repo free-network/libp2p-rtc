@@ -128,6 +128,34 @@ async fn relayed_connection_carries_channels() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn relays_keep_serving_an_address_whose_peers_retry_unreachable_ones() {
+    // libp2p's default limit (per IP: 60, then one a minute, refusals counted) shut everyone behind
+    // an address out once one peer there kept retrying peers without a reservation.
+    let mut relay_config = config();
+    relay_config.relay = Some(RelayLimits::default());
+    relay_config.relay_only_when_reachable = false;
+    let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
+    let relay_addr = tcp_addr(&relay.listen_addrs().await.unwrap());
+    relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
+
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let circuit = timeout(T, b.reserve(relay_addr.clone())).await.expect("timed out").unwrap();
+
+    // Three peers on this address (loopback), each below its own limit, 75 refusals together.
+    for _ in 0..3 {
+        let (retrying, _events) = Node::start(config()).await.unwrap();
+        for _ in 0..25 {
+            let ghost = Keypair::generate_ed25519().public().to_peer_id();
+            let addr = relay_addr.clone().with(libp2p::multiaddr::Protocol::P2pCircuit).with(libp2p::multiaddr::Protocol::P2p(ghost));
+            assert!(timeout(T, retrying.dial(ghost, vec![addr])).await.expect("timed out").is_err());
+        }
+    }
+
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    timeout(T, a.dial(b.peer_id(), vec![circuit])).await.expect("timed out").expect("the relay still carries circuits from this address");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn split_channels_send_and_receive_concurrently() {
     let (a, _a_events) = Node::start(config()).await.unwrap();
     let (b, _b_events) = Node::start(config()).await.unwrap();

@@ -1101,14 +1101,25 @@ fn behaviour(
         relay_client: relay_client.into(),
         relay_server: relay_limits
             .map(|l| {
+                // libp2p's default rate limits (per IP: a burst of 60, then one a minute, denials
+                // included) starve every peer behind a shared address (households, CGNAT) as soon
+                // as one of them retries an unreachable peer. Credit meters the relay; these only
+                // stop floods.
+                let n = |v: u32| std::num::NonZeroU32::new(v).expect("non-zero");
                 let mut config = relay::Config {
                     max_circuit_bytes: l.max_circuit_bytes,
                     max_circuit_duration: l.max_circuit_duration,
                     max_circuits: l.max_circuits,
                     max_circuits_per_peer: l.max_circuits_per_peer,
                     max_reservations: l.max_reservations,
+                    reservation_rate_limiters: Vec::new(),
+                    circuit_src_rate_limiters: Vec::new(),
                     ..Default::default()
-                };
+                }
+                .reservation_rate_per_peer(n(30), Duration::from_secs(10))
+                .reservation_rate_per_ip(n(300), Duration::from_secs(1))
+                .circuit_src_per_peer(n(60), Duration::from_secs(1))
+                .circuit_src_per_ip(n(600), Duration::from_millis(100));
                 config.reservation_rate_limiters.push(gate(l.terms.clone()));
                 config.circuit_src_rate_limiters.push(gate(l.terms.clone()));
                 relay::Behaviour::new(peer_id, config)
