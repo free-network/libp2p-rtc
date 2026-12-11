@@ -547,7 +547,7 @@ impl Node {
         let node = Node { peer_id, commands, streams, ledger, meter, protocols: Arc::default(), resumable, relay_book: Arc::default(), relaying, peer_book, tags: Arc::default() };
         #[cfg(feature = "nodetrust")]
         if let (Some(nodetrust), Some(cert)) = (config.nodetrust, cert) {
-            trust::spawn(node.downgrade(), nodetrust, cert);
+            trust::spawn(node.downgrade(), config.keypair.clone(), nodetrust, cert);
         }
         let event_rx = match config.auto_relay {
             Some(auto_relay) => {

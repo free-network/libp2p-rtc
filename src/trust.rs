@@ -8,6 +8,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use libp2p::multiaddr::Protocol;
+use futures::StreamExt;
+use libp2p::identity::Keypair;
+use libp2p::swarm::SwarmEvent;
 use libp2p::{Multiaddr, PeerId, StreamProtocol};
 use nodetrust::client::{self, Host, Ports};
 use nodetrust::wss::CertHandle;
@@ -46,32 +49,61 @@ impl Nodetrust {
 const CHECK: Duration = Duration::from_secs(60);
 const CRYPTOS: [&str; 2] = ["ecdsa-p256", "rsa"];
 
-struct Requests(Node);
+/// Issuer and proof server requests, each over a fresh connection to exactly the address given,
+/// from a short-lived swarm with our key. Through our node's swarm, a stream to a peer may take any
+/// connection to it: the v4 and v6 proof servers usually share an identity, so the "v6" proof
+/// would come over our IPv4 connection, and vouch for the wrong address.
+struct Requests(Keypair);
+
+/// How long a request's connection may take to come up.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Host for Requests {
     fn peer_id(&self) -> PeerId {
-        self.0.peer_id()
+        self.0.public().to_peer_id()
     }
 
     async fn open(&self, addr: &Multiaddr, protocol: StreamProtocol) -> anyhow::Result<libp2p::Stream> {
-        let peer = match addr.iter().last() {
-            Some(libp2p::multiaddr::Protocol::P2p(peer)) => peer,
-            _ => anyhow::bail!("{addr} doesn't end in /p2p/<id>"),
-        };
-        self.0.dial(peer, vec![addr.clone()]).await?;
-        Ok(self.0.open_stream(peer, protocol).await?)
+        let Some(Protocol::P2p(peer)) = addr.iter().last() else { anyhow::bail!("{addr} doesn't end in /p2p/<id>") };
+        let mut swarm = libp2p::SwarmBuilder::with_existing_identity(self.0.clone())
+            .with_tokio()
+            .with_tcp(libp2p::tcp::Config::default(), libp2p::noise::Config::new, libp2p::yamux::Config::default)?
+            .with_dns()?
+            .with_behaviour(|_| libp2p_stream::Behaviour::new())?
+            .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(5)))
+            .build();
+        let mut control = swarm.behaviour().new_control();
+        swarm.dial(addr.clone())?;
+        let (connected, up) = tokio::sync::oneshot::channel();
+        // Runs until the connection closes: idle once the caller drops the stream.
+        rt::spawn(async move {
+            let mut connected = Some(connected);
+            loop {
+                match swarm.select_next_some().await {
+                    SwarmEvent::ConnectionEstablished { .. } => _ = connected.take().map(|c| c.send(Ok(()))),
+                    SwarmEvent::OutgoingConnectionError { error, .. } => {
+                        _ = connected.take().map(|c| c.send(Err(error)));
+                        return;
+                    }
+                    SwarmEvent::ConnectionClosed { num_established: 0, .. } => return,
+                    _ => {}
+                }
+            }
+        });
+        rt::timeout(CONNECT_TIMEOUT, up).await.map_err(|_| anyhow::anyhow!("connecting to {addr} timed out"))??.map_err(|e| anyhow::anyhow!("dialling {addr}: {e}"))?;
+        Ok(control.open_stream(peer, protocol).await?)
     }
 }
 
-pub(crate) fn spawn(node: WeakNode, config: Nodetrust, cert: CertHandle) {
+pub(crate) fn spawn(node: WeakNode, key: Keypair, config: Nodetrust, cert: CertHandle) {
     rt::spawn(async move {
-        if let Err(e) = run(node, config, cert).await {
+        if let Err(e) = run(node, Requests(key), config, cert).await {
             tracing::warn!("nodetrust: {e:#}");
         }
     });
 }
 
-async fn run(node: WeakNode, config: Nodetrust, handle: CertHandle) -> anyhow::Result<()> {
+async fn run(node: WeakNode, requests: Requests, config: Nodetrust, handle: CertHandle) -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.state_dir)?;
     let cryptos = CRYPTOS.iter().map(|c| nodetrust::tlskey::parse_crypto(c)).collect::<anyhow::Result<Vec<_>>>()?;
     // Proof servers vouch for the address they see us at, and the names only help if browsers
@@ -89,11 +121,11 @@ async fn run(node: WeakNode, config: Nodetrust, handle: CertHandle) -> anyhow::R
     // A certificate from a previous run names the IP we had then.
     let mut cert = match client::load_state(&config.state_dir).filter(|c| !due(c) && names_one_of(c, &ips)) {
         Some(cert) => cert,
-        None => {
-            let Some(node) = node.upgrade() else { return Ok(()) };
-            client::obtain_retrying(&Requests(node), &config.issuer, &cryptos, &config.state_dir).await
-        }
+        None => client::obtain_retrying(&requests, &config.issuer, &cryptos, &config.state_dir).await,
     };
+    // The IPs we last got a certificate for: if it doesn't name any of them (the proof servers saw
+    // us elsewhere, e.g. from inside their network), asking again only helps once they change.
+    let mut asked_for = sorted(ips);
     client::install(&handle, &cert, &config.state_dir)?;
     let mut ports = Ports::default();
     {
@@ -112,10 +144,12 @@ async fn run(node: WeakNode, config: Nodetrust, handle: CertHandle) -> anyhow::R
         let Some(node) = node.upgrade() else { return Ok(()) };
         let ips = public_ips(&node).await?;
         // Renew when due, and as soon as our IP isn't the one the certificate names.
-        if !ips.is_empty() && (due(&cert) || !names_one_of(&cert, &ips)) {
-            match client::obtain(&Requests(node.clone()), &config.issuer, &cryptos, &config.state_dir).await {
+        let ips = sorted(ips);
+        if !ips.is_empty() && (due(&cert) || (!names_one_of(&cert, &ips) && ips != asked_for)) {
+            match client::obtain(&requests, &config.issuer, &cryptos, &config.state_dir).await {
                 Ok(renewed) => {
                     cert = renewed;
+                    asked_for.clone_from(&ips);
                     client::install(&handle, &cert, &config.state_dir)?;
                     tracing::info!(name = %cert.cn, "nodetrust: obtained a new certificate");
                 }
@@ -124,7 +158,7 @@ async fn run(node: WeakNode, config: Nodetrust, handle: CertHandle) -> anyhow::R
         }
         // Advertise our names only while they point at us: withdrawn they also stop counting as
         // reachable, so we keep holding relay reservations.
-        let addrs = if names_one_of(&cert, &ips) { client::external_addrs(&cert, &ports) } else { Vec::new() };
+        let addrs = ours(client::external_addrs(&cert, &ports), &ips);
         if advertised.as_ref() != Some(&addrs) {
             tracing::info!(?addrs, "nodetrust: advertising");
             node.set_trusted_addrs(addrs.clone()).await?;
@@ -135,9 +169,25 @@ async fn run(node: WeakNode, config: Nodetrust, handle: CertHandle) -> anyhow::R
     }
 }
 
+fn sorted(mut ips: Vec<IpAddr>) -> Vec<IpAddr> {
+    ips.sort();
+    ips.dedup();
+    ips
+}
+
+/// The certificate's addresses whose names are for one of `ips`: it may also name an address the
+/// proof servers saw us at that nobody else can reach, e.g. a private one from inside their network.
+fn ours(addrs: Vec<Multiaddr>, ips: &[IpAddr]) -> Vec<Multiaddr> {
+    addrs.into_iter().filter(|a| a.iter().any(|p| matches!(p, Protocol::Dns4(n) | Protocol::Dns6(n) if label_ip(&n).is_some_and(|ip| ips.contains(&ip))))).collect()
+}
+
+fn label_ip(name: &str) -> Option<IpAddr> {
+    nodetrust::names::parse_ip_label(name.split('.').next()?)
+}
+
 /// Whether one of the certificate's names is for one of `ips`.
 fn names_one_of(cert: &client::CertState, ips: &[IpAddr]) -> bool {
-    cert.altnames.iter().filter_map(|n| nodetrust::names::parse_ip_label(n.split('.').next()?)).any(|ip| ips.contains(&ip))
+    cert.altnames.iter().filter_map(|n| label_ip(n)).any(|ip| ips.contains(&ip))
 }
 
 /// Our confirmed public IP addresses (not our nodetrust names, which would count themselves).
@@ -173,5 +223,9 @@ mod tests {
         assert!(names_one_of(&cert, &["2001:db8::1".parse().unwrap()]));
         assert!(!names_one_of(&cert, &["203.0.113.8".parse().unwrap()]));
         assert!(!names_one_of(&cert, &[]));
+
+        let addrs = ["/dns4/ip4-10-0-0-10.nt.example/tcp/4443/tls/ws", "/dns6/ip6-2001-db8-0-0-0-0-0-1.nt.example/tcp/4443/tls/ws"];
+        let addrs: Vec<Multiaddr> = addrs.iter().map(|a| a.parse().unwrap()).collect();
+        assert_eq!(ours(addrs.clone(), &["2001:db8::1".parse().unwrap()]), addrs[1..]);
     }
 }
