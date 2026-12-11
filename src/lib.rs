@@ -2312,16 +2312,42 @@ impl Node {
             }
             known.extend(addrs.into_iter().filter(|a| !known.contains(a)).collect::<Vec<_>>());
         }
-        let first = self.dial_with(peer, known.clone(), policy).await;
-        if first.is_ok() {
-            return first;
+        if policy != TorPolicy::Auto {
+            let first = self.dial_with(peer, known.clone(), policy).await;
+            if first.is_ok() {
+                return first;
+            }
+            let found: Vec<Multiaddr> = self.resolve(peer).await?.into_iter().filter(|a| !known.contains(a)).collect();
+            return match (found.is_empty(), known.is_empty()) {
+                (true, true) => Err(Error::NotFound(peer)),
+                (true, false) => first,
+                (false, _) => self.dial_with(peer, found, policy).await,
+            };
         }
-        let found: Vec<Multiaddr> = self.resolve(peer).await?.into_iter().filter(|a| !known.contains(a)).collect();
-        match (found.is_empty(), known.is_empty()) {
-            (true, true) => Err(Error::NotFound(peer)),
-            (true, false) => first,
-            (false, _) => self.dial_with(peer, found, policy).await,
+        // Tor is the last resort after looking the peer up too: what we remember can be stale,
+        // and its record names where it is now (relay circuits, typically). Taking its onion
+        // address first meant channels over Tor, which apps that turned Tor off refuse.
+        let (known_onion, known_clear): (Vec<_>, Vec<_>) = known.into_iter().partition(is_onion);
+        let mut last = None;
+        if !known_clear.is_empty() {
+            match self.dial_with(peer, known_clear.clone(), policy).await {
+                Ok(()) => return Ok(()),
+                Err(e) => last = Some(e),
+            }
         }
+        let found: Vec<Multiaddr> = self.resolve(peer).await?.into_iter().filter(|a| !known_clear.contains(a) && !known_onion.contains(a)).collect();
+        let (found_onion, found_clear): (Vec<_>, Vec<_>) = found.into_iter().partition(is_onion);
+        if !found_clear.is_empty() {
+            match self.dial_with(peer, found_clear, policy).await {
+                Ok(()) => return Ok(()),
+                Err(e) => last = Some(e),
+            }
+        }
+        let onion: Vec<Multiaddr> = known_onion.into_iter().chain(found_onion).collect();
+        if !onion.is_empty() {
+            return self.dial_with(peer, onion, policy).await;
+        }
+        Err(last.unwrap_or(Error::NotFound(peer)))
     }
 }
 
