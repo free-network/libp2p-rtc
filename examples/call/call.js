@@ -12,7 +12,7 @@ const AUDIO_P = '/call/audio';
 const REOPEN_MS = 2000;
 
 const params = new URLSearchParams(location.search);
-const nodeUrl = params.get('node') || 'ws://127.0.0.1:7700/v2';
+const nodeUrl = params.get('node') || 'ws://127.0.0.1:7700/v3';
 const $ = (id) => document.getElementById(id);
 
 let node = null;
@@ -85,12 +85,22 @@ async function connect() {
   const inPage = nodeUrl === 'browser';
   $('status').textContent = inPage ? 'starting the node in this page…' : `connecting to ${nodeUrl}…`;
   try {
-    node = inPage ? await startInPage(params) : await RtcNode.connect(nodeUrl);
+    node = inPage ? await startInPage(params) : await RtcNode.connect(nodeUrl, {
+      app: 'Call',
+      scopes: { protocols: ['/call/'], status: false },
+      // The first time, the node's user allows this page (PROTOCOL.md, Version 3).
+      onPermission: (permission) => {
+        const ask = document.createElement('button');
+        ask.textContent = 'Allow on rtc-node';
+        ask.onclick = permission.popup;
+        $('status').replaceChildren('this page needs permission to use your node: ', ask);
+      },
+    });
   } catch (e) {
     $('status').textContent = inPage
       ? `can't start the node in this page: ${e.message}`
-      : `${e.message} — is rtc-node running, and does it allow this page's origin (--allow-origin ${location.origin})?`;
-    setTimeout(connect, 3000);
+      : e.code === 'denied' ? 'not allowed on your node; reload to ask again' : `${e.message} — is rtc-node running?`;
+    if (e.code !== 'denied') setTimeout(connect, 3000);
     return;
   }
   $('status').textContent = 'connected';

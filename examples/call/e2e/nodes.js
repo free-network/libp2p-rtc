@@ -4,7 +4,6 @@ import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { APP_PORT } from '../playwright.config.js';
 
 const ROOT = resolve(import.meta.dirname, '..', '..', '..');
 export const RELAY_WS = 7720;
@@ -35,7 +34,6 @@ export default async function setup() {
 
   const dir = mkdtempSync(join(tmpdir(), 'rtc-call-e2e-'));
   const children = [];
-  const origin = `http://127.0.0.1:${APP_PORT}`;
   const start = (name, ws, args) => {
     const child = spawn(bin, ['--state-dir', join(dir, name), '--ws-listen', `127.0.0.1:${ws}`, '--dns', 'false', ...args], {
       stdio: ['ignore', 'inherit', 'inherit'],
@@ -51,7 +49,7 @@ export default async function setup() {
   const addrsFile = join(dir, 'relay', 'addrs');
   const relay = await until('the relay address', () => existsSync(addrsFile) && readFileSync(addrsFile, 'utf8').split('\n')[0]);
   await Promise.all(Object.entries(USERS).map(([name, ws]) =>
-    start(name, ws, ['--listen', '/ip4/127.0.0.1/tcp/0', '--bootstrap', relay, '--reservations', '1', '--allow-origin', origin])));
+    start(name, ws, ['--listen', '/ip4/127.0.0.1/tcp/0', '--bootstrap', relay, '--reservations', '1'])));
 
   return async () => {
     for (const child of children) child.kill();

@@ -1,6 +1,6 @@
 # The call demo on one machine: `overmind start` here (tools in `nix develop`), then open
-#   http://127.0.0.1:8080/?node=ws://127.0.0.1:7711/v2&name=Alice
-#   http://127.0.0.1:8080/?node=ws://127.0.0.1:7712/v2&name=Bob
+#   http://127.0.0.1:8080/?node=ws://127.0.0.1:7711/v3&name=Alice
+#   http://127.0.0.1:8080/?node=ws://127.0.0.1:7712/v3&name=Bob
 # A local relay serves the DHT, so peers find each other by ID without the internet.
 relay: cargo run --bin rtc-node -- --state-dir ../../.dev/call-relay --ws-listen 127.0.0.1:7710 --is-relay --port 47710 --listen /ip4/127.0.0.1/tcp/47710 --external-addr /ip4/127.0.0.1/tcp/47710 --auto-relay false --dns false
 alice: sh -c 'until [ -s ../../.dev/call-relay/addrs ]; do sleep 1; done; exec cargo run --bin rtc-node -- --state-dir ../../.dev/call-alice --ws-listen 127.0.0.1:7711 --listen /ip4/127.0.0.1/tcp/0 --bootstrap "$(head -1 ../../.dev/call-relay/addrs)" --allow-origin http://127.0.0.1:8080 --allow-origin http://localhost:8080'

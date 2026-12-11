@@ -1,7 +1,10 @@
-// A small client for rtc-node's WebSocket protocol, version 2 (PROTOCOL.md). No dependencies.
-// It uses the node's regular identity, without Tor.
+// A small client for rtc-node's WebSocket protocol, version 3 (PROTOCOL.md). No dependencies.
+// It uses the node's regular identity, without Tor, and asks the node's user for permission the
+// first time: `onPermission` gets `{ ui, popup, redirect }` to show a prompt with (popups need a
+// click). The token it gets is kept in localStorage, per node.
 //
-//   const node = await RtcNode.connect('ws://127.0.0.1:7700/v2');
+//   const node = await RtcNode.connect('ws://127.0.0.1:7700/v3', {
+//     app: 'Chat', scopes: { protocols: ['/chat/'] }, onPermission: (p) => button.onclick = p.popup });
 //   await node.register('/chat/1', (channel) => channel.addEventListener('message', ...));
 //   const channel = await node.open(peerId, '/chat/1', { hint });
 //   channel.sendJSON({ hello: 'world' });
@@ -26,24 +29,61 @@ export class RtcNode extends EventTarget {
   hint = null;
   limits = null;
 
-  /** Connects and says hello. `url` may carry `?token=…`. */
-  static async connect(url) {
+  #granted = null;         // the pending permission: { resolve, reject }
+
+  /** Connects, says hello and, if needed, gets permission. `url` may carry `?token=…` (the
+   * node's --token, which needs no permission). */
+  static async connect(url, options = {}) {
+    // A permission popup that the node sent back here with a code: the opener got the answer.
+    if (window.opener && /[#&]rtc-(code|denied)/.test(location.hash)) {
+      window.close();
+      return new Promise(() => {});
+    }
     const node = new RtcNode();
-    await node.#open(url);
+    await node.#open(url, options);
     return node;
   }
 
-  #open(url) {
+  #open(url, { app = document.title || 'An app', scopes = { protocols: ['/'], status: false }, onPermission = () => {} }) {
+    const key = `rtc-node-token:${url.split('?')[0]}`;
+    const load = () => { try { return localStorage.getItem(key); } catch { return null; } };
+    const store = (token) => { try { token ? localStorage.setItem(key, token) : localStorage.removeItem(key); } catch { /* private window */ } };
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(url, 'libp2p-rtc.v2');
+      const ws = new WebSocket(url, 'libp2p-rtc.v3');
       ws.binaryType = 'arraybuffer';
       this.#ws = ws;
       let opened = false;
       ws.onopen = async () => {
         opened = true;
         try {
+          // Back from the redirect flow: the code, if the state is the one we left with.
+          const back = new URLSearchParams(location.hash.slice(1));
+          const code = back.get('state') && back.get('state') === sessionStorage.getItem('rtc-node-state') ? back.get('rtc-code') : null;
+          if (back.has('state')) history.replaceState(null, '', location.pathname + location.search);
+          const state = crypto.randomUUID();
+          sessionStorage.setItem('rtc-node-state', state);
+          const auth = code ? { code } : load() ? { token: load() } : null;
           // Calls go over clearnet only: Tor is too slow for live media.
-          const hello = await this.request('hello', { version: 2, regular: { tor: false } });
+          let hello = await this.request('hello', {
+            version: 3, regular: { tor: false }, app, scopes, auth,
+            returnTo: location.origin + location.pathname + location.search, state,
+          });
+          if (hello.challenge) {
+            if (hello.rejected) store(null);
+            const ui = hello.challenge.ui;
+            const granted = new Promise((ok, fail) => { this.#granted = { resolve: ok, reject: fail }; });
+            onPermission({
+              ui,
+              // A popup keeps this page; blocked (no click), it falls back to the redirect.
+              popup: () => window.open(ui, 'rtc-node-permission', 'popup,width=520,height=560') || (location.href = ui),
+              redirect: () => { location.href = ui; },
+            });
+            const answer = await granted;
+            store(answer.token);
+            hello = answer.hello;
+          } else if (hello.token) {
+            store(hello.token);
+          }
           this.peerId = hello.regular.peerId;
           this.hint = hello.regular.hint;
           this.limits = hello.limits;
@@ -118,6 +158,11 @@ export class RtcNode extends EventTarget {
     }
     const channel = this.#channels.get(msg.ch);
     switch (msg.ev) {
+      case 'auth':
+        if (msg.granted) this.#granted?.resolve(msg);
+        else this.#granted?.reject(new RtcError({ code: 'denied', message: 'the node\'s user said no' }));
+        this.#granted = null;
+        break;
       case 'incoming': {
         const created = this.#channel(msg.ch, msg.peer, msg.protocol);
         const handler = this.#handlers.get(msg.protocol);

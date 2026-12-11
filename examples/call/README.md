@@ -13,7 +13,7 @@ It's plain HTML and JavaScript with no build step:
 | `index.html` | the page |
 | `call.js` | calls: ringing, joining, the moderator's state, the media mesh |
 | `media.js` | camera and microphone → VP8/Opus, and decoding and playback per participant |
-| `rtc-node.js` | a small, reusable client for rtc-node's WebSocket protocol (v2, regular identity without Tor: live media needs clearnet) |
+| `rtc-node.js` | a small, reusable client for rtc-node's WebSocket protocol (v3: asks for permission once, keeps the token; regular identity without Tor, since live media needs clearnet) |
 | `e2e/` | Playwright tests: real nodes, Chromium with a fake camera and microphone |
 
 Browsers: it needs WebCodecs with VP8 and Opus encoding (Chrome and Edge, Firefox 130+). The tests
@@ -30,13 +30,13 @@ overmind start
 
 That starts:
 - a local relay, which also serves the DHT, so peers find each other by ID without the internet;
-- two nodes, Alice (`ws://127.0.0.1:7711/v2`) and Bob (`:7712`);
+- two nodes, Alice (`ws://127.0.0.1:7711/v3`) and Bob (`:7712`);
 - a static server for the app on port 8080.
 
 Open two tabs:
 
-- http://127.0.0.1:8080/?node=ws://127.0.0.1:7711/v2&name=Alice
-- http://127.0.0.1:8080/?node=ws://127.0.0.1:7712/v2&name=Bob
+- http://127.0.0.1:8080/?node=ws://127.0.0.1:7711/v3&name=Alice
+- http://127.0.0.1:8080/?node=ws://127.0.0.1:7712/v3&name=Bob
 
 Copy Bob's ID (top right), paste it into Alice's "Call someone" box and press **Call**. Bob gets a
 ring; **Accept** it. Both tabs use the same camera, which is fine for trying it. State, including
@@ -50,21 +50,22 @@ Each person runs a node next to their browser and serves the app (or opens it fr
 hosted):
 
 ```sh
-cargo run --bin rtc-node -- --allow-origin http://127.0.0.1:8080 --allow-origin http://localhost:8080
+cargo run --bin rtc-node
 python3 -m http.server 8080 -b 127.0.0.1 -d examples/call
 ```
 
-Then open http://127.0.0.1:8080/ (the node is `ws://127.0.0.1:7700/v2` by default; pass
+Then open http://127.0.0.1:8080/ (the node is `ws://127.0.0.1:7700/v3` by default; pass
 `?node=…` otherwise). The nodes find each other by peer ID through the public bootstrap relay and
 the DHT. Behind NATs they reserve a relay slot on their own, and hole punching upgrades the call
 to a direct connection when it can.
 
 - **Hints:** a peer ID alone is enough. Pasting the other side's *hint* as well ("Your hint" on
   their page) skips the lookup and connects faster.
-- **`--allow-origin`:** browsers send the page's origin, and the node refuses origins not on this
-  list, so other websites can't use your node. List the origin the app is served from. `localhost` and `127.0.0.1` are
-  different origins to a browser; list each one you use. A 403 on the WebSocket handshake means
-  the page's origin isn't listed.
+- **Permission:** the first time, the page asks your node for permission (protocol v3): click
+  *Allow on rtc-node*, and the node's page in the popup shows the app, the page's origin and the
+  `/call/` channels it asks for. The token it gets is kept in the browser, so later visits don't
+  ask again; revoke it under *Apps* in the node's admin UI. Without a popup (blocked), the page
+  goes to the node and comes back.
 
 ## Run it with the node in the browser
 
