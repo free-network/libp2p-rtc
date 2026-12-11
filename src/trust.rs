@@ -3,6 +3,7 @@
 //! with it, and publish those addresses, so browsers, which can only dial `/tls/ws`, reach us
 //! directly. Renewed in place before it expires.
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -73,16 +74,18 @@ async fn run(node: WeakNode, config: Nodetrust, handle: CertHandle) -> anyhow::R
     let cryptos = CRYPTOS.iter().map(|c| nodetrust::tlskey::parse_crypto(c)).collect::<anyhow::Result<Vec<_>>>()?;
     // Proof servers vouch for the address they see us at, and the names only help if browsers
     // can reach us there: wait until we're publicly reachable.
-    loop {
+    let ips = loop {
         let Some(node) = node.upgrade() else { return Ok(()) };
-        if public_ip(&node).await? {
-            break;
+        let ips = public_ips(&node).await?;
+        if !ips.is_empty() {
+            break ips;
         }
         drop(node);
         rt::sleep(CHECK).await;
-    }
+    };
     let due = |c: &client::CertState| nodetrust::tlskey::renew_due(c.not_before_ms, c.not_after_ms, nodetrust::proof::now_ms());
-    let mut cert = match client::load_state(&config.state_dir).filter(|c| !due(c)) {
+    // A certificate from a previous run names the IP we had then.
+    let mut cert = match client::load_state(&config.state_dir).filter(|c| !due(c) && names_one_of(c, &ips)) {
         Some(cert) => cert,
         None => {
             let Some(node) = node.upgrade() else { return Ok(()) };
@@ -94,39 +97,71 @@ async fn run(node: WeakNode, config: Nodetrust, handle: CertHandle) -> anyhow::R
     {
         let Some(node) = node.upgrade() else { return Ok(()) };
         ports.listening(&node.listen(config.listen.clone()).await?);
-        node.set_trusted_addrs(client::external_addrs(&cert, &ports)).await?;
     }
     tracing::info!(name = %cert.cn, "nodetrust: serving secure websockets");
-    let mut advertised = true;
+    let mut advertised: Option<Vec<Multiaddr>> = None;
     loop {
-        rt::sleep(CHECK).await;
         let Some(node) = node.upgrade() else { return Ok(()) };
-        // Our names are only good while our IP is: withdraw them while it isn't confirmed (they'd
-        // otherwise count as reachable, and we'd stop holding relay reservations).
-        let public = public_ip(&node).await?;
-        if public != advertised {
-            advertised = public;
-            let addrs = if public { client::external_addrs(&cert, &ports) } else { Vec::new() };
-            node.set_trusted_addrs(addrs).await?;
-            tracing::info!(public, "nodetrust: public IPv4 address changed; advertising our names: {public}");
-        }
-        if !public || !due(&cert) {
-            continue;
-        }
-        match client::obtain(&Requests(node.clone()), &config.issuer, &cryptos, &config.state_dir).await {
-            Ok(renewed) => {
-                cert = renewed;
-                client::install(&handle, &cert, &config.state_dir)?;
-                node.set_trusted_addrs(client::external_addrs(&cert, &ports)).await?;
-                tracing::info!(name = %cert.cn, "nodetrust: renewed the certificate");
+        let ips = public_ips(&node).await?;
+        // Renew when due, and as soon as our IP isn't the one the certificate names.
+        if !ips.is_empty() && (due(&cert) || !names_one_of(&cert, &ips)) {
+            match client::obtain(&Requests(node.clone()), &config.issuer, &cryptos, &config.state_dir).await {
+                Ok(renewed) => {
+                    cert = renewed;
+                    client::install(&handle, &cert, &config.state_dir)?;
+                    tracing::info!(name = %cert.cn, "nodetrust: obtained a new certificate");
+                }
+                Err(e) => tracing::warn!("nodetrust: getting a new certificate failed: {e:#}"),
             }
-            Err(e) => tracing::warn!("nodetrust: renewal failed, keeping the old certificate: {e:#}"),
         }
+        // Advertise our names only while they point at us: withdrawn they also stop counting as
+        // reachable, so we keep holding relay reservations.
+        let addrs = if names_one_of(&cert, &ips) { client::external_addrs(&cert, &ports) } else { Vec::new() };
+        if advertised.as_ref() != Some(&addrs) {
+            tracing::info!(?addrs, "nodetrust: advertising");
+            node.set_trusted_addrs(addrs.clone()).await?;
+            advertised = Some(addrs);
+        }
+        drop(node);
+        rt::sleep(CHECK).await;
     }
 }
 
-/// A confirmed public IPv4 address (our nodetrust names, being DNS, would count themselves).
-async fn public_ip(node: &Node) -> crate::Result<bool> {
+/// Whether one of the certificate's names is for one of `ips`.
+fn names_one_of(cert: &client::CertState, ips: &[Ipv4Addr]) -> bool {
+    cert.altnames.iter().filter_map(|n| nodetrust::names::parse_ip_label(n.split('.').next()?)).any(|ip| matches!(ip, IpAddr::V4(v4) if ips.contains(&v4)))
+}
+
+/// Our confirmed public IPv4 addresses (not our nodetrust names, which would count themselves).
+async fn public_ips(node: &Node) -> crate::Result<Vec<Ipv4Addr>> {
     let (_, external) = node.listen_and_external_addrs().await?;
-    Ok(external.iter().any(|a| discovery::publicly_reachable(a) && a.iter().any(|p| matches!(p, libp2p::multiaddr::Protocol::Ip4(_)))))
+    Ok(external
+        .iter()
+        .filter(|a| discovery::publicly_reachable(a))
+        .filter_map(|a| a.iter().find_map(|p| match p {
+            libp2p::multiaddr::Protocol::Ip4(ip) => Some(ip),
+            _ => None,
+        }))
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_certificate_counts_only_for_the_ip_it_names() {
+        let cert = client::CertState {
+            cn: "abc.nt.example".into(),
+            altnames: vec!["ip4-203-0-113-7.nt.example".into()],
+            not_before_ms: 0,
+            not_after_ms: 0,
+            from_cache: false,
+            issuer: String::new(),
+            chain: String::new(),
+        };
+        assert!(names_one_of(&cert, &["198.51.100.1".parse().unwrap(), "203.0.113.7".parse().unwrap()]));
+        assert!(!names_one_of(&cert, &["203.0.113.8".parse().unwrap()]));
+        assert!(!names_one_of(&cert, &[]));
+    }
 }
