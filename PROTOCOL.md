@@ -430,6 +430,7 @@ lists them all:
   `wss-listen` (default `/ip4/0.0.0.0/tcp/4443/tls/ws`). See *Secure websockets*.
 - **Tor** (always on: every node hosts an onion service and dials onion addresses as the last
   resort): `onion-only`, `onion-port`, `tor-config`. The old `tor` option is accepted and ignored.
+- **Lag watching:** `probe`, `report`, `collector`. See *Lag reports*.
 
 ## Secure websockets
 
@@ -462,6 +463,72 @@ websockets and reached through relay circuits. Its default bootstrap relay is th
 | `peers.json` | the last 64 peers we were connected to and their addresses (`PeerBook`), to rejoin through |
 | `addrs` | with public addresses: dialable addresses, one per line (for relay operators) |
 | `tor/` | Arti state: Tor guards, directory cache, the onion service's key |
+| `probes.jsonl` | the lag probes of the last week, one JSON object per line (see *Lag reports*) |
+| `reports.json` | lag reports not sent yet (two days at most) |
+
+## Lag reports
+
+Every native node but an onion-only one measures how it reaches other peers, and sends the
+results to the lag collector (`collector/`). The collector shows network-wide figures:
+- round-trip and connect times by path;
+- how often hole punching works;
+- each relay's health.
+
+The setting `probe` turns the probes off, and `report` turns sending them off. The admin UI's
+*Lag* section shows the probes.
+
+**Probes.** Every 15 minutes, with random jitter, a node probes 2 random peers it knows but isn't
+connected to, its "buddies".
+- **Protocol:** `/libp2p-rtc/probe/1`, on a raw stream. The prober sends `u32 count` (at most 32)
+  and `count` pings of `u64 seq, u64 µs`, which the buddy echoes. Then it sends `u32 len` (at most
+  256 KiB) and `len` bytes, which the buddy answers with `u32 len`. Integers are big-endian.
+- **Buddy side:** a buddy takes one probe per peer every 10 minutes and resets any other stream.
+  Browser nodes answer probes, but don't probe.
+- **Measured:**
+  - the time to connect;
+  - the path: `direct`, `relayed`, `punched` (a relayed connection that hole punching made
+    direct) or `tor`;
+  - for relayed connections, the relay's peer id;
+  - the median and p90 round trip, and the share of pings lost;
+  - the burst's throughput;
+  - or the failure: `unreachable`, `refused`, `unsupported`, `timeout` or `reset`.
+
+**Reports.** Once an hour, a node sends that hour's probes as one JSON report:
+
+```json
+{"v":1,"reporter":[16 random bytes],"hour":492103,"version":"1b03c4c","nat":"cone",
+ "probes":[{"path":"punched","relay":"12D3KooW…","connect_ms":812,"rtt_median_ms":31.5,
+            "rtt_p90_ms":40.0,"loss":0.0,"throughput_kbps":9000,"error":null}],
+ "pow":1234567}
+```
+
+**What a report holds, and what it doesn't:**
+- `reporter` is random, and changes every UTC day and every restart. It's there so the collector
+  can count reporters.
+- `hour` counts hours since the Unix epoch. No time is finer than that.
+- `version` is the node's build. `nat` is `public`, `cone`, `symmetric` or `unknown`.
+- A report never holds a peer id, an address or an onion address. The one exception is relays'
+  peer ids: relays are public infrastructure.
+- Only the prober reports. The buddy keeps nothing, so the collector can't pair two reports into
+  "who probed whom".
+
+**Proof-of-work.** The report's SHA-256, `pow` included, must start with as many zero bits as the
+collector asks for (22 by default). `pow` is the counter that gets it there.
+
+**Sending.**
+- Each report goes to the collector's onion service on port 7701, over a Tor circuit of its own,
+  so neither its IP nor anything that links it to other reports leaves the node. The `collector`
+  setting names the onion service; the default is the public collector.
+- **Wire:** the node sends `u32 len` and the report. The collector answers two bytes: a verdict
+  and the difficulty it requires now. Verdicts: 0 accepted, 1 malformed, 2 proof-of-work too
+  weak, 3 out of time (older than 48 hours, or from the future), 4 duplicate.
+- A node seals the report again for a "too weak" verdict, and drops the report on any other
+  answer.
+- Reports that couldn't be sent wait in `reports.json` for up to 48 hours.
+
+**The collector** keeps every probe for 30 days and hourly figures for good. Its dashboards show
+medians and percentiles, so a few made-up reports barely move them. A build is only shown for
+hours in which at least 3 reporters ran it.
 
 ## Example
 

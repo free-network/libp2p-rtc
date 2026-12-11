@@ -92,8 +92,7 @@ the main things to show.
 collector could pair the two reports by hour and numbers, and so learn who probed whom.
 
 **Proof-of-work, so that made-up reports cost something:**
-- The work is hashcash over the report itself: SHA-256 of the CBOR report with `pow`, plus
-  `pow`, must have `difficulty` leading zero bits. It reuses `metering`'s `leading_zero_bits`.
+- The work is hashcash over the report itself: SHA-256 of the encoded report, `pow` included, must have `difficulty` leading zero bits. It reuses `metering`'s `leading_zero_bits`.
 - It is self-issued, so there's no round trip. It can't be bound to a challenge either, because
   challenges carry peer IDs.
 - `difficulty` starts at 22 bits, about a second on a laptop, once per batch. The collector
@@ -106,7 +105,7 @@ collector could pair the two reports by hour and numbers, and so learn who probe
 - **Transport: a raw Arti stream, not libp2p.** A libp2p connection would show our peer ID, and
   even a fresh key per report would cost a whole swarm. The node opens a `DataStream` to
   `<collector>.onion:7701` through `Tor::isolated()`, so it gets its own circuit. It sends a
-  length-prefixed CBOR report; the collector answers with a status byte and, as CBOR, the
+  length-prefixed JSON report; the collector answers with a status byte and the
   difficulty it requires.
 - If Tor isn't ready, or the collector is down, the report is kept and sent later, for up to
   48 hours.
@@ -190,15 +189,21 @@ collector could pair the two reports by hour and numbers, and so learn who probe
 - A node that is the only one on a rare build can be picked out within one day. The fix is to
   report only builds at least N nodes report, which the collector can decide when it shows them.
 
-## Open questions
+## Decisions
 
-1. **Are reports on by default?**
-   - Recommended: on for relays (`--is-relay`), and off for everyone else until the user turns
-     them on, in the admin UI or in Spore's settings.
-   - The alternative is on for everyone, with the setting to turn them off. That gives far more
-     data, and the privacy table above is what makes it acceptable.
-2. **Where does the dashboard live?**
-   - Recommended: public, on a name like `lag.<domain>`, so problems are visible to everyone.
-   - The alternative is reachable only from the infra network.
-3. **Where is the collector hosted?** On the prod container next to the relay, or on a host of
-   its own (it needs little).
+1. **Reports are on for every node by default**, relays and everyone else. `--report false`
+   turns them off, and so does onion-only mode.
+2. **The dashboard is public.** It runs on the prod host behind the Cloudflare tunnel; the
+   hostname is set in the tunnel's ingress.
+3. **The collector runs next to the prod relay**, on `freenet-prod-mkg`
+   (`services.rtc-collector`).
+
+## Where the build differs from this plan
+
+- **Reports are JSON, not CBOR.** They're small, and JSON matches the rest of the node's formats
+  (metering uses it too). A strict schema (`deny_unknown_fields`) rejects any field the format
+  doesn't name.
+- **No Docker image for the collector** yet: it's deployed with Nix. It can be added next to
+  rtc-node's image if someone else wants to run one.
+- **The local store is two files**, `probes.jsonl` and `reports.json`, with the outbox in its own
+  file, rather than one ring buffer.

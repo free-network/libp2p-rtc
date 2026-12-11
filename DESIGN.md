@@ -260,6 +260,10 @@ Browsers (wasm) have no Tor.
 5. **Datagrams** upstream.
 6. **Tor (built, always on)** on `arti-client`, with onion-only mode; every node, relays
    included, publishes an onion address. Open: signalling over Tor.
+7. **Lag watching (built).** Nodes probe random peers (`src/probe.rs`) and report the results
+   anonymously, over Tor, to the lag collector (`collector/`), which shows network-wide figures:
+   RTT and connect time by path, hole punching, relay health. Design and privacy:
+   `plans/lag-watching.md`; wire format: PROTOCOL.md, *Lag reports*.
 
 ## Risks and open questions
 

@@ -504,7 +504,8 @@ async fn probes_reach_the_collector_as_anonymous_reports() {
     let exe = std::path::Path::new(env!("CARGO_BIN_EXE_rtc-node")).with_file_name(format!("rtc-collector{}", std::env::consts::EXE_SUFFIX));
     if !exe.exists() {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let built = std::process::Command::new(cargo).args(["build", "-p", "rtc-collector"]).status().unwrap();
+        let release = exe.components().any(|c| c.as_os_str() == "release");
+        let built = std::process::Command::new(cargo).args(["build", "-p", "rtc-collector"]).args(release.then_some("--release")).status().unwrap();
         assert!(built.success(), "building rtc-collector");
     }
     let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();

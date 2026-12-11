@@ -29,6 +29,10 @@ UPnP or `--external-ip`) it relays for others too; `--is-relay` makes it a relay
 `nixosModules.relay`). Its admin web UI (status, connection graph, settings) is on the same port:
 `http://127.0.0.1:7700/`. For development, `overmind start` runs it under `cargo watch`.
 
+Nodes measure how they reach random peers and send the results, anonymously and over Tor, to
+the lag collector ([`collector/`](collector/), PROTOCOL.md *Lag reports*); `--report false` keeps
+them local.
+
 Every push to `trunk` publishes static binaries for Linux, macOS and Windows as the
 [`nightly`](https://github.com/free-network/libp2p-rtc/releases/tag/nightly) release. Those
 binaries update themselves: hourly, they compare their own SHA-256 with the one in the release's

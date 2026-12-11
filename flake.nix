@@ -41,6 +41,7 @@
                   ./vendor
                   ./web/Cargo.toml
                   ./web/src
+                  ./collector
                 ];
               };
               cargoLock = {
@@ -51,6 +52,13 @@
               # so overrideAttrs { buildFeatures = …; } has no effect.
               buildFeatures = features;
               checkFeatures = features;
+              # rtc-node and the lag collector (collector/): the end-to-end test runs both.
+              cargoBuildFlags = [
+                "-p"
+                "libp2p-rtc"
+                "-p"
+                "rtc-collector"
+              ];
               # The tests' rtc-nodes run Tor; Arti refuses the sandbox's build dir as too open.
               ARTI_FS_DISABLE_PERMISSION_CHECKS = "yes";
               # nixpkgs sets AWS_LC_SYS_USE_SYSTEM=1; rustls (QUIC) links this instead of a vendored build.
@@ -93,6 +101,8 @@
                   ./vendor
                   ./web/Cargo.toml
                   ./web/src
+                  ./collector/Cargo.toml
+                  ./collector/src
                   ./web/ts
                   ./web/package.json
                   ./web/tsconfig.json
@@ -130,6 +140,8 @@
       # services.libp2p-rtc-relay (nix/relay-module.nix): the self-updating nightly build by
       # default, or this flake's package with `package = libp2p-rtc.packages.<system>.default`.
       nixosModules.relay = ./nix/relay-module.nix;
+      # services.rtc-collector (nix/collector-module.nix): the lag collector, from `package`.
+      nixosModules.collector = ./nix/collector-module.nix;
 
       checks = forAll (pkgs: {
         vm = import ./nix/vm-test.nix {
