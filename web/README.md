@@ -18,6 +18,10 @@ await channel.write('hello');
 `node` events. Channels: `send` (drops without credit), `write`, `close`, `reset`, `credit`,
 events `message`, `eof`, `stalled`, `resumed`, `credit`, `closed`.
 
+Browsers have no Tor. The options of rtc-node's protocol v2 are accepted as far as that goes:
+`start({ regular: { tor: false } })` and `open(peer, protocol, { tor: 'never' | 'auto' })` work;
+`regular: { tor: true }`, `onionOnly: true` and `tor: 'only'` fail with `tor_unavailable`.
+
 Build: `nix build .#web` (`result/` is the package), or by hand:
 
 ```sh

@@ -36,7 +36,17 @@ export interface StartOptions {
   key?: Uint8Array;
   /** Where to load the wasm module from, if not next to this file. */
   wasm?: string | URL;
+  /** As in rtc-node's protocol v2. Browsers have no Tor: `false` (the default here) is all
+   * they can do, and `true` fails with `tor_unavailable`. */
+  regular?: { tor?: boolean };
+  /** An onion-only identity: needs Tor, which browsers don't have (`tor_unavailable`). */
+  onionOnly?: boolean;
 }
+
+/** Whether a channel may run over Tor, as in rtc-node's protocol v2. */
+export type TorPolicy = 'auto' | 'never' | 'only';
+
+const noTor = (what: string) => new RtcError({ code: 'tor_unavailable', message: `${what} needs Tor, which browsers don't have` });
 
 const SAVE_EVERY_MS = 30_000;
 let loaded: Promise<unknown> | undefined;
@@ -53,6 +63,8 @@ export class RtcNode extends EventTarget {
   private saver?: ReturnType<typeof setInterval>;
 
   static async start(options: StartOptions = {}): Promise<RtcNode> {
+    if (options.onionOnly) throw noTor('an onion-only identity');
+    if (options.regular?.tor) throw noTor('regular.tor');
     loaded ??= init(options.wasm ? { module_or_path: options.wasm } : undefined);
     await loaded;
     const node = new RtcNode();
@@ -80,8 +92,10 @@ export class RtcNode extends EventTarget {
     }
   }
 
-  /** Opens a channel to `peer` (connecting first; `hint` speeds that up). */
-  async open(peer: string, protocol: string, { hint }: { hint?: string } = {}): Promise<RtcChannel> {
+  /** Opens a channel to `peer` (connecting first; `hint` speeds that up). Browsers never use
+   * Tor, so `tor: 'only'` fails with `tor_unavailable`. */
+  async open(peer: string, protocol: string, { hint, tor }: { hint?: string; tor?: TorPolicy } = {}): Promise<RtcChannel> {
+    if (tor === 'only') throw noTor("tor: 'only'");
     try {
       return new RtcChannel(await this.wasm.open(peer, protocol, hint), this.nextId++);
     } catch (e) {
