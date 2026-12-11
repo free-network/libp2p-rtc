@@ -75,7 +75,8 @@ Browsers can't be dialled, so they reach each other through relay circuits, over
 websockets: the public relay by default, or `?bootstrap=<relay multiaddr>` (repeatable). The
 identity is kept in localStorage, one per `?name=`, so two tabs can call each other.
 
-Build the SDK into `web/` (tools in `nix develop .#web`) and serve the repo root:
+It's hosted at <https://free-network.github.io/libp2p-rtc/examples/call/?node=browser>. To run
+it yourself, build the SDK into `web/` (tools in `nix develop .#web`) and serve the repo root:
 
 ```sh
 cargo build --release --target wasm32-unknown-unknown -p libp2p-rtc-web

@@ -9,6 +9,9 @@ Browsers run the same node as [`@libp2p-rtc/web`](web/) (wasm, over secure webso
 with the TypeScript API apps use with rtc-node. Publicly reachable nodes get certificates from
 [nodetrust](https://github.com/mkg20001/rust-libp2p-nodetrust) so browsers can dial them.
 
+Site: <https://free-network.github.io/libp2p-rtc/>, with the protocol, the SDK's API reference
+and the call example running in the browser (built by CI from `site/`).
+
 Built as a drop-in for WebRTC in [spore](https://github.com/scobru/spore); see
 [DESIGN.md](DESIGN.md) for the design, status and roadmap.
 

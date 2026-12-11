@@ -1,0 +1,9 @@
+{
+  "name": "libp2p-rtc-site",
+  "private": true,
+  "description": "The GitHub Pages site: build.sh renders the docs, TypeDoc the SDK's API.",
+  "devDependencies": {
+    "typedoc": "0.28.20",
+    "typescript": "5.9.3"
+  }
+}

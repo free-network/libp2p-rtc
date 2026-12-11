@@ -5,3 +5,4 @@ result-*
 /examples/call/node_modules
 /examples/call/test-results
 /examples/call/playwright-report
+/_site

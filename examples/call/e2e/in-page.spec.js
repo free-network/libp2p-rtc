@@ -7,8 +7,9 @@ async function user(browser, name) {
   const page = await context.newPage();
   page.on('pageerror', (e) => console.log(`[${name}] page error: ${e.message}`));
   const label = name[0].toUpperCase() + name.slice(1);
-  const bootstrap = encodeURIComponent(process.env.RELAY_ADDR);
-  await page.goto(`index.html?node=browser&name=${label}&bootstrap=${bootstrap}`);
+  // Without RELAY_ADDR, the SDK's default: the public relay.
+  const bootstrap = process.env.RELAY_ADDR ? `&bootstrap=${encodeURIComponent(process.env.RELAY_ADDR)}` : '';
+  await page.goto(`index.html?node=browser&name=${label}${bootstrap}`);
   await expect(page.locator('#status')).toHaveText('connected');
   const debug = () => page.evaluate(() => window.callDebug());
   // Reachable once our hint (`rtc1.` + a base64url peer record) names a circuit through the relay.
