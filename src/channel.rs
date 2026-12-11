@@ -349,6 +349,13 @@ pub(crate) struct Resumable {
     pub(crate) closed: broadcast::Sender<PeerId>,
 }
 
+impl Resumable {
+    /// Whether a channel to `peer` asked for Tor only, so its Tor connection must stay.
+    pub(crate) fn wants_tor(&self, peer: PeerId) -> bool {
+        self.channels.values().any(|(p, policy, _)| *p == peer && *policy == TorPolicy::Only)
+    }
+}
+
 impl Default for Resumable {
     fn default() -> Self {
         Self { channels: HashMap::new(), addrs: HashMap::new(), closed: broadcast::channel(64).0 }
@@ -367,14 +374,32 @@ impl Node {
     /// channel keeps to it: it resumes only on connections the policy allows.
     pub async fn open_channel_with(&self, peer: PeerId, protocol: &str, policy: TorPolicy) -> Result<Channel> {
         let protocol = parse_protocol(protocol)?;
-        let mut stream = self.open_stream(peer, protocol.clone(), policy).await?;
         let id = random_id();
-        write_frame(&mut stream, &Frame::Hello { id, received: 0 }, peer, &self.meter).await?;
-        match handshake(&mut stream, peer, &self.meter).await? {
-            Some(Frame::Hello { id: theirs, received: 0 }) if theirs == id => {}
-            Some(Frame::Reset) | None => return Err(Error::OpenChannel(format!("{peer} refused the channel"))),
-            Some(other) => return Err(Error::OpenChannel(format!("{peer} answered {other:?} to HELLO"))),
-        }
+        // The connection can close under the handshake: hole punching replacing a relayed one,
+        // or a clearnet one replacing Tor (`upgrade`). Once more, then, on what's there now; a
+        // RESET is the peer's answer and final.
+        let mut attempt = 0;
+        let stream = loop {
+            attempt += 1;
+            let tried = async {
+                let mut stream = self.open_stream(peer, protocol.clone(), policy).await?;
+                write_frame(&mut stream, &Frame::Hello { id, received: 0 }, peer, &self.meter).await?;
+                let answer = handshake(&mut stream, peer, &self.meter).await?;
+                Ok::<_, Error>((stream, answer))
+            };
+            match tried.await {
+                Ok((stream, Some(Frame::Hello { id: theirs, received: 0 }))) if theirs == id => break stream,
+                Ok((_, Some(Frame::Reset))) => return Err(Error::OpenChannel(format!("{peer} refused the channel"))),
+                Ok((_, Some(other))) => return Err(Error::OpenChannel(format!("{peer} answered {other:?} to HELLO"))),
+                Ok((_, None)) if attempt > 1 => return Err(Error::OpenChannel(format!("{peer} refused the channel (closed the stream)"))),
+                Err(e @ (Error::Io(_) | Error::OpenChannel(_))) if attempt == 1 => {
+                    tracing::debug!(%peer, error = %e, "opening a channel failed, trying again");
+                }
+                Ok((_, None)) => tracing::debug!(%peer, "channel stream closed during HELLO, trying again"),
+                Err(e) => return Err(e),
+            }
+            crate::rt::sleep(Duration::from_millis(200)).await;
+        };
         let (channel, driver) = Driver::new(self.clone(), id, peer, protocol, true, policy);
         crate::rt::spawn(driver.run(Attach { stream, peer_received: 0, say_hello: false }));
         Ok(channel)

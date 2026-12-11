@@ -338,6 +338,16 @@ The node makes the reachability decisions itself:
 - **Connections** close on the idle timeout. Apps don't disconnect peers.
 - **Hole punching.** When DCUtR succeeds, the relayed connection is closed, and its channels
   resume on the direct one.
+- **Off Tor.** About once a minute, the node looks for peers it reaches only over Tor.
+  - **How:** it dials their clearnet addresses: what it remembers, its peer book, and a fresh
+    lookup. Direct addresses count, and so do relay circuits, except through relays the node
+    reaches over Tor itself.
+  - **On success:** the Tor connection is closed, and its channels resume on the new connection.
+    A channel to that peer opened with `tor: "only"` keeps the Tor connection.
+  - **On failure:** the peer is left alone for 2 minutes, doubling up to 30.
+  - **Never:** in onion-only mode.
+- **Dialling order.** Clearnet addresses we remember come first, then what a lookup finds, and
+  onion addresses last.
 - **Relay list.** `relays.json` in the state dir starts from the built-in bootstrap relays and
   grows from relay announcements. At startup the node connects to a few of them, which is also
   how it joins the announcement topic. After a failed dial or reservation a relay is left alone

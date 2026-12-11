@@ -31,6 +31,7 @@ mod discovery;
 pub use discovery::decode_hint;
 pub use autorelay::{AutoRelay, KnownRelay, RelayBook, BOOTSTRAP_RELAYS};
 mod mesh;
+mod upgrade;
 pub mod graph;
 pub use mesh::{KnownPeer, PeerBook};
 mod channel;
@@ -156,6 +157,9 @@ pub struct Config {
     /// Peers to stay directly connected to, relays included, so the network holds together
     /// without them (see `mesh`). 0 only connects when asked.
     pub mesh_peers: usize,
+    /// How often to look for peers reached only over Tor and try to reach them on clearnet
+    /// (see `upgrade`); `None` never does. Onion-only nodes never do either way.
+    pub tor_upgrade_every: Option<Duration>,
     pub idle_timeout: Duration,
     /// Resolve `/dns*` multiaddrs with the system resolver. Off for IP-only setups without one.
     pub dns: bool,
@@ -204,6 +208,7 @@ impl Config {
             upnp: !cfg!(target_arch = "wasm32"),
             mdns: !cfg!(target_arch = "wasm32"),
             mesh_peers: mesh::TARGET,
+            tor_upgrade_every: (!cfg!(target_arch = "wasm32")).then_some(upgrade::EVERY),
             idle_timeout: Duration::from_secs(60),
             dns: true,
             hole_punching: true,
@@ -325,6 +330,8 @@ enum Command {
     WaitIdentified { peer: PeerId, reply: oneshot::Sender<()> },
     Metering { peer: PeerId, request: metering::Request, reply: oneshot::Sender<Result<metering::Response>> },
     Disconnect(PeerId),
+    /// Closes one connection (e.g. a Tor one once the peer is reachable on clearnet).
+    Close(ConnectionId),
     /// Dials through `via` may be tried again at once (see [`DIAL_BACKOFF`]): we paid it.
     ForgetDialFailures { via: PeerId },
     /// Peers we know addresses of and aren't connected to, and our NAT ([`probe`]).
@@ -616,9 +623,12 @@ impl Node {
             }
             None => event_rx,
         };
-        // An onion-only node's timing would give it away.
+        // An onion-only node's timing would give it away, and it has no clearnet to move to.
         if !onion_only {
             probe::serve(&node)?;
+            if let Some(every) = config.tor_upgrade_every {
+                upgrade::spawn(node.downgrade(), every);
+            }
         }
         Ok((node, event_rx))
     }
@@ -1582,6 +1592,9 @@ impl EventLoop {
             Command::Shutdown(_) => unreachable!("handled in run"),
             Command::Disconnect(peer) => {
                 let _ = self.swarm.disconnect_peer_id(peer); // Err just means not connected
+            }
+            Command::Close(id) => {
+                self.swarm.close_connection(id);
             }
             Command::ForgetDialFailures { via } => {
                 self.dial_failures.retain(|_, f| !f.addrs.iter().any(|a| relay_of(a).is_some_and(|(relay, _)| relay == via)));

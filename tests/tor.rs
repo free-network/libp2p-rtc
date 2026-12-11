@@ -95,3 +95,49 @@ async fn tor_only_channels_take_the_onion_path_next_to_clearnet() {
     a_ch.send(b"over tor").await.unwrap();
     assert_eq!(timeout(minutes(1), b_ch.recv()).await.unwrap().unwrap().unwrap(), b"over tor");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Tor network"]
+async fn peers_reached_over_tor_move_to_clearnet() {
+    use libp2p_rtc::{ConnectionKind, TorPolicy};
+    let _ = tracing_subscriber::fmt().with_env_filter("libp2p_rtc=info").try_init();
+    let minutes = |m: u64| Duration::from_secs(60 * m);
+    let node = |name: &str| {
+        let mut config = Config::new(Keypair::generate_ed25519());
+        config.onion = onion_config(name);
+        (config.upnp, config.mdns, config.mesh_peers, config.relay) = (false, false, 0, None);
+        config.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        config.tor_upgrade_every = Some(Duration::from_secs(2));
+        config
+    };
+    let (a, _a_events) = Node::start(node("ua")).await.unwrap();
+    let (b, _b_events) = Node::start(node("ub")).await.unwrap();
+    let mut b_in = b.accept("/test/tor/2").unwrap();
+    let onion: Vec<_> = b.listen_addrs().await.unwrap().into_iter().filter(|a| a.to_string().starts_with("/onion3/")).collect();
+
+    // Reach B over Tor only (as when its clearnet addresses were stale), with a channel open.
+    timeout(minutes(5), async {
+        while let Err(e) = a.dial_with(b.peer_id(), onion.clone(), TorPolicy::Only).await {
+            println!("dial failed, retrying: {e}");
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    })
+    .await
+    .expect("onion service never became reachable");
+    let kinds = |s: libp2p_rtc::Status| s.connections.into_iter().filter(|c| c.peer == b.peer_id()).map(|c| c.kind).collect::<Vec<_>>();
+    assert_eq!(kinds(a.status().await.unwrap()), vec![ConnectionKind::Tor]);
+    let mut a_ch = timeout(minutes(1), a.open_channel(b.peer_id(), "/test/tor/2")).await.unwrap().unwrap();
+    let mut b_ch = timeout(minutes(1), b_in.next()).await.unwrap().unwrap();
+
+    // A finds B's clearnet address (identify told it) and moves over; the Tor connection closes.
+    timeout(minutes(1), async {
+        while kinds(a.status().await.unwrap()) != vec![ConnectionKind::Direct] {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("still on Tor");
+    // The channel resumed on the direct connection.
+    a_ch.send(b"on clearnet").await.unwrap();
+    assert_eq!(timeout(minutes(1), b_ch.recv()).await.unwrap().unwrap().unwrap(), b"on clearnet");
+}
