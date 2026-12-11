@@ -2132,6 +2132,8 @@ mod tests {
     async fn start_installs_a_crypto_provider_when_the_app_links_two() {
         // This test binary links both rustls providers (ring via dev-dependencies), like spore.
         let mut config = Config::new(Keypair::generate_ed25519());
+        let dir = std::env::temp_dir().join("libp2p-rtc-tests").join(config.keypair.public().to_peer_id().to_string());
+        config.onion = OnionConfig { offline: true, ..OnionConfig::in_dir(dir) };
         (config.dns, config.upnp, config.mdns, config.mesh_peers) = (false, false, false, 0);
         config.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
         let _node = Node::start(config).await.unwrap();
