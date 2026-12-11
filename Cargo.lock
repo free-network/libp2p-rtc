@@ -3592,6 +3592,7 @@ dependencies = [
  "futures-timer",
  "getrandom 0.4.4",
  "hmac 0.13.0",
+ "js-sys",
  "libp2p",
  "libp2p-stream",
  "nodetrust",
@@ -3614,6 +3615,7 @@ dependencies = [
  "tor-rtcompat",
  "tracing",
  "tracing-subscriber",
+ "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-time",
 ]

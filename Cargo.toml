@@ -63,6 +63,9 @@ futures-timer = { version = "3", features = ["wasm-bindgen"] }
 getrandom = { version = "0.4", features = ["wasm_js"] }
 libp2p = { version = "0.57", features = ["websocket-websys"] }
 wasm-bindgen-futures = "0.4"
+# The page's location: plain websockets only from loopback pages (platform::browser_dialable).
+js-sys = "0.3"
+wasm-bindgen = "=0.2.108"
 
 [dev-dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring"] }

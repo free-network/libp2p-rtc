@@ -1077,8 +1077,9 @@ fn build_swarm(config: &Config, ledger: &Shared<Ledger>, relaying: &Arc<AtomicBo
     Ok(libp2p::SwarmBuilder::with_existing_identity(config.keypair.clone())
         .with_wasm_bindgen()
         .with_other_transport(|key| {
+            let websocket = platform::BrowserDialable { inner: libp2p::websocket_websys::Transport::default(), page_on_loopback: platform::page_on_loopback() };
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                libp2p::websocket_websys::Transport::default()
+                websocket
                     .upgrade(libp2p::core::upgrade::Version::V1)
                     .authenticate(noise::Config::new(key)?)
                     .multiplex(yamux::Config::default())
