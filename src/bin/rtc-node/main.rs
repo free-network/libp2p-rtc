@@ -54,6 +54,10 @@ pub struct App {
     pub stop: watch::Receiver<bool>,
     pub restart: mpsc::UnboundedSender<()>,
     pub sessions: AtomicUsize,
+    /// The running Tor client; v2 sessions' onion-only nodes use isolated copies of it.
+    pub tor: libp2p_rtc::Tor,
+    /// Arti's directories (`<state-dir>/tor`).
+    pub tor_dir: PathBuf,
 }
 
 fn main() -> ExitCode {
@@ -213,7 +217,8 @@ async fn serve(
         _ => libp2p_rtc::Tor::start(&config.onion).await.map_err(|e| format!("Tor: {e}"))?,
     };
     config.onion.tor = Some(running.clone());
-    *tor = Some((key, running));
+    let tor_dir = config.onion.state_dir.parent().map(Path::to_path_buf).unwrap_or_else(|| state_dir.join("tor"));
+    *tor = Some((key, running.clone()));
     config.ledger = load_json(&state_dir.join("ledger.json"))?;
     config.peers = load_json(&state_dir.join("peers.json"))?;
     if let Some(auto_relay) = &mut config.auto_relay {
@@ -250,6 +255,8 @@ async fn serve(
         stop,
         restart,
         sessions: AtomicUsize::new(0),
+        tor: running,
+        tor_dir,
     });
 
     // Node events go to every session; any of them may change our addresses, and so our hint.
@@ -274,7 +281,7 @@ async fn serve(
                     && let Ok(hint) = node.hint().await
                 {
                     addrs = current;
-                    let _ = events.send(json!({ "ev": "hint", "hint": hint }).to_string().into());
+                    // Sessions watch it and send each app the hint of the identity it uses.
                     hint_tx.send_replace(hint);
                 }
             }
@@ -293,7 +300,8 @@ async fn serve(
     };
 
     let router = Router::new()
-        .route("/v1", get(websocket))
+        .route("/v1", get(websocket_v1))
+        .route("/v2", get(websocket_v2))
         .route("/", get(admin::ui))
         .route("/admin", get(admin::show))
         .route("/admin/graph", get(admin::graph))
@@ -406,12 +414,33 @@ fn host_is_literal(host: &str) -> bool {
     name == "localhost" || name.parse::<std::net::IpAddr>().is_ok()
 }
 
+async fn websocket_v1(
+    state: State<Arc<App>>,
+    from: ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    query: Query<std::collections::HashMap<String, String>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    websocket(state, from, headers, query, upgrade, 1).await
+}
+
+async fn websocket_v2(
+    state: State<Arc<App>>,
+    from: ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    query: Query<std::collections::HashMap<String, String>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    websocket(state, from, headers, query, upgrade, 2).await
+}
+
 async fn websocket(
     State(app): State<Arc<App>>,
     ConnectInfo(_from): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(query): Query<std::collections::HashMap<String, String>>,
     upgrade: WebSocketUpgrade,
+    version: u8,
 ) -> Response {
     if !origin_allowed(&app, &headers) {
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
@@ -423,12 +452,12 @@ async fn websocket(
         }
     }
     upgrade
-        .protocols(["libp2p-rtc.v1"])
+        .protocols([if version == 1 { "libp2p-rtc.v1" } else { "libp2p-rtc.v2" }])
         .max_message_size(4 + MAX_MESSAGE)
         .max_frame_size(4 + MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             app.sessions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            session::run(socket, app.clone()).await;
+            session::run(socket, app.clone(), version).await;
             app.sessions.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         })
 }

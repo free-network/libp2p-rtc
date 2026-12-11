@@ -54,8 +54,10 @@ struct Client {
     next_id: u64,
 }
 
+/// `query`: `?…` for /v1, or a path such as `/v2`.
 async fn connect(addr: SocketAddr, query: &str) -> Result<Ws, tokio_tungstenite::tungstenite::Error> {
-    tokio_tungstenite::connect_async(format!("ws://{addr}/v1{query}")).await.map(|(ws, _)| ws)
+    let path = if query.starts_with('/') { query.to_owned() } else { format!("/v1{query}") };
+    tokio_tungstenite::connect_async(format!("ws://{addr}{path}")).await.map(|(ws, _)| ws)
 }
 
 impl Client {
@@ -102,7 +104,14 @@ impl Client {
         serde_json::from_str(message.to_text().unwrap()).unwrap()
     }
 
-    async fn request(&mut self, mut request: Value) -> Value {
+    async fn request(&mut self, request: Value) -> Value {
+        let reply = self.try_request(request.clone()).await;
+        assert!(reply.get("err").is_none(), "{request} failed: {reply}");
+        reply["ok"].clone()
+    }
+
+    /// The whole reply: `ok` or `err`.
+    async fn try_request(&mut self, mut request: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
         request["id"] = json!(id);
@@ -110,9 +119,7 @@ impl Client {
         let message = self
             .next(|m| matches!(m, Message::Text(t) if serde_json::from_str::<Value>(t).unwrap()["id"] == id))
             .await;
-        let reply: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
-        assert!(reply.get("err").is_none(), "{request} failed: {reply}");
-        reply["ok"].clone()
+        serde_json::from_str(message.to_text().unwrap()).unwrap()
     }
 
     async fn send(&mut self, ch: u64, payload: &[u8]) {
@@ -247,4 +254,61 @@ async fn apps_talk_through_two_nodes_and_admin_turns_on_relaying() {
     assert_eq!(shown["effective"]["auto-relay"], false);
     let file: Value = serde_json::from_slice(&std::fs::read(a.dir.join("config.json")).unwrap()).unwrap();
     assert_eq!(file["is-relay"], true);
+}
+
+fn hint_addrs(hint: &Value) -> Vec<String> {
+    let (_, addrs) = libp2p_rtc::decode_hint(hint.as_str().unwrap()).unwrap();
+    addrs.iter().map(ToString::to_string).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_sessions_choose_identities_and_tor() {
+    let (a, b) = (NodeProc::start("v2a"), NodeProc::start("v2b"));
+    let (mut wa, mut wb) = (Client::new(a.ws, "/v2").await, Client::new(b.ws, "/v2").await);
+
+    // The version must match the endpoint, and a session needs at least one identity.
+    let wrong = wa.try_request(json!({ "op": "hello", "version": 1 })).await;
+    assert_eq!(wrong["err"]["code"], "bad_request");
+    let mut none = Client::new(a.ws, "/v2").await;
+    let none = none.try_request(json!({ "op": "hello", "version": 2, "regular": false })).await;
+    assert_eq!(none["err"]["code"], "bad_request");
+
+    // A: the regular identity without Tor, plus an onion-only one.
+    let a_hello = wa.request(json!({ "op": "hello", "version": 2, "regular": { "tor": false }, "onionOnly": true })).await;
+    let (regular, onion) = (&a_hello["regular"], &a_hello["onion"]);
+    assert_eq!(a_hello["limits"]["window"], 16);
+    assert_ne!(regular["peerId"], onion["peerId"], "the onion identity is its own");
+    assert!(hint_addrs(&regular["hint"]).iter().all(|a| !a.starts_with("/onion3/")), "{regular}");
+    let onion_addrs = hint_addrs(&onion["hint"]);
+    assert!(!onion_addrs.is_empty() && onion_addrs.iter().all(|a| a.starts_with("/onion3/")), "{onion_addrs:?}");
+    assert_eq!(wa.request(json!({ "op": "get_node_hint" })).await["onion"]["peerId"], onion["peerId"]);
+    wa.request(json!({ "op": "register", "protocol": ECHO })).await;
+
+    // B: the default, the regular identity with Tor.
+    let b_hello = wb.request(json!({ "op": "hello", "version": 2 })).await;
+    assert_eq!(b_hello["onion"], Value::Null);
+    assert!(hint_addrs(&b_hello["regular"]["hint"]).iter().any(|a| a.starts_with("/onion3/")));
+
+    // A's regular hint has no onion address, so B can't insist on Tor; the clearnet works.
+    let open = json!({ "op": "open", "peer": regular["peerId"], "protocol": ECHO, "hint": regular["hint"], "tor": "only" });
+    assert_eq!(wb.try_request(open).await["err"]["code"], "dial_failed");
+    let opened = wb.request(json!({ "op": "open", "peer": regular["peerId"], "protocol": ECHO, "hint": regular["hint"] })).await;
+    let incoming = wa.event("incoming", None).await;
+    assert_eq!((incoming["as"].as_str(), &incoming["peer"]), (Some("regular"), &b_hello["regular"]["peerId"]));
+    wb.send(opened["ch"].as_u64().unwrap(), b"hi").await;
+    assert_eq!(wa.data(incoming["ch"].as_u64().unwrap()).await, b"hi");
+
+    // A can't ask for what its identities don't have.
+    let open = |tor: &str, ident: &str| json!({ "op": "open", "peer": b_hello["regular"]["peerId"], "protocol": ECHO, "tor": tor, "as": ident });
+    assert_eq!(wa.try_request(open("only", "regular")).await["err"]["code"], "tor_policy");
+    assert_eq!(wa.try_request(open("never", "onion")).await["err"]["code"], "tor_policy");
+    let status = wa.request(json!({ "op": "status", "as": "onion" })).await;
+    assert_eq!(status["peer_id"], onion["peerId"]);
+
+    // An onion-only session on B: no regular identity, so no node events and no regular hint.
+    let mut wo = Client::new(b.ws, "/v2").await;
+    let o_hello = wo.request(json!({ "op": "hello", "version": 2, "regular": false, "onionOnly": true })).await;
+    assert_eq!(o_hello["regular"], Value::Null);
+    let reply = wo.try_request(json!({ "op": "open", "peer": regular["peerId"], "protocol": ECHO, "as": "regular" })).await;
+    assert_eq!(reply["err"]["code"], "tor_policy");
 }

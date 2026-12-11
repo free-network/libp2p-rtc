@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures::{AsyncReadExt, AsyncWriteExt, SinkExt, StreamExt};
-use libp2p_rtc::{Channel, ChannelState, CloseReason, Error, PeerId, RawStream, MAX_MESSAGE, WINDOW};
+use libp2p_rtc::{Channel, ChannelState, CloseReason, Error, Node, PeerId, RawStream, TorPolicy, MAX_MESSAGE, WINDOW};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -59,6 +59,67 @@ impl From<CloseReason> for ApiError {
     }
 }
 
+/// Which of a session's identities: the node's own, or the session's onion-only one (v2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum As {
+    Regular,
+    Onion,
+}
+
+impl As {
+    fn name(self) -> &'static str {
+        match self {
+            As::Regular => "regular",
+            As::Onion => "onion",
+        }
+    }
+}
+
+/// The node's own identity, as this session uses it.
+struct Regular {
+    node: Node,
+    /// `Never` when the session asked for the regular identity without Tor, else `Auto`.
+    policy: TorPolicy,
+}
+
+/// A v2 session's own onion-only node: an ephemeral peer id and onion address, for as long as
+/// the session lasts.
+struct Onion {
+    node: Node,
+    tor: libp2p_rtc::Tor,
+    nickname: String,
+}
+
+impl Onion {
+    async fn start(app: &App) -> Result<Onion, ApiError> {
+        let tor = app.tor.isolated();
+        let mut id = [0u8; 8];
+        getrandom::fill(&mut id).map_err(|e| api_error("internal", e))?;
+        let nickname = format!("session-{}", id.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let onion = libp2p_rtc::OnionConfig { nickname: nickname.clone(), tor: Some(tor.clone()), ..libp2p_rtc::OnionConfig::in_dir(&app.tor_dir) };
+        let (node, mut events) = Node::start(libp2p_rtc::Config::onion_only(libp2p_rtc::Keypair::generate_ed25519(), onion)).await?;
+        tokio::spawn(async move { while events.recv().await.is_some() {} });
+        Ok(Onion { node, tor, nickname })
+    }
+
+    /// Stops the node and its onion service, and forgets the service's key: the address is
+    /// this session's alone.
+    async fn stop(self, tor_dir: std::path::PathBuf) {
+        self.node.shutdown().await;
+        self.tor.stop_service(&self.nickname);
+        // ponytail: Arti winds the service down in the background; give it a moment before
+        // deleting what it may still write.
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let state = tor_dir.join("state");
+        for path in [state.join("keystore/hss").join(&self.nickname), state.join("hss").join(&self.nickname)] {
+            if let Err(e) = std::fs::remove_dir_all(&path) {
+                tracing::debug!(path = %path.display(), error = %e, "removing an ephemeral onion service's files failed");
+            }
+        }
+        let _ = std::fs::remove_file(state.join("hss").join(format!("{}.lock", self.nickname)));
+    }
+}
+
 enum Opened {
     Messages(Channel),
     Raw(RawStream),
@@ -67,8 +128,8 @@ enum Opened {
 /// What tasks report back to the session loop.
 enum Ctl {
     Reply { id: Value, result: Result<Value, ApiError> },
-    Opened { id: Value, protocol: String, purpose: Option<String>, opened: Result<Opened, ApiError> },
-    Incoming { protocol: String, purpose: Option<String>, opened: Opened },
+    Opened { id: Value, protocol: String, purpose: Option<String>, ident: As, opened: Result<Opened, ApiError> },
+    Incoming { protocol: String, purpose: Option<String>, ident: As, opened: Opened },
     Credit { ch: u32, n: usize },
     /// A message channel finished.
     Gone { ch: u32, error: Option<ApiError> },
@@ -114,15 +175,21 @@ impl Drop for OpenChannel {
 
 struct Session {
     app: Arc<App>,
+    /// Protocol version: 1 or 2.
+    version: u8,
+    /// Set by `hello`: v1 always has the regular identity and no onion one.
+    regular: Option<Regular>,
+    onion: Option<Onion>,
     out: mpsc::Sender<Message>,
     ctl: mpsc::UnboundedSender<Ctl>,
     channels: HashMap<u32, ChanEntry>,
-    protocols: HashMap<String, AbortHandle>,
+    /// Per protocol, its accept tasks (one per identity).
+    protocols: HashMap<String, Vec<AbortHandle>>,
     next_ch: u32,
     hello: bool,
 }
 
-pub async fn run(socket: WebSocket, app: Arc<App>) {
+pub async fn run(socket: WebSocket, app: Arc<App>, version: u8) {
     let (mut sink, mut stream) = socket.split();
     let (out, mut out_rx) = mpsc::channel::<Message>(OUT_QUEUE);
     let writer = tokio::spawn(async move {
@@ -135,8 +202,19 @@ pub async fn run(socket: WebSocket, app: Arc<App>) {
     });
     let (ctl, mut ctl_rx) = mpsc::unbounded_channel();
     let mut stop = app.stop.clone();
-    let mut session =
-        Session { app, out, ctl, channels: HashMap::new(), protocols: HashMap::new(), next_ch: 1, hello: false };
+    let mut hint = app.hint.clone();
+    let mut session = Session {
+        app,
+        version,
+        regular: None,
+        onion: None,
+        out,
+        ctl,
+        channels: HashMap::new(),
+        protocols: HashMap::new(),
+        next_ch: 1,
+        hello: false,
+    };
     let mut events: Option<tokio::sync::broadcast::Receiver<Arc<str>>> = None;
 
     let close: Option<(u16, String)> = loop {
@@ -158,10 +236,12 @@ pub async fn run(socket: WebSocket, app: Arc<App>) {
                 Ok(())
             }
             event = event => match event {
-                Ok(json) => {
+                // Node events are about the node's own identity.
+                Ok(json) if session.regular.is_some() => {
                     session.send_text(json.to_string()).await;
                     Ok(())
                 }
+                Ok(_) => Ok(()),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!(n, "session missed node events");
                     Ok(())
@@ -169,6 +249,10 @@ pub async fn run(socket: WebSocket, app: Arc<App>) {
                 Err(_) => break Some((1001, "node stopping".into())),
             },
             _ = stop.changed() => break Some((1012, "node restarting".into())),
+            Ok(()) = hint.changed() => {
+                session.hint_changed().await;
+                Ok(())
+            }
         };
         if events.is_none() && session.hello {
             events = Some(session.app.events.subscribe());
@@ -179,6 +263,9 @@ pub async fn run(socket: WebSocket, app: Arc<App>) {
     };
 
     session.teardown();
+    if let Some(onion) = session.onion.take() {
+        tokio::spawn(onion.stop(session.app.tor_dir.clone()));
+    }
     if let Some((code, reason)) = close {
         let _ = session.out.send(Message::Close(Some(CloseFrame { code, reason: reason.into() }))).await;
     }
@@ -228,17 +315,47 @@ impl Session {
         let ctl = self.ctl.clone();
         match op {
             "hello" => {
-                if request.get("version").and_then(Value::as_u64) != Some(1) {
-                    return Err(api_error("bad_request", "only version 1 is spoken"));
+                if request.get("version").and_then(Value::as_u64) != Some(u64::from(self.version)) {
+                    return Err(api_error("bad_request", format!("this endpoint speaks version {}", self.version)));
+                }
+                if self.hello {
+                    return Err(api_error("bad_request", "hello was already sent"));
+                }
+                let limits = json!({ "maxMessage": MAX_MESSAGE, "window": WINDOW });
+                if self.version == 1 {
+                    self.regular = Some(Regular { node: node.clone(), policy: TorPolicy::Auto });
+                    self.hello = true;
+                    let hint = self.app.hint.borrow().clone();
+                    let ok = json!({ "peerId": node.peer_id().to_string(), "hint": hint, "limits": limits });
+                    self.reply(id, ok).await;
+                    return Ok(());
+                }
+                let regular = match request.get("regular") {
+                    None | Some(Value::Null) | Some(Value::Bool(true)) => Some(true),
+                    Some(Value::Bool(false)) => None,
+                    Some(Value::Object(o)) => match o.get("tor") {
+                        None | Some(Value::Null) => Some(true),
+                        Some(Value::Bool(tor)) => Some(*tor),
+                        Some(_) => return Err(api_error("bad_request", "regular.tor must be a boolean")),
+                    },
+                    Some(_) => return Err(api_error("bad_request", "regular must be false or {tor}")),
+                };
+                let onion_only = match request.get("onionOnly") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return Err(api_error("bad_request", "onionOnly must be a boolean")),
+                };
+                if regular.is_none() && !onion_only {
+                    return Err(api_error("bad_request", "a session needs the regular identity, onionOnly, or both"));
+                }
+                self.regular = regular.map(|tor| Regular { node: node.clone(), policy: if tor { TorPolicy::Auto } else { TorPolicy::Never } });
+                if onion_only {
+                    self.onion = Some(Onion::start(&self.app).await?);
                 }
                 self.hello = true;
-                let hint = self.app.hint.borrow().clone();
-                self.reply(id, json!({
-                    "peerId": node.peer_id().to_string(),
-                    "hint": hint,
-                    "limits": { "maxMessage": MAX_MESSAGE, "window": WINDOW },
-                }))
-                .await;
+                let mut ok = self.identities().await?;
+                ok["limits"] = limits;
+                self.reply(id, ok).await;
             }
             "register" => {
                 let protocol = str_field("protocol")?.to_owned();
@@ -246,37 +363,33 @@ impl Session {
                 if self.protocols.contains_key(&protocol) {
                     return Err(api_error("protocol_taken", format!("{protocol} is already registered")));
                 }
-                let task = if raw {
-                    let mut incoming = node.accept_raw(&protocol)?;
-                    let protocol = protocol.clone();
-                    tokio::spawn(async move {
-                        while let Some(stream) = incoming.next().await {
-                            let (protocol, purpose) = (protocol.clone(), purpose.clone());
-                            let _ = ctl.send(Ctl::Incoming { protocol, purpose, opened: Opened::Raw(stream) });
+                let mut tasks = Vec::new();
+                for (ident, node, policy) in self.nodes() {
+                    let accepted = accept(&node, ident, &protocol, purpose.clone(), raw, policy, ctl.clone());
+                    match accepted {
+                        Ok(task) => tasks.push(task),
+                        Err(e) => {
+                            tasks.iter().for_each(AbortHandle::abort);
+                            return Err(e);
                         }
-                    })
-                } else {
-                    let mut incoming = node.accept(&protocol)?;
-                    let protocol = protocol.clone();
-                    tokio::spawn(async move {
-                        while let Some(channel) = incoming.next().await {
-                            let (protocol, purpose) = (protocol.clone(), purpose.clone());
-                            let _ = ctl.send(Ctl::Incoming { protocol, purpose, opened: Opened::Messages(channel) });
-                        }
-                    })
-                };
-                self.protocols.insert(protocol, task.abort_handle());
+                    }
+                }
+                self.protocols.insert(protocol, tasks);
                 self.reply(id, json!({})).await;
             }
             "unregister" => {
                 let protocol = str_field("protocol")?;
-                let task = self.protocols.remove(protocol).ok_or_else(|| api_error("not_registered", protocol))?;
-                task.abort(); // drops the accepting handle
+                let tasks = self.protocols.remove(protocol).ok_or_else(|| api_error("not_registered", protocol))?;
+                tasks.iter().for_each(AbortHandle::abort); // drops the accepting handles
                 self.reply(id, json!({})).await;
             }
-            "get_node_hint" => {
+            "get_node_hint" if self.version == 1 => {
                 let hint = self.app.hint.borrow().clone();
                 self.reply(id, json!({ "hint": hint })).await;
+            }
+            "get_node_hint" => {
+                let ok = self.identities().await?;
+                self.reply(id, ok).await;
             }
             "open" => {
                 let (peer, protocol) = (peer_field()?, str_field("protocol")?.to_owned());
@@ -285,9 +398,10 @@ impl Session {
                     None | Some("stream") => {}
                     Some(other) => return Err(api_error("unsupported_kind", format!("{other} channels don't exist yet"))),
                 }
+                let (ident, node, policy) = self.route(request, hint.as_deref())?;
                 tokio::spawn(async move {
-                    let opened = open(&node, peer, hint.as_deref(), &protocol, raw).await;
-                    let _ = ctl.send(Ctl::Opened { id, protocol, purpose, opened });
+                    let opened = open(&node, peer, hint.as_deref(), &protocol, raw, policy).await;
+                    let _ = ctl.send(Ctl::Opened { id, protocol, purpose, ident, opened });
                 });
             }
             "close" | "reset" => {
@@ -304,12 +418,14 @@ impl Session {
                 self.reply(id, json!({})).await;
             }
             "graph" => {
+                let node = self.node_as(request)?;
                 tokio::spawn(async move {
                     let result = node.graph().await.map(|svg| json!({ "svg": svg })).map_err(Into::into);
                     let _ = ctl.send(Ctl::Reply { id, result });
                 });
             }
             "status" => {
+                let node = self.node_as(request)?;
                 tokio::spawn(async move {
                     let result = match node.status().await {
                         Ok(status) => Ok(serde_json::to_value(status).expect("status serializes")),
@@ -321,6 +437,98 @@ impl Session {
             other => return Err(api_error("bad_request", format!("unknown op {other:?}"))),
         }
         Ok(())
+    }
+
+    /// The identities this session has, with what they accept channels under.
+    fn nodes(&self) -> Vec<(As, Node, TorPolicy)> {
+        let regular = self.regular.iter().map(|r| (As::Regular, r.node.clone(), r.policy));
+        regular.chain(self.onion.iter().map(|o| (As::Onion, o.node.clone(), TorPolicy::Auto))).collect()
+    }
+
+    fn node_of(&self, ident: As) -> Result<Node, ApiError> {
+        let node = match ident {
+            As::Regular => self.regular.as_ref().map(|r| r.node.clone()),
+            As::Onion => self.onion.as_ref().map(|o| o.node.clone()),
+        };
+        node.ok_or_else(|| api_error("tor_policy", format!("this session has no {} identity", ident.name())))
+    }
+
+    fn parse_as(request: &Value) -> Result<Option<As>, ApiError> {
+        match request.get("as").and_then(Value::as_str) {
+            None => Ok(None),
+            Some("regular") => Ok(Some(As::Regular)),
+            Some("onion") => Ok(Some(As::Onion)),
+            Some(other) => Err(api_error("bad_request", format!("unknown identity {other:?}"))),
+        }
+    }
+
+    /// `status` and `graph`: of the identity `as` names, the regular one by default.
+    fn node_as(&self, request: &Value) -> Result<Node, ApiError> {
+        let ident = Self::parse_as(request)?.unwrap_or(if self.regular.is_some() { As::Regular } else { As::Onion });
+        self.node_of(ident)
+    }
+
+    /// Which identity opens a channel, and under what tor policy: `as` if given, else the onion
+    /// identity for a hint with only onion addresses, else the regular one.
+    fn route(&self, request: &Value, hint: Option<&str>) -> Result<(As, Node, TorPolicy), ApiError> {
+        let onion_hint = hint
+            .and_then(|h| libp2p_rtc::decode_hint(h).ok())
+            .is_some_and(|(_, addrs)| !addrs.is_empty() && addrs.iter().all(|a| a.iter().any(|p| matches!(p, libp2p::multiaddr::Protocol::Onion3(_)))));
+        let ident = match Self::parse_as(request)? {
+            Some(ident) => ident,
+            None if onion_hint && self.onion.is_some() => As::Onion,
+            None if self.regular.is_some() => As::Regular,
+            None => As::Onion,
+        };
+        let node = self.node_of(ident)?;
+        let asked = match request.get("tor").and_then(Value::as_str) {
+            None => None,
+            Some(_) if self.version == 1 => return Err(api_error("bad_request", "tor is a version 2 parameter")),
+            Some("auto") => Some(TorPolicy::Auto),
+            Some("never") => Some(TorPolicy::Never),
+            Some("only") => Some(TorPolicy::Only),
+            Some(other) => return Err(api_error("bad_request", format!("unknown tor policy {other:?}"))),
+        };
+        let policy = match (ident, self.regular.as_ref().map(|r| r.policy), asked) {
+            (As::Onion, _, None | Some(TorPolicy::Auto | TorPolicy::Only)) => TorPolicy::Auto, // Tor is all it has
+            (As::Onion, _, Some(TorPolicy::Never)) => return Err(api_error("tor_policy", "the onion identity only has Tor")),
+            (As::Regular, Some(TorPolicy::Never), Some(TorPolicy::Only)) => {
+                return Err(api_error("tor_policy", "this session's regular identity doesn't use Tor"));
+            }
+            (As::Regular, Some(base), None | Some(TorPolicy::Auto)) => base,
+            (As::Regular, _, Some(asked)) => asked,
+            (As::Regular, None, _) => unreachable!("node_of checked the regular identity"),
+        };
+        Ok((ident, node, policy))
+    }
+
+    /// v2: each identity's peer id and hint.
+    async fn identities(&self) -> Result<Value, ApiError> {
+        let mut ok = json!({ "regular": null, "onion": null });
+        if let Some(regular) = &self.regular {
+            ok["regular"] = json!({ "peerId": regular.node.peer_id().to_string(), "hint": regular.node.hint_with(regular.policy).await? });
+        }
+        if let Some(onion) = &self.onion {
+            ok["onion"] = json!({ "peerId": onion.node.peer_id().to_string(), "hint": onion.node.hint().await? });
+        }
+        Ok(ok)
+    }
+
+    /// Our addresses changed: v1 gets the node's hint, v2 its regular identity's.
+    async fn hint_changed(&mut self) {
+        if !self.hello {
+            return;
+        }
+        let event = match (&self.regular, self.version) {
+            (Some(_), 1) => json!({ "ev": "hint", "hint": self.app.hint.borrow().clone() }),
+            (Some(regular), _) => match regular.node.hint_with(regular.policy).await {
+                Ok(hint) => json!({ "ev": "hint", "as": "regular", "hint": hint }),
+                Err(_) => return,
+            },
+            // ponytail: an onion identity's address doesn't change while the session lasts.
+            (None, _) => return,
+        };
+        self.send_json(event).await;
     }
 
     async fn reply(&self, id: Value, ok: Value) {
@@ -350,11 +558,11 @@ impl Session {
                 Ok(ok) => self.reply(id, ok).await,
                 Err(err) => self.send_json(json!({ "id": id, "err": err })).await,
             },
-            Ctl::Opened { id, protocol, purpose, opened } => match opened {
-                Ok(opened) => self.add(opened, &protocol, purpose, Some(id)).await,
+            Ctl::Opened { id, protocol, purpose, ident, opened } => match opened {
+                Ok(opened) => self.add(opened, &protocol, purpose, ident, Some(id)).await,
                 Err(err) => self.send_json(json!({ "id": id, "err": err })).await,
             },
-            Ctl::Incoming { protocol, purpose, opened } => self.add(opened, &protocol, purpose, None).await,
+            Ctl::Incoming { protocol, purpose, ident, opened } => self.add(opened, &protocol, purpose, ident, None).await,
             Ctl::Credit { ch, n } => {
                 if let Some(entry) = self.channels.get_mut(&ch) {
                     entry.credit += n;
@@ -393,7 +601,7 @@ impl Session {
 
     /// Takes over a channel: assigns its id, announces it (the `open` reply, or an `incoming`
     /// event), starts its tasks and grants the first credit.
-    async fn add(&mut self, opened: Opened, protocol: &str, purpose: Option<String>, reply_to: Option<Value>) {
+    async fn add(&mut self, opened: Opened, protocol: &str, purpose: Option<String>, ident: As, reply_to: Option<Value>) {
         let ch = self.next_ch;
         self.next_ch = self.next_ch.wrapping_add(1).max(1);
         let (peer, framing) = match &opened {
@@ -403,7 +611,10 @@ impl Session {
         match reply_to {
             Some(id) => self.reply(id, json!({ "ch": ch })).await,
             None => {
-                let event = json!({ "ev": "incoming", "ch": ch, "peer": peer.to_string(), "protocol": protocol, "framing": framing });
+                let mut event = json!({ "ev": "incoming", "ch": ch, "peer": peer.to_string(), "protocol": protocol, "framing": framing });
+                if self.version >= 2 {
+                    event["as"] = ident.name().into();
+                }
                 self.send_json(event).await;
             }
         }
@@ -423,13 +634,14 @@ impl Session {
                 (tokio::spawn(read_raw(ch, read, out, ctl)).abort_handle(), Some((false, false)))
             }
         };
-        let _purpose = purpose.map(|p| self.app.node.tag(peer, p));
+        let tagger = self.node_of(ident).unwrap_or_else(|_| self.app.node.clone());
+        let _purpose = purpose.map(|p| tagger.tag(peer, p));
         self.channels.insert(ch, ChanEntry { tx, credit: WINDOW, reader, raw, _open: OpenChannel::new(), _purpose });
         self.send_json(json!({ "ev": "credit", "ch": ch, "messages": WINDOW })).await;
     }
 
     fn teardown(&mut self) {
-        for (_, task) in self.protocols.drain() {
+        for task in self.protocols.drain().flat_map(|(_, tasks)| tasks) {
             task.abort();
         }
         // Writer tasks reset their channels once their queue closes; readers just stop.
@@ -441,13 +653,44 @@ impl Session {
 }
 
 /// Connects first if needed: hint, known addresses, then discovery.
-async fn open(node: &libp2p_rtc::Node, peer: PeerId, hint: Option<&str>, protocol: &str, raw: bool) -> Result<Opened, ApiError> {
-    node.connect(peer, hint).await?;
+async fn open(node: &Node, peer: PeerId, hint: Option<&str>, protocol: &str, raw: bool, policy: TorPolicy) -> Result<Opened, ApiError> {
+    node.connect_with(peer, hint, policy).await?;
     Ok(if raw {
-        Opened::Raw(node.open_raw(peer, protocol).await?)
+        Opened::Raw(node.open_raw_with(peer, protocol, policy).await?)
     } else {
-        Opened::Messages(node.open_channel(peer, protocol).await?)
+        Opened::Messages(node.open_channel_with(peer, protocol, policy).await?)
     })
+}
+
+/// Hands `node`'s inbound channels on `protocol` to the session, as `ident`'s.
+fn accept(
+    node: &Node,
+    ident: As,
+    protocol: &str,
+    purpose: Option<String>,
+    raw: bool,
+    policy: TorPolicy,
+    ctl: mpsc::UnboundedSender<Ctl>,
+) -> Result<AbortHandle, ApiError> {
+    let protocol_name = protocol.to_owned();
+    let task = if raw {
+        let mut incoming = node.accept_raw_with(protocol, policy)?;
+        tokio::spawn(async move {
+            while let Some(stream) = incoming.next().await {
+                let (protocol, purpose) = (protocol_name.clone(), purpose.clone());
+                let _ = ctl.send(Ctl::Incoming { protocol, purpose, ident, opened: Opened::Raw(stream) });
+            }
+        })
+    } else {
+        let mut incoming = node.accept_with(protocol, policy)?;
+        tokio::spawn(async move {
+            while let Some(channel) = incoming.next().await {
+                let (protocol, purpose) = (protocol_name.clone(), purpose.clone());
+                let _ = ctl.send(Ctl::Incoming { protocol, purpose, ident, opened: Opened::Messages(channel) });
+            }
+        })
+    };
+    Ok(task.abort_handle())
 }
 
 fn frame(ch: u32, payload: &[u8]) -> Message {
