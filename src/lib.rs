@@ -41,10 +41,10 @@ pub use channel::{
 pub mod metering;
 use metering::{Ledger, Receipt, Terms};
 
-#[cfg(feature = "tor")]
+#[cfg(not(target_arch = "wasm32"))]
 mod tor;
-#[cfg(feature = "tor")]
-pub use tor::OnionConfig;
+#[cfg(not(target_arch = "wasm32"))]
+pub use tor::{OnionConfig, Tor};
 
 pub use libp2p::identity::Keypair;
 pub use libp2p::{Multiaddr, PeerId};
@@ -156,17 +156,20 @@ pub struct Config {
     /// websockets with it, so browsers can dial us (see [`Nodetrust`]).
     #[cfg(feature = "nodetrust")]
     pub nodetrust: Option<Nodetrust>,
-    /// Host an onion service and dial `/onion3` addresses over Tor, as the last resort.
-    #[cfg(feature = "tor")]
-    pub onion: Option<OnionConfig>,
+    /// Tor: the node hosts an onion service and dials `/onion3` addresses, as the last resort.
+    /// Always on; this only says where Arti keeps its state.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub onion: OnionConfig,
     /// Privacy mode: Tor only. No clearnet transports, DNS, relaying, hole punching or AutoNAT,
     /// so neither peers nor the directory learn our IP. Build with [`Config::onion_only`].
-    #[cfg(feature = "tor")]
+    #[cfg(not(target_arch = "wasm32"))]
     pub onion_only: bool,
 }
 
 impl Config {
     pub fn new(keypair: Keypair) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let onion = OnionConfig::in_dir(default_tor_dir(&keypair));
         Self {
             keypair,
             // Browsers can't listen: they're reached through relays.
@@ -192,15 +195,15 @@ impl Config {
             auto_relay: None,
             #[cfg(feature = "nodetrust")]
             nodetrust: None,
-            #[cfg(feature = "tor")]
-            onion: None,
-            #[cfg(feature = "tor")]
+            #[cfg(not(target_arch = "wasm32"))]
+            onion,
+            #[cfg(not(target_arch = "wasm32"))]
             onion_only: false,
         }
     }
 
     /// Privacy mode: reachable only as an onion service, dialling only onion addresses.
-    #[cfg(feature = "tor")]
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn onion_only(keypair: Keypair, onion: OnionConfig) -> Self {
         Self {
             listen: Vec::new(),
@@ -208,14 +211,14 @@ impl Config {
             relay: None,
             upnp: false,
             mdns: false,
-            onion: Some(onion),
+            onion,
             onion_only: true,
             ..Self::new(keypair)
         }
     }
 
     /// Settings that would leak our IP address are refused in onion-only mode, not ignored.
-    #[cfg(feature = "tor")]
+    #[cfg(not(target_arch = "wasm32"))]
     fn check_onion_only(&self) -> Result<()> {
         let leaks = [
             (!self.listen.is_empty(), "clearnet listen addresses"),
@@ -224,7 +227,6 @@ impl Config {
             (self.upnp, "UPnP"),
             (self.mdns, "mDNS"),
             (self.dns, "DNS"),
-            (self.onion.is_none(), "no onion config"),
             #[cfg(feature = "nodetrust")]
             (self.nodetrust.is_some(), "nodetrust (certificates name our IP)"),
         ];
@@ -473,24 +475,24 @@ impl Node {
         let relaying = Arc::new(AtomicBool::new(config.relay.is_some() && !config.relay_only_when_reachable));
         #[allow(unused_mut)]
         let mut listen = config.listen.clone();
-        #[cfg(feature = "tor")]
+        #[cfg(not(target_arch = "wasm32"))]
         let tor = {
             if config.onion_only {
                 config.check_onion_only()?;
             }
-            listen.extend(config.onion.as_ref().map(|o| tor::listen_addr(o.port)));
-            match &config.onion {
-                Some(onion) => Some(tor::TorTransport::bootstrap(onion).await.map_err(|e| Error::Setup(format!("Tor: {e}")))?),
-                None => None,
+            let tor = tor::TorTransport::start(&config.onion).await.map_err(|e| Error::Setup(format!("Tor: {e}")))?;
+            if !tor.offline() {
+                listen.push(tor::listen_addr(config.onion.port));
             }
+            tor
         };
         #[cfg(feature = "nodetrust")]
         let cert = config.nodetrust.as_ref().map(|_| nodetrust::wss::CertHandle::default());
         #[cfg(not(target_arch = "wasm32"))]
         let extra = Extra {
             plain_websocket: false,
-            #[cfg(feature = "tor")]
-            tor,
+            #[cfg(not(target_arch = "wasm32"))]
+            tor: Some(tor),
             #[cfg(feature = "nodetrust")]
             cert: cert.clone(),
         };
@@ -808,6 +810,13 @@ fn relay_of(addr: &Multiaddr) -> Option<(PeerId, Multiaddr)> {
     }
 }
 
+/// Arti's state for a node with this key: the platform's data dir (temp dir without one).
+#[cfg(not(target_arch = "wasm32"))]
+fn default_tor_dir(keypair: &Keypair) -> std::path::PathBuf {
+    let base = dirs::data_dir().unwrap_or_else(std::env::temp_dir);
+    base.join("libp2p-rtc").join("tor").join(keypair.public().to_peer_id().to_string())
+}
+
 fn is_onion(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| matches!(p, Protocol::Onion3(_)))
 }
@@ -840,9 +849,9 @@ async fn build_swarm(
         };
     }
 
-    #[cfg(feature = "tor")]
+    #[cfg(not(target_arch = "wasm32"))]
     if config.onion_only {
-        let tor = extra.tor.take().ok_or_else(|| Error::Setup("onion-only mode needs an onion config".into()))?;
+        let tor = extra.tor.take().expect("Tor transport is always built");
         return Ok(libp2p::SwarmBuilder::with_existing_identity(config.keypair.clone())
             .with_tokio()
             .with_other_transport(|key| upgrade_tor(tor, key))
@@ -880,7 +889,8 @@ async fn build_swarm(
 struct Extra {
     /// `/ws` without DNS (with DNS, the builder's websocket transport does `/ws` and `/tls/ws`).
     plain_websocket: bool,
-    #[cfg(feature = "tor")]
+    /// Taken by onion-only mode, which uses it alone.
+    #[cfg(not(target_arch = "wasm32"))]
     tor: Option<tor::TorTransport>,
     /// Serves `/tls/ws` with nodetrust's certificate, swapped in place on renewal.
     #[cfg(feature = "nodetrust")]
@@ -906,7 +916,7 @@ impl Extra {
         if let Some(cert) = self.cert {
             transport = or(secure(nodetrust::wss::WssListener::new(cert).map_err(|e| e.to_string())?, key)?, transport);
         }
-        #[cfg(feature = "tor")]
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(tor) = self.tor {
             transport = or(transport, upgrade_tor(tor, key)?);
         }
@@ -933,7 +943,7 @@ where
         .boxed())
 }
 
-#[cfg(feature = "tor")]
+#[cfg(not(target_arch = "wasm32"))]
 fn upgrade_tor(
     tor: tor::TorTransport,
     key: &Keypair,

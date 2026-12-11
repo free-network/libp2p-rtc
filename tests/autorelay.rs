@@ -10,6 +10,9 @@ const T: Duration = Duration::from_secs(30);
 fn config() -> Config {
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
     let mut config = Config::new(Keypair::generate_ed25519());
+    // Tor never reaches the network in tests.
+    let dir = std::env::temp_dir().join("libp2p-rtc-tests").join(config.keypair.public().to_peer_id().to_string());
+    config.onion = libp2p_rtc::OnionConfig { offline: true, ..libp2p_rtc::OnionConfig::in_dir(dir) };
     // No router port mappings, LAN discovery, mesh or relaying unless a test asks for them.
     (config.upnp, config.mdns, config.mesh_peers, config.relay) = (false, false, 0, None);
     config.dns = false;

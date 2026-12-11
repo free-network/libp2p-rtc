@@ -175,23 +175,19 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_pow_bytes: Option<u64>,
 
-    /// Host an onion service and dial /onion3 addresses as the last resort [default: false].
-    #[cfg(feature = "tor")]
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    /// Ignored: Tor is always on. Kept so existing configs and command lines still work.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", hide = true)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tor: Option<bool>,
     /// Tor only: no clearnet transports, DNS, relaying or hole punching [default: false].
-    #[cfg(feature = "tor")]
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub onion_only: Option<bool>,
     /// Port of the onion service [default: 4001].
-    #[cfg(feature = "tor")]
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub onion_port: Option<u16>,
     /// Extra Arti config file, e.g. a private test network's authorities.
-    #[cfg(feature = "tor")]
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tor_config: Option<PathBuf>,
@@ -357,23 +353,18 @@ impl Settings {
             }
             config.nodetrust = Some(nodetrust);
         }
-        // Onion-only mode below starts from a fresh config: no nodetrust, which would name our IP.
-        #[cfg(feature = "tor")]
-        if self.tor.unwrap_or(false) || self.onion_only.unwrap_or(false) {
-            let dir = state_dir(self).join("tor");
-            let onion = libp2p_rtc::OnionConfig {
-                state_dir: dir.join("state"),
-                cache_dir: dir.join("cache"),
-                nickname: "rtc-node".into(),
-                port: self.onion_port.unwrap_or(4001),
-                config_file: self.tor_config.clone(),
-            };
-            if self.onion_only.unwrap_or(false) {
-                // Relays are clearnet: onion-only mode uses none.
-                config = Config::onion_only(config.keypair, onion);
-            } else {
-                config.onion = Some(onion);
-            }
+        if self.tor.is_some() {
+            tracing::warn!("the tor option is ignored: Tor is always on");
+        }
+        let mut onion = libp2p_rtc::OnionConfig::in_dir(state_dir(self).join("tor"));
+        onion.nickname = "rtc-node".into();
+        onion.port = self.onion_port.unwrap_or(4001);
+        onion.config_file = self.tor_config.clone();
+        if self.onion_only.unwrap_or(false) {
+            // A fresh config: relays are clearnet, and nodetrust certificates name our IP.
+            config = Config::onion_only(config.keypair, onion);
+        } else {
+            config.onion = onion;
         }
         Ok(config)
     }
@@ -388,8 +379,8 @@ pub fn options() -> Vec<serde_json::Value> {
         .get_arguments()
         .filter_map(|arg| {
             let key = arg.get_long()?;
-            if key == "config" {
-                return None; // where the file is can't live in the file
+            if key == "config" || arg.is_hide_set() {
+                return None; // where the file is can't live in the file; hidden ones are obsolete
             }
             let parser = arg.get_value_parser().type_id();
             let number = [TypeId::of::<u16>(), TypeId::of::<u64>(), TypeId::of::<usize>()].iter().any(|t| parser == *t);

@@ -19,7 +19,7 @@ use safelog::DisplayRedacted;
 use tokio::sync::mpsc;
 use tor_cell::relaycell::msg::Connected;
 use tor_hsservice::config::OnionServiceConfigBuilder;
-use tor_hsservice::{HsNickname, RunningOnionService};
+use tor_hsservice::HsNickname;
 use tor_proto::stream::IncomingStreamRequest;
 use tor_rtcompat::PreferredRuntime;
 
@@ -36,6 +36,29 @@ pub struct OnionConfig {
     /// Extra Arti configuration (TOML), e.g. the authorities of a private test network.
     /// `state_dir` and `cache_dir` above override whatever storage it sets.
     pub config_file: Option<PathBuf>,
+    /// Tests and sandboxes only: never contact the Tor network, host no onion service, and fail
+    /// onion dials. A node like that can't be reached over Tor.
+    pub offline: bool,
+    /// A running Tor client to use instead of starting one from the settings above (which then
+    /// only name the onion service: `nickname`, `port`). One Arti client per state dir: a node
+    /// restarted in the same process, or a second node, must share it.
+    pub tor: Option<Tor>,
+}
+
+impl OnionConfig {
+    /// Arti's state and cache under `dir`, the service on port 4001.
+    pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        Self {
+            state_dir: dir.join("state"),
+            cache_dir: dir.join("cache"),
+            nickname: "libp2p-rtc".into(),
+            port: 4001,
+            config_file: None,
+            offline: false,
+            tor: None,
+        }
+    }
 }
 
 /// Placeholder listen address: the real onion address only exists once the service is launched.
@@ -46,58 +69,57 @@ pub(crate) fn listen_addr(port: u16) -> Multiaddr {
 type Event = TransportEvent<Ready<io::Result<DataStream>>, io::Error>;
 
 pub struct TorTransport {
-    client: Arc<TorClient<PreferredRuntime>>,
+    tor: Tor,
     nickname: HsNickname,
     events_tx: mpsc::UnboundedSender<Event>,
     events_rx: mpsc::UnboundedReceiver<Event>,
-    listeners: HashMap<ListenerId, (Arc<RunningOnionService>, tokio::task::JoinHandle<()>)>,
+    listeners: HashMap<ListenerId, tokio::task::JoinHandle<()>>,
 }
 
 impl TorTransport {
-    /// Connects to the Tor network; this takes a while on first run (directory download).
-    pub async fn bootstrap(config: &OnionConfig) -> io::Result<Self> {
+    pub async fn start(config: &OnionConfig) -> io::Result<Self> {
         let nickname = config.nickname.parse::<HsNickname>().map_err(io::Error::other)?;
-        let tor_config = match &config.config_file {
-            None => TorClientConfigBuilder::from_directories(&config.state_dir, &config.cache_dir)
-                .build()
-                .map_err(io::Error::other)?,
-            Some(file) => {
-                use tor_config::sources::{ConfigurationSource, MustRead};
-                let mut sources = tor_config::ConfigurationSources::new_empty();
-                sources.push_source(ConfigurationSource::from_path(file), MustRead::MustRead);
-                // Later sources win: our storage directories over the file's.
-                let storage = format!(
-                    "[storage]\nstate_dir = {:?}\ncache_dir = {:?}\n",
-                    config.state_dir.display().to_string(),
-                    config.cache_dir.display().to_string(),
-                );
-                sources.push_source(ConfigurationSource::from_verbatim(storage), MustRead::MustRead);
-                let tree = sources.load().map_err(io::Error::other)?;
-                tor_config::resolve::<arti_client::TorClientConfig>(&tree).map_err(io::Error::other)?
-            }
+        let tor = match &config.tor {
+            Some(tor) => tor.clone(),
+            None => Tor::start(config).await?,
         };
-        let client = TorClient::create_bootstrapped(tor_config).await.map_err(io::Error::other)?;
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        Ok(Self { client, nickname, events_tx, events_rx, listeners: HashMap::new() })
+        Ok(Self { tor, nickname, events_tx, events_rx, listeners: HashMap::new() })
     }
 
+    pub fn offline(&self) -> bool {
+        self.tor.offline
+    }
+
+    /// Launches the onion service in the background: `NewAddress` once it has its address. A
+    /// node restarted in this process waits for the previous one's service to let go of its keys.
     fn launch(&mut self, id: ListenerId, port: u16) -> io::Result<()> {
         let config = OnionServiceConfigBuilder::default()
             .nickname(self.nickname.clone())
             .build()
             .map_err(io::Error::other)?;
-        let (service, rend_requests) = self
-            .client
-            .launch_onion_service(config)
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::other("onion service is disabled in the Tor config"))?;
-        let hsid = service.onion_address().ok_or_else(|| io::Error::other("onion service has no address"))?;
-        let addr = onion_multiaddr(&hsid.display_unredacted().to_string(), port)?;
-        tracing::info!(%addr, "onion service launched; reachable once its descriptor is published");
-
-        let events = self.events_tx.clone();
-        let _ = events.send(TransportEvent::NewAddress { listener_id: id, listen_addr: addr.clone() });
+        let (client, events) = (self.tor.client.clone(), self.events_tx.clone());
         let task = tokio::spawn(async move {
+            let closed = |reason| TransportEvent::ListenerClosed { listener_id: id, reason };
+            let mut tries = 0;
+            let (service, rend_requests) = loop {
+                use arti_client::HasKind;
+                match client.launch_onion_service(config.clone()) {
+                    Ok(Some(launched)) => break launched,
+                    Ok(None) => return drop(events.send(closed(Err(io::Error::other("onion services are disabled in the Tor config"))))),
+                    Err(e) if e.kind() == arti_client::ErrorKind::LocalResourceAlreadyInUse && tries < 50 => {
+                        tries += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                    Err(e) => return drop(events.send(closed(Err(io::Error::other(e))))),
+                }
+            };
+            let addr = match service.onion_address().ok_or_else(|| io::Error::other("onion service has no address")).and_then(|hsid| onion_multiaddr(&hsid.display_unredacted().to_string(), port)) {
+                Ok(addr) => addr,
+                Err(e) => return drop(events.send(closed(Err(e)))),
+            };
+            tracing::info!(%addr, "onion service launched; reachable once its descriptor is published");
+            let _ = events.send(TransportEvent::NewAddress { listener_id: id, listen_addr: addr.clone() });
             let mut streams = std::pin::pin!(tor_hsservice::handle_rend_requests(rend_requests));
             while let Some(request) = streams.next().await {
                 // Answer BEGIN on our port only; anything else ends the circuit, like other onion services.
@@ -122,10 +144,92 @@ impl TorTransport {
                     Err(e) => tracing::debug!(error = %e, "accepting an onion stream failed"),
                 }
             }
-            let _ = events.send(TransportEvent::ListenerClosed { listener_id: id, reason: Ok(()) });
+            drop(service);
+            let _ = events.send(closed(Ok(())));
         });
-        self.listeners.insert(id, (service, task));
+        self.listeners.insert(id, task);
         Ok(())
+    }
+}
+
+impl Drop for TorTransport {
+    /// Stops the onion services (each task owns its service).
+    fn drop(&mut self) {
+        for task in self.listeners.values() {
+            task.abort();
+        }
+    }
+}
+
+/// A Tor client (Arti), shared by clones.
+#[derive(Clone)]
+pub struct Tor {
+    client: Arc<TorClient<PreferredRuntime>>,
+    offline: bool,
+    /// Bootstraps in the background until the last clone is gone.
+    _bootstrapping: Option<Arc<AbortOnDrop>>,
+}
+
+impl std::fmt::Debug for Tor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tor").field("offline", &self.offline).finish_non_exhaustive()
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Tor {
+    /// Opens Arti's state without waiting for the Tor network: bootstrapping (slow on first run,
+    /// the directory download) goes on in the background, and onion dials wait for it.
+    pub async fn start(config: &OnionConfig) -> io::Result<Self> {
+        crate::ensure_crypto_provider();
+        let tor_config = match &config.config_file {
+            None => TorClientConfigBuilder::from_directories(&config.state_dir, &config.cache_dir)
+                .build()
+                .map_err(io::Error::other)?,
+            Some(file) => {
+                use tor_config::sources::{ConfigurationSource, MustRead};
+                let mut sources = tor_config::ConfigurationSources::new_empty();
+                sources.push_source(ConfigurationSource::from_path(file), MustRead::MustRead);
+                // Later sources win: our storage directories over the file's.
+                let storage = format!(
+                    "[storage]\nstate_dir = {:?}\ncache_dir = {:?}\n",
+                    config.state_dir.display().to_string(),
+                    config.cache_dir.display().to_string(),
+                );
+                sources.push_source(ConfigurationSource::from_verbatim(storage), MustRead::MustRead);
+                let tree = sources.load().map_err(io::Error::other)?;
+                tor_config::resolve::<arti_client::TorClientConfig>(&tree).map_err(io::Error::other)?
+            }
+        };
+        let client = TorClient::builder().config(tor_config).create_unbootstrapped_async().await.map_err(io::Error::other)?;
+        let bootstrapping = (!config.offline).then(|| Arc::new(AbortOnDrop(tokio::spawn(bootstrap(client.clone())))));
+        Ok(Self { client, offline: config.offline, _bootstrapping: bootstrapping })
+    }
+
+    /// The same Tor client, whose circuits are never shared with this one's: activity through
+    /// the two can't be linked on the Tor network.
+    pub fn isolated(&self) -> Self {
+        Self { client: self.client.isolated_client(), ..self.clone() }
+    }
+}
+
+/// Retries until connected to the Tor network; dials and the onion service need it.
+async fn bootstrap(client: Arc<TorClient<PreferredRuntime>>) {
+    let mut wait = std::time::Duration::from_secs(10);
+    loop {
+        match client.bootstrap().await {
+            Ok(()) => return tracing::info!("connected to the Tor network"),
+            Err(e) => tracing::warn!(error = %e, retry_in = ?wait, "connecting to the Tor network failed"),
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(std::time::Duration::from_secs(10 * 60));
     }
 }
 
@@ -153,13 +257,7 @@ impl Transport for TorTransport {
     }
 
     fn remove_listener(&mut self, id: ListenerId) -> bool {
-        match self.listeners.remove(&id) {
-            Some((_service, task)) => {
-                task.abort(); // dropping the service shuts it down
-                true
-            }
-            None => false,
-        }
+        self.listeners.remove(&id).map(|task| task.abort()).is_some()
     }
 
     fn dial(&mut self, addr: Multiaddr, _opts: DialOpts) -> Result<Self::Dial, TransportError<io::Error>> {
@@ -168,7 +266,10 @@ impl Transport for TorTransport {
         };
         let host = format!("{}.onion", data_encoding::BASE32_NOPAD.encode(onion.hash()).to_ascii_lowercase());
         let port = onion.port();
-        let client = self.client.clone();
+        if self.tor.offline {
+            return Err(TransportError::Other(io::Error::other("Tor is offline (OnionConfig::offline)")));
+        }
+        let client = self.tor.client.clone();
         Ok(Box::pin(async move { client.connect((host, port)).await.map_err(io::Error::other) }))
     }
 

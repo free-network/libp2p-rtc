@@ -128,6 +128,7 @@ async fn run(cli: Settings) -> Result<(), Fail> {
         });
     }
     let mut auto_update = None;
+    let mut tor = None;
     loop {
         let config_path = settings::config_path(&cli);
         let file = settings::load_file(&config_path)?;
@@ -135,7 +136,7 @@ async fn run(cli: Settings) -> Result<(), Fail> {
         if auto_update.is_none() && effective.auto_update.unwrap_or(true) {
             auto_update = Some(spawn_auto_update(exe.clone(), updated_tx.clone(), terminate_tx.clone()));
         }
-        serve(cli.clone(), effective, config_path, terminate.clone()).await?;
+        serve(cli.clone(), effective, config_path, terminate.clone(), &mut tor).await?;
         if *updated.borrow_and_update() {
             tracing::info!("restarting the new binary");
             return Err(update::restart(&exe));
@@ -191,11 +192,28 @@ fn spawn_auto_update(exe: PathBuf, updated: watch::Sender<bool>, terminate: watc
     })
 }
 
-/// Runs one node until shutdown or an admin restart.
-async fn serve(cli: Settings, effective: Settings, config_path: PathBuf, mut terminate: watch::Receiver<bool>) -> Result<(), Fail> {
+/// The running Tor client, and the state dir and config file it was started with.
+type TorCache = Option<((PathBuf, Option<PathBuf>), libp2p_rtc::Tor)>;
+
+/// Runs one node until shutdown or an admin restart. `tor` outlives restarts: Arti locks its
+/// state dir, so a second client on it in the same process would fail.
+async fn serve(
+    cli: Settings,
+    effective: Settings,
+    config_path: PathBuf,
+    mut terminate: watch::Receiver<bool>,
+    tor: &mut TorCache,
+) -> Result<(), Fail> {
     let state_dir = effective.state_dir.clone().unwrap_or_else(|| settings::state_dir(&cli));
     std::fs::create_dir_all(&state_dir)?;
     let mut config = effective.node_config(load_or_create_keypair(&state_dir.join("identity.key"))?)?;
+    let key = (config.onion.state_dir.clone(), config.onion.config_file.clone());
+    let running = match tor.take() {
+        Some((started_with, running)) if started_with == key => running,
+        _ => libp2p_rtc::Tor::start(&config.onion).await.map_err(|e| format!("Tor: {e}"))?,
+    };
+    config.onion.tor = Some(running.clone());
+    *tor = Some((key, running));
     config.ledger = load_json(&state_dir.join("ledger.json"))?;
     config.peers = load_json(&state_dir.join("peers.json"))?;
     if let Some(auto_relay) = &mut config.auto_relay {

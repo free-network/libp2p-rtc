@@ -291,7 +291,8 @@ lists them all:
   `pow-bytes-per-hash`, `max-pow-bytes`).
 - **Browsers:** `nodetrust` (default on, never in onion-only mode), `nodetrust-issuer`,
   `wss-listen` (default `/ip4/0.0.0.0/tcp/4443/tls/ws`). See *Secure websockets*.
-- **Tor**, with `--features tor`: `tor`, `onion-only`, `onion-port`, `tor-config`.
+- **Tor** (always on: every node hosts an onion service and dials onion addresses as the last
+  resort): `onion-only`, `onion-port`, `tor-config`. The old `tor` option is accepted and ignored.
 
 ## Secure websockets
 
@@ -323,7 +324,7 @@ websockets and reached through relay circuits. Its default bootstrap relay is th
 | `nodetrust/` | the nodetrust certificate (`cert.json`) and its key (`tls.key`) |
 | `peers.json` | the last 64 peers we were connected to and their addresses (`PeerBook`), to rejoin through |
 | `addrs` | with public addresses: dialable addresses, one per line (for relay operators) |
-| `tor/` | Arti state, with `--features tor` |
+| `tor/` | Arti state: Tor guards, directory cache, the onion service's key |
 
 ## Example
 

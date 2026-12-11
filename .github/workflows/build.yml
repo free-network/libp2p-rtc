@@ -30,7 +30,7 @@ jobs:
           restore-keys: test-
 
       - name: Test
-        run: nix develop -c cargo test --locked --features tor
+        run: nix develop -c cargo test --locked
 
   # Cross-compiles rtc-node with cargo-zigbuild from the flake's `cross` dev shell
   # (Rust with all four targets, zig, macOS SDK as SDKROOT). Linux builds are static (musl), so
@@ -77,7 +77,7 @@ jobs:
         env:
           RTC_NODE_ASSET: ${{ matrix.name }}
         run: |
-          nix develop .#cross -c cargo zigbuild --locked --release --features tor --bin rtc-node --target ${{ matrix.target }}
+          nix develop .#cross -c cargo zigbuild --locked --release --bin rtc-node --target ${{ matrix.target }}
           bin=target/${{ matrix.target }}/release/rtc-node
           [ -f "$bin.exe" ] && bin="$bin.exe"
           mkdir -p dist && cp "$bin" "dist/${{ matrix.name }}"

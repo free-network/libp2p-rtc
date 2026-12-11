@@ -5,9 +5,9 @@
 //!                                                             run one with rtc-node --is-relay)
 //!   rtc-demo send   --signal HOST:7000 --to bob --bytes N [--expect direct|relayed|tor|fail]
 //!
-//! With `--features tor`, `serve` and `send` also take `--onion-dir DIR` (host an onion service
-//! and dial onion addresses as a last resort), `--onion-only` (privacy mode: Tor only) and
-//! `--tor-config FILE` (extra Arti config, e.g. a private test network).
+//! `serve` and `send` also take `--onion-dir DIR` (where Tor keeps its state; the onion service
+//! and onion dials are always on), `--onion-only` (privacy mode: Tor only) and `--tor-config FILE`
+//! (extra Arti config, e.g. a private test network).
 //!
 //! Signalling is a line protocol over TCP: `PUT <name> <value>...` → `OK`, `GET <name>` → the
 //! values (empty line if unknown). It stands in for spore's Freenet directory contract.
@@ -150,36 +150,25 @@ fn log_events(mut events: tokio::sync::mpsc::UnboundedReceiver<Event>, who: &'st
     });
 }
 
-/// Clearnet by default; `--onion-dir` adds Tor, `--onion-only` uses nothing but Tor.
+/// Clearnet with Tor as the last resort; `--onion-only` uses nothing but Tor.
 fn node_config(flags: &HashMap<String, String>, name: &str) -> Result<Config, Fail> {
     let keypair = Keypair::generate_ed25519();
-    match flags.get("onion-dir") {
-        None if flags.contains_key("onion-only") => Err("--onion-only needs --onion-dir".into()),
-        None => Ok(Config::new(keypair)),
-        #[cfg(feature = "tor")]
-        Some(dir) => {
-            let dir = std::path::PathBuf::from(dir);
-            let onion = libp2p_rtc::OnionConfig {
-                state_dir: dir.join("state"),
-                cache_dir: dir.join("cache"),
-                nickname: name.to_owned(),
-                port: 4001,
-                // e.g. a private test network's authorities (see nix/vm-test.nix)
-                config_file: flags.get("tor-config").map(std::path::PathBuf::from),
-            };
-            if flags.contains_key("onion-only") {
-                Ok(Config::onion_only(keypair, onion))
-            } else {
-                let mut config = Config::new(keypair);
-                config.onion = Some(onion);
-                Ok(config)
-            }
-        }
-        #[cfg(not(feature = "tor"))]
-        Some(_) => {
-            let _ = name;
-            Err("built without Tor support; rebuild with --features tor".into())
-        }
+    let Some(dir) = flags.get("onion-dir") else {
+        return match flags.contains_key("onion-only") {
+            true => Err("--onion-only needs --onion-dir".into()),
+            false => Ok(Config::new(keypair)),
+        };
+    };
+    let mut onion = libp2p_rtc::OnionConfig::in_dir(dir);
+    onion.nickname = name.to_owned();
+    // e.g. a private test network's authorities (see nix/vm-test.nix)
+    onion.config_file = flags.get("tor-config").map(std::path::PathBuf::from);
+    if flags.contains_key("onion-only") {
+        Ok(Config::onion_only(keypair, onion))
+    } else {
+        let mut config = Config::new(keypair);
+        config.onion = onion;
+        Ok(config)
     }
 }
 

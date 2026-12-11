@@ -21,10 +21,7 @@ pub fn init(cli: &Settings) -> Option<sentry::ClientInitGuard> {
         .ok()
         .filter(|d| !d.is_empty())
         .or_else(|| release.then(|| DSN.to_owned()));
-    #[cfg(feature = "tor")]
     let onion_only = effective.onion_only.unwrap_or(false);
-    #[cfg(not(feature = "tor"))]
-    let onion_only = false;
     let on = effective.crash_reports.unwrap_or(true) && !onion_only;
     let dsn = dsn
         .filter(|_| on)

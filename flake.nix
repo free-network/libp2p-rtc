@@ -52,7 +52,7 @@
               checkFeatures = features;
               # nixpkgs sets AWS_LC_SYS_USE_SYSTEM=1; rustls (QUIC) links this instead of a vendored build.
               nativeBuildInputs = [ pkgs.pkg-config ];
-              # Likewise for Arti in the tor build: zstd and xz (directory compression), sqlite (dir cache).
+              # Likewise for Arti: zstd and xz (directory compression), sqlite (dir cache).
               buildInputs = [
                 pkgs.aws-lc
                 pkgs.zstd
@@ -63,9 +63,8 @@
             };
         in
         {
+          # Tor (Arti, bundled SQLite) is always part of it.
           default = build "libp2p-rtc" [ ];
-          # With the Tor fallback transport and onion-only mode (Arti, bundled SQLite).
-          tor = build "libp2p-rtc-tor" [ "tor" ];
           # @libp2p-rtc/web: the wasm node (wasm-bindgen) and its TypeScript API, ready to publish
           # or import (result/dist/index.js).
           web =
@@ -131,7 +130,7 @@
       checks = forAll (pkgs: {
         vm = import ./nix/vm-test.nix {
           inherit pkgs;
-          package = self.packages.${pkgs.stdenv.hostPlatform.system}.tor;
+          package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
         };
       });
 

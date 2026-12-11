@@ -199,16 +199,24 @@ libp2p's QUIC transport doesn't expose datagrams, so there is no unreliable path
 - Later: QUIC datagram support in `libp2p-quic` (upstream patch) and a datagram channel type.
 - Radio fan-out through relays (one upload, many listeners) fits the relay model once metering exists.
 
-### Tor fallback (phase 6, built: feature `tor`)
+### Tor (phase 6, built, always on)
 
 A libp2p transport of our own on `arti-client` (the Tor Project's Rust client), so the crate
 needs no tor binary. The published `libp2p-community-tor` (0.4.1) is dial-only and pinned to
-libp2p 0.53 / Arti 0.24, so we don't build on it.
+an older libp2p, so it doesn't fit.
+
+Tor is part of every native build and can't be turned off: anonymity shouldn't cost extra.
+Browsers (wasm) have no Tor.
 
 - **Dial:** `/onion3/<addr>:<port>` → `TorClient::connect`, giving a byte stream that gets the
-  same Noise + yamux upgrade as TCP. Channels work unchanged.
-- **Listen:** each node can host an onion service (`tor-hsservice`) and accept its streams.
+  same Noise + yamux upgrade as TCP.
+- **Listen:** every node hosts an onion service (`tor-hsservice`) and accepts its streams.
   The onion address is published next to the clearnet and circuit addresses.
+- **Startup:** `Node::start` doesn't wait for Tor. The onion address is known at once (it's
+  derived from a local key); bootstrapping goes on in the background, retrying, and onion dials
+  wait for it. `OnionConfig::tor` shares one running client (`Tor`): Arti locks its state dir, so
+  a node restarted in the same process (rtc-node after a config change) reuses it.
+  `OnionConfig::offline` is for tests and sandboxes: no Tor network, no onion service.
 - **Order:** last resort: `Node::dial` tries onion addresses only after every clearnet address
   (direct and circuit) failed. It needs no relay quota, and it
   works when both peers are behind symmetric NAT and no relay is reachable.
@@ -227,7 +235,8 @@ libp2p 0.53 / Arti 0.24, so we don't build on it.
   (`static-sqlite`) so Windows and macOS need no system library.
 - **Tests:** `tests/tor.rs` checks onion-only refuses leaking settings offline; a live test
   (`--ignored`, needs the Tor network) connects two onion-only nodes and exchanges messages.
-  The NixOS VM test has no Tor network, so it doesn't cover Tor.
+  The other tests run Tor offline. The NixOS VM test runs a private Tor network (chutney) and
+  covers the Tor fallback and onion-only mode.
 - **Risk:** Arti's onion-service hosting is younger than C tor's.
 
 ## Phases
@@ -241,8 +250,8 @@ libp2p 0.53 / Arti 0.24, so we don't build on it.
 3. **Audio** over streams as above.
 4. **Metering**: receipts, ledger, relay selection by credit and RTT.
 5. **Datagrams** upstream.
-6. **Tor fallback (built)** on `arti-client`, with onion-only mode. Open: relays publishing
-   onion addresses, signalling over Tor.
+6. **Tor (built, always on)** on `arti-client`, with onion-only mode; every node, relays
+   included, publishes an onion address. Open: signalling over Tor.
 
 ## Risks and open questions
 
