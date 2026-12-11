@@ -325,6 +325,8 @@ enum Command {
     WaitIdentified { peer: PeerId, reply: oneshot::Sender<()> },
     Metering { peer: PeerId, request: metering::Request, reply: oneshot::Sender<Result<metering::Response>> },
     Disconnect(PeerId),
+    /// Dials through `via` may be tried again at once (see [`DIAL_BACKOFF`]): we paid it.
+    ForgetDialFailures { via: PeerId },
     /// Peers we know addresses of and aren't connected to, and our NAT ([`probe`]).
     ProbeTargets { reply: oneshot::Sender<(probe::Targets, probe::Nat)> },
     /// Our signed peer record, as a hint.
@@ -870,6 +872,8 @@ impl Node {
         match self.metering(relay, metering::Request::Solution { nonce, counter }).await? {
             metering::Response::Credited { bytes } => {
                 lock(&self.ledger).record_paid(relay, bytes);
+                // It may have refused circuits for our debt: those dials may go again at once.
+                self.command(Command::ForgetDialFailures { via: relay }).await?;
                 Ok(bytes)
             }
             other => Err(Error::Metering(format!("solution not accepted: {other:?}"))),
@@ -1495,6 +1499,9 @@ impl EventLoop {
             Command::Shutdown(_) => unreachable!("handled in run"),
             Command::Disconnect(peer) => {
                 let _ = self.swarm.disconnect_peer_id(peer); // Err just means not connected
+            }
+            Command::ForgetDialFailures { via } => {
+                self.dial_failures.retain(|_, f| !f.addrs.iter().any(|a| relay_of(a).is_some_and(|(relay, _)| relay == via)));
             }
             Command::ProbeTargets { reply } => {
                 let us = *self.swarm.local_peer_id();
