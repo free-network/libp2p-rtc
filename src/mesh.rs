@@ -112,10 +112,13 @@ pub(crate) struct Candidate {
     pub lan: bool,
 }
 
-/// Up to `n` candidates to dial, with the addresses to dial them on (direct ones first), skipping
-/// those `skip` names. LAN peers come first, then peers with a public address, then peers behind
-/// relays (their circuits cost relay capacity); ties are broken by `seed`, so we don't all pick
-/// the same peers. Peers with only private addresses elsewhere are unreachable and left out.
+/// Up to `n` candidates to dial, with the addresses to dial them on, skipping those `skip` names.
+/// LAN peers come first, then peers with a public address; ties are broken by `seed`, so we don't
+/// all pick the same peers. Never through relay circuits: a mesh link there costs the relay
+/// capacity (and the peer its circuit allowance, crowding out the circuits apps need), and never
+/// counts as a mesh peer, so a node behind NAT (a browser always) would add one after another.
+/// Peers only reachable through relays join the mesh by dialling out. Peers with only private
+/// addresses elsewhere are unreachable and left out.
 pub(crate) fn pick(
     candidates: impl IntoIterator<Item = Candidate>,
     skip: impl Fn(&PeerId) -> bool,
@@ -134,15 +137,12 @@ pub(crate) fn pick(
     let mut ranked: Vec<_> = merged
         .into_iter()
         .filter_map(|(peer, (mut addrs, lan))| {
-            let circuit = |a: &Multiaddr| a.iter().any(|p| p == Protocol::P2pCircuit);
-            // Direct before circuits: a mesh link through a relay only lasts as long as its circuit.
-            addrs.sort_by_key(|a| (circuit(a), discovery::rank(a)));
+            addrs.retain(|a| !a.iter().any(|p| p == Protocol::P2pCircuit));
+            addrs.sort_by_key(discovery::rank);
             let class = if lan {
                 0
-            } else if addrs.iter().any(|a| !circuit(a) && discovery::rank(a) == 1) {
+            } else if addrs.iter().any(|a| discovery::rank(a) == 1) {
                 1
-            } else if addrs.iter().any(circuit) {
-                2
             } else {
                 return None;
             };
@@ -164,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn picks_lan_then_public_then_relayed_peers_and_skips_unreachable_ones() {
+    fn picks_lan_then_public_peers_and_never_dials_through_relays() {
         let (lan, public, relayed, private, connected) =
             (PeerId::random(), PeerId::random(), PeerId::random(), PeerId::random(), PeerId::random());
         let relay = PeerId::random();
@@ -179,8 +179,8 @@ mod tests {
         ];
         let picked = pick(candidates, |p| *p == connected, 10, 7);
         let order: Vec<PeerId> = picked.iter().map(|(p, _)| *p).collect();
-        assert_eq!(order, vec![lan, public, relayed]);
-        assert_eq!(picked[1].1, vec![addr("/ip4/203.0.113.7/udp/1/quic-v1"), circuit], "direct first");
+        assert_eq!(order, vec![lan, public], "{relayed} is only reachable through a relay");
+        assert_eq!(picked[1].1, vec![addr("/ip4/203.0.113.7/udp/1/quic-v1")], "no circuit");
         assert_eq!(pick(Vec::new(), |_| false, 3, 1).len(), 0);
     }
 
