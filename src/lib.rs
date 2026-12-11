@@ -552,9 +552,7 @@ impl Node {
         let event_rx = match config.auto_relay {
             Some(auto_relay) => {
                 let (app, app_rx) = mpsc::unbounded_channel();
-                // A configured public IPv4 address means we're reachable: no reservations needed.
-                let reachable = external_addrs.iter().any(discovery::reachable_by_all);
-                autorelay::spawn(node.downgrade(), auto_relay, reachable, event_rx, app);
+                autorelay::spawn(node.downgrade(), auto_relay, event_rx, app);
                 app_rx
             }
             None => event_rx,
@@ -591,7 +589,6 @@ impl Node {
     }
 
     /// Listen addresses, and confirmed external ones.
-    #[cfg(feature = "nodetrust")]
     pub(crate) async fn listen_and_external_addrs(&self) -> Result<(Vec<Multiaddr>, Vec<Multiaddr>)> {
         let (reply, rx) = oneshot::channel();
         self.command(Command::ListenAddrs { reply }).await?;

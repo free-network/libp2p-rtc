@@ -148,7 +148,6 @@ impl Node {
 pub(crate) fn spawn(
     node: WeakNode,
     config: AutoRelay,
-    reachable: bool,
     events: mpsc::UnboundedReceiver<Event>,
     app: mpsc::UnboundedSender<Event>,
 ) {
@@ -159,16 +158,13 @@ pub(crate) fn spawn(
             book.add_bootstrap(addr);
         }
     }
-    let manager =
-        Manager { node, target: config.reservations, reachable, busy: Arc::default() };
+    let manager = Manager { node, target: config.reservations, busy: Arc::default() };
     crate::rt::spawn(manager.run(events, app));
 }
 
 struct Manager {
     node: WeakNode,
     target: usize,
-    /// An external address is confirmed: peers can dial us without a relay.
-    reachable: bool,
     /// Relays with a dial, reservation or purchase in flight.
     busy: Shared<HashSet<PeerId>>,
 }
@@ -204,18 +200,20 @@ impl Manager {
                 entry.limits = Some(announced.limits.clone());
                 entry.last_seen = now();
             }
+            // Reachable after all (it may have restarted, or our network changed): end its backoff.
             Event::Connected { peer, .. } | Event::Reserved { relay: peer, .. } => {
                 if let Some(entry) = book.relays.get_mut(peer) {
-                    entry.last_reachable = now();
+                    entry.succeeded(now());
                 }
             }
-            Event::ExternalAddrConfirmed { addr } if crate::discovery::reachable_by_all(addr) => self.reachable = true,
             _ => {}
         }
     }
 
     async fn maintain(&mut self, node: &Node) -> crate::Result<()> {
         let status = node.status().await?;
+        // Re-checked every tick: confirmed addresses expire, e.g. when we move networks.
+        let reachable = node.listen_and_external_addrs().await?.1.iter().any(crate::discovery::reachable_by_all);
         let connected: HashSet<PeerId> = status.connections.iter().map(|c| c.peer).collect();
         let rtt: HashMap<PeerId, u64> = status.connections.iter().filter_map(|c| Some((c.peer, c.rtt_ms?))).collect();
         let reserved: HashSet<PeerId> = status.reservations.iter().copied().collect();
@@ -228,7 +226,7 @@ impl Manager {
         };
         // Reserve first: reserving dials the relay itself, and a dial of ours racing it makes the
         // relay client give up on the reservation.
-        if !self.reachable && reserved.len() < self.target {
+        if !reachable && reserved.len() < self.target {
             let wanted = candidates.iter().filter(|(r, k)| !reserved.contains(r) && self.idle(r) && !k.backing_off(now));
             for (relay, known) in wanted.take(self.target - reserved.len()).collect::<Vec<_>>() {
                 let known = known.clone();

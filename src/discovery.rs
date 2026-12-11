@@ -136,15 +136,16 @@ pub(crate) fn rank(addr: &Multiaddr) -> u8 {
     }
 }
 
-/// A confirmed public address every peer can dial: IPv4 or a DNS name. Many networks have no
-/// IPv6, so a node reachable only over IPv6 still needs a relay.
+/// A confirmed public address every peer can dial: public IPv4 or a DNS name. Many networks have
+/// no IPv6, so a node reachable only over IPv6 still needs a relay. A private or CGNAT address
+/// doesn't count, though a LAN peer's AutoNAT or a double-NATed router's UPnP may confirm one.
 pub(crate) fn reachable_by_all(addr: &Multiaddr) -> bool {
-    !addr.iter().any(|p| matches!(p, Protocol::Ip6(_) | Protocol::P2pCircuit))
+    rank(addr) == 1 && !addr.iter().any(|p| matches!(p, Protocol::Ip6(_)))
 }
 
 /// A confirmed address that makes us worth relaying through: public IPv4 or a DNS name.
 pub(crate) fn publicly_reachable(addr: &Multiaddr) -> bool {
-    reachable_by_all(addr) && rank(addr) == 1 && !addr.iter().any(|p| matches!(p, Protocol::Onion3(_)))
+    reachable_by_all(addr) && !addr.iter().any(|p| matches!(p, Protocol::Onion3(_)))
 }
 
 /// The addresses to publish: deduplicated, best first, at most [`MAX_RECORD_ADDRS`]. Within a
@@ -285,6 +286,8 @@ mod tests {
         assert!(quic >= 15 && picked.len() - quic >= 15, "QUIC and TCP share the slots: {quic} QUIC");
         assert!(reachable_by_all(&"/ip4/1.2.3.4/udp/1/quic-v1".parse().unwrap()));
         assert!(!reachable_by_all(&"/ip6/2001:db8::1/udp/1/quic-v1".parse().unwrap()));
+        assert!(!reachable_by_all(&"/ip4/192.168.1.5/udp/1/quic-v1".parse().unwrap()));
+        assert!(!reachable_by_all(&"/ip4/100.64.0.1/udp/1/quic-v1".parse().unwrap()));
         let signed = sign(&key, &picked);
         assert!(signed.len() < 8 * 1024, "{} bytes", signed.len());
         assert_eq!(rank(&"/ip4/192.168.1.2/tcp/1".parse().unwrap()), 2);

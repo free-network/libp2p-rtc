@@ -75,8 +75,7 @@ async fn run(node: WeakNode, config: Nodetrust, handle: CertHandle) -> anyhow::R
     // can reach us there: wait until we're publicly reachable.
     loop {
         let Some(node) = node.upgrade() else { return Ok(()) };
-        let (_, external) = node.listen_and_external_addrs().await?;
-        if external.iter().any(discovery::publicly_reachable) {
+        if public_ip(&node).await? {
             break;
         }
         drop(node);
@@ -98,10 +97,20 @@ async fn run(node: WeakNode, config: Nodetrust, handle: CertHandle) -> anyhow::R
         node.set_trusted_addrs(client::external_addrs(&cert, &ports)).await?;
     }
     tracing::info!(name = %cert.cn, "nodetrust: serving secure websockets");
+    let mut advertised = true;
     loop {
         rt::sleep(CHECK).await;
         let Some(node) = node.upgrade() else { return Ok(()) };
-        if !due(&cert) {
+        // Our names are only good while our IP is: withdraw them while it isn't confirmed (they'd
+        // otherwise count as reachable, and we'd stop holding relay reservations).
+        let public = public_ip(&node).await?;
+        if public != advertised {
+            advertised = public;
+            let addrs = if public { client::external_addrs(&cert, &ports) } else { Vec::new() };
+            node.set_trusted_addrs(addrs).await?;
+            tracing::info!(public, "nodetrust: public IPv4 address changed; advertising our names: {public}");
+        }
+        if !public || !due(&cert) {
             continue;
         }
         match client::obtain(&Requests(node.clone()), &config.issuer, &cryptos, &config.state_dir).await {
@@ -114,4 +123,10 @@ async fn run(node: WeakNode, config: Nodetrust, handle: CertHandle) -> anyhow::R
             Err(e) => tracing::warn!("nodetrust: renewal failed, keeping the old certificate: {e:#}"),
         }
     }
+}
+
+/// A confirmed public IPv4 address (our nodetrust names, being DNS, would count themselves).
+async fn public_ip(node: &Node) -> crate::Result<bool> {
+    let (_, external) = node.listen_and_external_addrs().await?;
+    Ok(external.iter().any(|a| discovery::publicly_reachable(a) && a.iter().any(|p| matches!(p, libp2p::multiaddr::Protocol::Ip4(_)))))
 }
