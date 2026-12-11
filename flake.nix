@@ -51,6 +51,8 @@
               # so overrideAttrs { buildFeatures = …; } has no effect.
               buildFeatures = features;
               checkFeatures = features;
+              # The tests' rtc-nodes run Tor; Arti refuses the sandbox's build dir as too open.
+              ARTI_FS_DISABLE_PERMISSION_CHECKS = "yes";
               # nixpkgs sets AWS_LC_SYS_USE_SYSTEM=1; rustls (QUIC) links this instead of a vendored build.
               nativeBuildInputs = [ pkgs.pkg-config ];
               # Likewise for Arti: zstd and xz (directory compression), sqlite (dir cache).
