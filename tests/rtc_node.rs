@@ -312,3 +312,19 @@ async fn v2_sessions_choose_identities_and_tor() {
     let reply = wo.try_request(json!({ "op": "open", "peer": regular["peerId"], "protocol": ECHO, "as": "regular" })).await;
     assert_eq!(reply["err"]["code"], "tor_policy");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_accepts_pages_served_from_loopback() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let a = NodeProc::start("origins");
+    Client::new(a.ws, "/v2").await; // up
+    let with_origin = |path: &str, origin: &str| {
+        let mut request = format!("ws://{}{path}", a.ws).into_client_request().unwrap();
+        request.headers_mut().insert("origin", origin.parse().unwrap());
+        tokio_tungstenite::connect_async(request)
+    };
+    assert!(with_origin("/v2", "http://localhost:5173").await.is_ok());
+    assert!(with_origin("/v2", "http://[::1]:8080").await.is_ok());
+    assert!(with_origin("/v2", "http://evil.example").await.is_err());
+    assert!(with_origin("/v1", "http://localhost:5173").await.is_err(), "v1 keeps its --allow-origin list");
+}

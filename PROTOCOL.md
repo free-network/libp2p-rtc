@@ -50,6 +50,10 @@ the same in both.
 - `--allow-origin O` (repeatable): browser `Origin`s allowed to connect. A request that carries
   an `Origin` header not on this list is refused, so a web page can't drive the node through
   `ws://localhost`. Native clients send no `Origin` header.
+- `/v2` also accepts pages served from this machine's loopback: `http(s)://localhost`,
+  `127.0.0.1` and `[::1]`, on any port, so local apps don't each need `--allow-origin`. Any
+  program on the machine can serve such a page, so set `--token` where that matters. `/v1` and
+  the admin API keep to the list.
 
 ### Requests
 

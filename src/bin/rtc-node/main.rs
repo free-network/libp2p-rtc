@@ -405,6 +405,24 @@ pub fn origin_allowed(app: &App, headers: &HeaderMap) -> bool {
     origin == format!("http://{host}") && host_is_literal(host)
 }
 
+/// Pages served from this machine's loopback (`http://localhost:5173`, `http://127.0.0.1:8080`,
+/// `https://[::1]`, any port): allowed on /v2, so local apps don't each need `--allow-origin`.
+/// Only literal loopback hosts, which no DNS answer can point elsewhere.
+pub fn loopback_origin(headers: &HeaderMap) -> bool {
+    headers.get("origin").and_then(|o| o.to_str().ok()).is_some_and(is_loopback_origin)
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let Some(host) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else { return false };
+    // The host, and what follows it: nothing, or `:` and a port.
+    let (name, rest) = match host.strip_prefix("[::1]") {
+        Some(rest) => ("[::1]", rest),
+        None => host.find(':').map_or((host, ""), |i| host.split_at(i)),
+    };
+    let port_ok = rest.is_empty() || rest.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    ["localhost", "127.0.0.1", "[::1]"].contains(&name) && port_ok
+}
+
 /// `127.0.0.1:7700`, `[::1]:7700`, `localhost:7700`: a host no DNS answer can redirect.
 fn host_is_literal(host: &str) -> bool {
     if host.starts_with('[') {
@@ -442,7 +460,7 @@ async fn websocket(
     upgrade: WebSocketUpgrade,
     version: u8,
 ) -> Response {
-    if !origin_allowed(&app, &headers) {
+    if !origin_allowed(&app, &headers) && !(version >= 2 && loopback_origin(&headers)) {
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
     }
     if let Some(token) = &app.settings.token {
@@ -460,4 +478,29 @@ async fn websocket(
             session::run(socket, app.clone(), version).await;
             app.sessions.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_loopback_origin;
+
+    #[test]
+    fn loopback_origins_are_pages_on_this_machine_only() {
+        for ok in ["http://localhost:5173", "http://127.0.0.1:8080", "https://[::1]:3000", "http://localhost", "https://[::1]"] {
+            assert!(is_loopback_origin(ok), "{ok}");
+        }
+        for bad in [
+            "http://evil.com",
+            "http://localhost.evil.com:80",
+            "http://127.0.0.1.nip.io",
+            "http://[::1].evil:1",
+            "http://localhost:",
+            "http://localhost:80x",
+            "tauri://localhost",
+            "null",
+            "http://[::2]:1",
+        ] {
+            assert!(!is_loopback_origin(bad), "{bad}");
+        }
+    }
 }
