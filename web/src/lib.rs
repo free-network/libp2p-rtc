@@ -16,6 +16,14 @@ fn init() {
     console_error_panic_hook::set_once();
 }
 
+/// Solves a proof-of-work challenge (JSON, as the node hands it to its solver) and returns the
+/// counter as a decimal string. Blocks for as long as that takes: call it in a Web Worker.
+#[wasm_bindgen(js_name = solveChallenge)]
+pub fn solve_challenge(challenge: &str) -> Result<String, JsValue> {
+    let challenge: libp2p_rtc::metering::Challenge = serde_json::from_str(challenge).map_err(js_err)?;
+    Ok(challenge.solve().to_string())
+}
+
 /// A new identity, as libp2p's protobuf encoding: keep it (e.g. in IndexedDB) to stay the same peer.
 #[wasm_bindgen(js_name = generateKey)]
 pub fn generate_key() -> Uint8Array {
@@ -54,8 +62,20 @@ pub struct WasmNode {
 #[wasm_bindgen]
 impl WasmNode {
     /// Starts a node with `key` (from `generateKey`) and `options` (see `Options`). `onEvent` gets
-    /// every node event (`{type: "connected", peer, …}`; see libp2p-rtc's `Event`).
-    pub fn start(key: Uint8Array, options: JsValue, on_event: Function) -> Promise {
+    /// every node event (`{type: "connected", peer, …}`; see libp2p-rtc's `Event`). `powSolver`,
+    /// if given, solves proof-of-work off the page's thread: it gets a challenge as JSON and
+    /// resolves to the counter as a string (`solveChallenge` in a Web Worker).
+    pub fn start(key: Uint8Array, options: JsValue, on_event: Function, pow_solver: Option<Function>) -> Promise {
+        if let Some(solver) = pow_solver {
+            libp2p_rtc::set_pow_solver(Rc::new(move |challenge| {
+                let json = serde_json::to_string(&challenge).expect("challenges serialize");
+                let promise = solver.call1(&JsValue::NULL, &json.into()).ok().and_then(|p| p.dyn_into::<Promise>().ok());
+                Box::pin(async move {
+                    let counter = wasm_bindgen_futures::JsFuture::from(promise?).await.ok()?;
+                    counter.as_string()?.parse().ok()
+                })
+            }));
+        }
         future_to_promise(async move {
             let keypair = Keypair::from_protobuf_encoding(&key.to_vec()).map_err(js_err)?;
             let options: Options =
@@ -122,6 +142,17 @@ impl WasmNode {
         future_to_promise(async move {
             let status = node.status().await.map_err(js_err)?;
             Ok(serde_wasm_bindgen::to_value(&status)?)
+        })
+    }
+
+    /// Buys relay credit from `relay` with proof-of-work (in the Web Worker the SDK sets up);
+    /// resolves to the bytes granted. Nodes pay their debts by themselves; this pays ahead.
+    #[wasm_bindgen(js_name = buyCredit)]
+    pub fn buy_credit(&self, relay: String, bytes: f64) -> Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let relay: PeerId = relay.parse().map_err(js_err)?;
+            Ok((node.buy_credit(relay, bytes as u64).await.map_err(js_err)? as f64).into())
         })
     }
 

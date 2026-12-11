@@ -51,6 +51,40 @@ const noTor = (what: string) => new RtcError({ code: 'tor_unavailable', message:
 const SAVE_EVERY_MS = 30_000;
 let loaded: Promise<unknown> | undefined;
 
+/** Solves relay proof-of-work in a Web Worker (pow-worker.js), so buying credit never blocks the
+ * page. Started on first use; `undefined` where workers can't start (then the node solves on the
+ * page's thread, in slices). */
+function powSolver(wasm?: string | URL): ((challenge: string) => Promise<string>) | undefined {
+  if (typeof Worker === 'undefined') return undefined;
+  let worker: Worker | undefined;
+  let nextId = 0;
+  const pending = new Map<number, { resolve: (counter: string) => void; reject: (e: Error) => void }>();
+  const failAll = (e: Error) => {
+    for (const p of pending.values()) p.reject(e);
+    pending.clear();
+    worker = undefined;
+  };
+  return (challenge) =>
+    new Promise((resolve, reject) => {
+      try {
+        worker ??= Object.assign(new Worker(new URL('./pow-worker.js', import.meta.url), { type: 'module' }), {
+          onmessage: ({ data }: MessageEvent<{ id: number; counter?: string; error?: string }>) => {
+            const p = pending.get(data.id);
+            pending.delete(data.id);
+            if (data.counter !== undefined) p?.resolve(data.counter);
+            else p?.reject(new Error(data.error ?? 'no counter'));
+          },
+          onerror: (e: ErrorEvent) => failAll(new Error(`proof-of-work worker: ${e.message}`)),
+        });
+      } catch (e) {
+        return reject(e as Error); // e.g. a CSP without worker-src
+      }
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      worker.postMessage({ id, challenge, wasm: wasm?.toString() });
+    });
+}
+
 /** A libp2p-rtc node running in this page. Events: `hint` (detail: the new hint), `node`
  * (detail: a node event, e.g. `{type: 'connected', peer}`), `close`. */
 export class RtcNode extends EventTarget {
@@ -71,8 +105,11 @@ export class RtcNode extends EventTarget {
     node.storage = options.storage ?? 'libp2p-rtc';
     const key = options.key ?? node.storedKey();
     const state = node.load('state');
-    node.wasm = await WasmNode.start(key, { bootstrap: options.bootstrap, meshPeers: options.meshPeers, state }, (event: any) =>
-      node.onEvent(event)
+    node.wasm = await WasmNode.start(
+      key,
+      { bootstrap: options.bootstrap, meshPeers: options.meshPeers, state },
+      (event: any) => node.onEvent(event),
+      powSolver(options.wasm)
     );
     node.peerId = node.wasm.peerId;
     node.hint = await node.wasm.hint();
@@ -106,6 +143,12 @@ export class RtcNode extends EventTarget {
   /** Connections (with what each is for), reservations, traffic and known relays. */
   status<T>(): Promise<T> {
     return this.wasm.status();
+  }
+
+  /** Buys `bytes` of credit from `relay` with proof-of-work, in a Web Worker; resolves to the
+   * bytes granted. Debts are paid by the node itself; this pays ahead. */
+  buyCredit(relay: string, bytes: number): Promise<number> {
+    return this.wasm.buyCredit(relay, bytes);
   }
 
   /** The connection graph as an SVG document, e.g. for `element.innerHTML`. */

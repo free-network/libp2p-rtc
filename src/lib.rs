@@ -866,9 +866,8 @@ impl Node {
         let counter = tokio::task::spawn_blocking(move || challenge.solve())
             .await
             .map_err(|e| Error::Metering(format!("proof-of-work task: {e}")))?;
-        // ponytail: blocks the page while solving; a Web Worker if credit purchases get big.
         #[cfg(target_arch = "wasm32")]
-        let counter = challenge.solve();
+        let counter = solve_in_browser(&challenge).await;
         match self.metering(relay, metering::Request::Solution { nonce, counter }).await? {
             metering::Response::Credited { bytes } => {
                 lock(&self.ledger).record_paid(relay, bytes);
@@ -1206,6 +1205,52 @@ fn behaviour(
                 kad::Behaviour::with_config(peer_id, kad::store::MemoryStore::new(peer_id), config)
             })
             .into(),
+    }
+}
+
+/// Browsers: solves proof-of-work challenges off the page's thread, e.g. in a Web Worker (the
+/// SDK sets one up). Resolves to the counter, or `None` if it couldn't. Native nodes solve on a
+/// blocking thread and don't use it.
+pub type PowSolver = std::rc::Rc<dyn Fn(metering::Challenge) -> futures::future::LocalBoxFuture<'static, Option<u64>>>;
+
+thread_local! {
+    static POW_SOLVER: std::cell::RefCell<Option<PowSolver>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the [`PowSolver`] every node in this page (thread) buys relay credit with.
+pub fn set_pow_solver(solver: PowSolver) {
+    POW_SOLVER.with(|s| *s.borrow_mut() = Some(solver));
+}
+
+/// With the [`PowSolver`] if there is one. Without, or if it fails, in slices on the page's thread
+/// with the event loop running in between: in one go, a large purchase froze the page for
+/// minutes ("Page unresponsive").
+#[cfg(target_arch = "wasm32")]
+async fn solve_in_browser(challenge: &metering::Challenge) -> u64 {
+    // The solver holds JS values, which aren't Send: it runs as a task of its own, and only the
+    // answer crosses over (callers' futures must be Send for native builds).
+    let answer = POW_SOLVER.with(|s| s.borrow().clone()).map(|solver| {
+        let (tx, rx) = oneshot::channel();
+        let solving = solver(challenge.clone());
+        rt::spawn(async move {
+            let _ = tx.send(solving.await);
+        });
+        rx
+    });
+    if let Some(answer) = answer {
+        match answer.await {
+            Ok(Some(counter)) if challenge.is_solved_by(counter) => return counter,
+            got => tracing::warn!(?got, "the proof-of-work solver failed; solving on the page's thread, in slices"),
+        }
+    }
+    const SLICE: u64 = 50_000;
+    let mut start = 0;
+    loop {
+        if let Some(counter) = challenge.solve_in(start, SLICE) {
+            return counter;
+        }
+        start += SLICE;
+        rt::sleep(Duration::ZERO).await;
     }
 }
 

@@ -105,6 +105,11 @@ impl Challenge {
     pub fn solve(&self) -> u64 {
         (0..).find(|&counter| self.is_solved_by(counter)).expect("a solution exists below 2^64")
     }
+
+    /// The first solution in `start..start + count`, if any: for solving in slices.
+    pub fn solve_in(&self, start: u64, count: u64) -> Option<u64> {
+        (start..start.saturating_add(count)).find(|&counter| self.is_solved_by(counter))
+    }
 }
 
 pub(crate) fn leading_zero_bits(hash: &[u8]) -> u32 {
@@ -383,6 +388,15 @@ mod tests {
         let json = serde_json::to_string(&ledger).unwrap();
         let restored: Ledger = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.balance(&relay), 700);
+    }
+
+    #[test]
+    fn solving_in_slices_finds_the_same_solution() {
+        let relay = libp2p::identity::Keypair::generate_ed25519().public().to_peer_id();
+        let challenge = Challenge { issuer: relay, payer: relay, nonce: [3; 16], difficulty: 10, bytes: 1024 };
+        let whole = challenge.solve();
+        let sliced = (0..).step_by(100).find_map(|start| challenge.solve_in(start, 100)).unwrap();
+        assert_eq!(sliced, whole);
     }
 
     #[test]

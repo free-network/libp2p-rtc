@@ -328,10 +328,17 @@ async fn reserve(node: &Node, relay: PeerId, known: &KnownRelay) -> crate::Resul
     }
 }
 
+/// The most a browser buys at once: 2^26 hashes, some seconds of sliced work.
+#[cfg(target_arch = "wasm32")]
+const BROWSER_MAX_PURCHASE: u64 = 64 * 1024 * 1024;
+
 /// Buys at least `bytes` of credit (1 MiB minimum, so small debts don't mean a challenge per
 /// tick) with one challenge: the relay lets one challenge settle all we owe it.
 async fn buy(node: &Node, relay: PeerId, bytes: u64) -> crate::Result<()> {
     let bytes = bytes.max(1024 * 1024);
+    // Browsers hash on the page's thread (in slices): a big debt is paid over several ticks.
+    #[cfg(target_arch = "wasm32")]
+    let bytes = bytes.min(BROWSER_MAX_PURCHASE);
     let granted = node.buy_credit(relay, bytes).await?;
     tracing::info!(%relay, granted, "bought relay credit with proof-of-work");
     Ok(())

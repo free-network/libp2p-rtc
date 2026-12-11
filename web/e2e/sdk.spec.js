@@ -46,3 +46,42 @@ test('a browser opens a channel to another browser through a relay', async ({ br
   expect(svg).toContain('<svg');
   expect(svg).toContain('through a relay');
 });
+
+test('buying relay credit runs in a Web Worker and leaves the page responsive', async ({ browser }) => {
+  const relay = process.env.RELAY_ADDR;
+  const page = await (await browser.newContext()).newPage();
+  page.on('console', (m) => m.type() === 'error' && console.log(`[page] ${m.text()}`));
+  // Record the workers the SDK starts.
+  await page.addInitScript(() => {
+    window.workers = [];
+    const Real = window.Worker;
+    window.Worker = class extends Real {
+      constructor(url, options) {
+        super(url, options);
+        window.workers.push(String(url));
+      }
+    };
+  });
+  await page.goto('/e2e/page.html');
+  await expect(page).toHaveTitle('ready');
+  const { granted, longestPause } = await page.evaluate(async (relay) => {
+    const node = await window.sdk.RtcNode.start({ bootstrap: [relay], storage: false, meshPeers: 0 });
+    const relayId = relay.split('/p2p/')[1];
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    while (!(await node.status()).connections.some((c) => c.peer === relayId)) await sleep(100);
+    // The page's own timer keeps ticking while the node hashes.
+    let last = performance.now();
+    let longestPause = 0;
+    const tick = setInterval(() => {
+      const now = performance.now();
+      longestPause = Math.max(longestPause, now - last);
+      last = now;
+    }, 20);
+    const granted = await node.buyCredit(relayId, 4 * 1024 * 1024);
+    clearInterval(tick);
+    return { granted, longestPause };
+  }, relay);
+  expect(granted).toBeGreaterThanOrEqual(4 * 1024 * 1024);
+  expect(await page.evaluate(() => window.workers)).toEqual([expect.stringContaining('pow-worker.js')]);
+  expect(longestPause).toBeLessThan(500);
+});

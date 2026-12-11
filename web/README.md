@@ -14,8 +14,13 @@ await channel.write('hello');
 ```
 
 `RtcNode.start({ bootstrap, meshPeers, storage, key, wasm })`; `node.peerId`, `node.hint`
-(event `hint`), `node.status()`, `node.graph()` (an SVG), `node.close()`, and node events as
-`node` events. Channels: `send` (drops without credit), `write`, `close`, `reset`, `credit`,
+(event `hint`), `node.status()`, `node.graph()` (an SVG), `node.buyCredit(relay, bytes)`,
+`node.close()`, and node events as `node` events.
+
+Relay credit is bought with proof-of-work, in a Web Worker (`dist/pow-worker.js`, next to
+`index.js`), so the page never stalls while it's paid. Where a worker can't start, for example
+under a Content Security Policy without `worker-src 'self'`, or with the SDK loaded from another
+origin, the node hashes on the page's thread in short slices and logs a warning. Channels: `send` (drops without credit), `write`, `close`, `reset`, `credit`,
 events `message`, `eof`, `stalled`, `resumed`, `credit`, `closed`.
 
 Browsers have no Tor. The options of rtc-node's protocol v2 are accepted as far as that goes:
