@@ -8,6 +8,11 @@ repository = "https://github.com/free-network/libp2p-rtc"
 
 [workspace]
 members = [".", "web"]
+exclude = ["vendor"]
+
+# Streams on a chosen connection, inbound streams with their connection (vendor/libp2p-stream/PATCHED.md).
+[patch.crates-io]
+libp2p-stream = { path = "vendor/libp2p-stream" }
 
 [dependencies]
 axum = { version = "0.8.9", features = ["ws"], optional = true }

@@ -38,6 +38,7 @@
                   ./Cargo.lock
                   ./src
                   ./tests
+                  ./vendor
                   ./web/Cargo.toml
                   ./web/src
                 ];

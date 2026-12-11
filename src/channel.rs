@@ -8,17 +8,18 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
+use libp2p::swarm::ConnectionId;
 use libp2p::{Multiaddr, PeerId, Stream, StreamProtocol};
 use tokio::sync::{broadcast, mpsc, watch, Notify, Semaphore};
 
-use crate::{lock, Error, Meter, Node, Result, Shared, Tag, WeakNode, MAX_MESSAGE};
+use crate::{lock, Error, Meter, Node, Result, Shared, Tag, TorPolicy, WeakNode, MAX_MESSAGE};
 
 /// Who gets new inbound streams, per protocol. Once a protocol is registered with libp2p it stays
 /// registered: open channels keep working after `unregister` (dropping the `Incoming*` handle).
 /// ponytail: peers then get a reset instead of "unsupported protocol"; drop the libp2p
 /// registration once no channels are left if that distinction matters.
 #[derive(Default)]
-pub(crate) struct Protocols(HashMap<StreamProtocol, Sink>);
+pub(crate) struct Protocols(HashMap<StreamProtocol, (Sink, TorPolicy)>);
 
 #[derive(Clone)]
 enum Sink {
@@ -43,24 +44,34 @@ impl Node {
     /// Accepts message channels that peers open on `protocol` (e.g. `/myapp/chat/1`). Fails with
     /// [`Error::ProtocolTaken`] while another handle accepts it; dropping the handle frees it.
     pub fn accept(&self, protocol: &str) -> Result<IncomingChannels> {
+        self.accept_with(protocol, TorPolicy::Auto)
+    }
+
+    /// [`Node::accept`], for channels on connections `policy` allows; others are refused.
+    pub fn accept_with(&self, protocol: &str, policy: TorPolicy) -> Result<IncomingChannels> {
         let (tx, rx) = mpsc::channel(16);
-        self.register(protocol, Sink::Messages(tx))?;
+        self.register(protocol, Sink::Messages(tx), policy)?;
         Ok(IncomingChannels { rx })
     }
 
     /// Like [`Node::accept`], for raw streams: the bytes as they are, e.g. to serve a protocol
     /// other libp2p implementations speak.
     pub fn accept_raw(&self, protocol: &str) -> Result<IncomingStreams> {
+        self.accept_raw_with(protocol, TorPolicy::Auto)
+    }
+
+    /// [`Node::accept_raw`], for streams on connections `policy` allows; others are reset.
+    pub fn accept_raw_with(&self, protocol: &str, policy: TorPolicy) -> Result<IncomingStreams> {
         let (tx, rx) = mpsc::channel(16);
-        self.register(protocol, Sink::Raw(tx))?;
+        self.register(protocol, Sink::Raw(tx), policy)?;
         Ok(IncomingStreams { rx })
     }
 
-    fn register(&self, protocol: &str, sink: Sink) -> Result<()> {
+    fn register(&self, protocol: &str, sink: Sink, policy: TorPolicy) -> Result<()> {
         let protocol = parse_protocol(protocol)?;
         let mut protocols = lock(&self.protocols);
         match protocols.0.get(&protocol) {
-            Some(existing) if !existing.is_closed() => return Err(Error::ProtocolTaken(protocol.to_string())),
+            Some((existing, _)) if !existing.is_closed() => return Err(Error::ProtocolTaken(protocol.to_string())),
             Some(_) => {}
             None => {
                 let incoming = self
@@ -71,19 +82,35 @@ impl Node {
                 crate::rt::spawn(accept_loop(self.downgrade(), protocol.clone(), incoming));
             }
         }
-        protocols.0.insert(protocol, sink);
+        protocols.0.insert(protocol, (sink, policy));
         Ok(())
     }
 
     /// Opens a raw stream on `protocol` to a connected peer.
     pub async fn open_raw(&self, peer: PeerId, protocol: &str) -> Result<RawStream> {
-        let stream = self.open_stream(peer, parse_protocol(protocol)?).await?;
+        self.open_raw_with(peer, protocol, TorPolicy::Auto).await
+    }
+
+    /// [`Node::open_raw`] on a connection `policy` allows (see [`Node::connect_with`]).
+    pub async fn open_raw_with(&self, peer: PeerId, protocol: &str, policy: TorPolicy) -> Result<RawStream> {
+        let stream = self.open_stream(peer, parse_protocol(protocol)?, policy).await?;
         Ok(RawStream { peer, stream, meter: self.meter.clone(), _tag: self.tag(peer, protocol) })
     }
 
-    pub(crate) async fn open_stream(&self, peer: PeerId, protocol: StreamProtocol) -> Result<Stream> {
+    /// With [`TorPolicy::Auto`], on any connection (dialling if there's none); otherwise on an
+    /// open connection the policy allows.
+    pub(crate) async fn open_stream(&self, peer: PeerId, protocol: StreamProtocol, policy: TorPolicy) -> Result<Stream> {
         use libp2p_stream::OpenStreamError;
-        match self.streams.clone().open_stream(peer, protocol).await {
+        let opened = match policy {
+            TorPolicy::Auto => self.streams.clone().open_stream(peer, protocol).await,
+            _ => {
+                let Some(connection) = self.connection_for(peer, policy).await? else {
+                    return Err(Error::OpenChannel(format!("no connection to {peer} that tor policy {policy:?} allows")));
+                };
+                self.streams.clone().open_stream_on(connection, protocol).await
+            }
+        };
+        match opened {
             Ok(stream) => Ok(stream),
             Err(OpenStreamError::UnsupportedProtocol(p)) => Err(Error::UnsupportedProtocol(p.to_string())),
             Err(e) => Err(Error::OpenChannel(e.to_string())),
@@ -92,19 +119,29 @@ impl Node {
 }
 
 async fn accept_loop(node: WeakNode, protocol: StreamProtocol, mut incoming: libp2p_stream::IncomingStreams) {
-    while let Some((peer, stream)) = incoming.next().await {
+    while let Some((peer, connection, stream)) = incoming.next().await {
         let Some(node) = node.upgrade() else { return };
-        let sink = lock(&node.protocols).0.get(&protocol).cloned();
-        match sink {
+        let registered = lock(&node.protocols).0.get(&protocol).cloned();
+        let over_tor = match registered {
+            Some((_, TorPolicy::Auto)) | None => false, // not looked at
+            Some(_) => match node.over_tor(peer, connection).await {
+                Ok(Some(over_tor)) => over_tor,
+                _ => continue, // the connection is gone
+            },
+        };
+        match registered {
+            Some((_, policy)) if !policy.allows(over_tor) && matches!(registered, Some((Sink::Raw(_), _))) => {
+                tracing::debug!(%peer, %protocol, ?policy, "dropping a raw stream on a connection the tor policy refuses");
+            }
             // Raw streams of an app that dropped its handle are dropped (reset).
-            Some(Sink::Raw(tx)) => {
+            Some((Sink::Raw(tx), _)) => {
                 let _tag = node.tag(peer, protocol.to_string());
                 let _ = tx.try_send(RawStream { peer, stream, meter: node.meter.clone(), _tag });
             }
             // Message channels may be resumes of open ones even after unregistering.
-            Some(Sink::Messages(tx)) => {
-                let tx = (!tx.is_closed()).then_some(tx);
-                crate::rt::spawn(accept_channel(node, peer, protocol.clone(), stream, tx));
+            Some((Sink::Messages(tx), policy)) => {
+                let tx = (!tx.is_closed()).then_some((tx, policy));
+                crate::rt::spawn(accept_channel(node, peer, connection, protocol.clone(), stream, tx));
             }
             None => tracing::debug!(%peer, %protocol, "dropping a stream for an unregistered protocol"),
         }
@@ -304,7 +341,7 @@ struct Attach {
 
 /// Channels that can be resumed, by id, and addresses we know for peers.
 pub(crate) struct Resumable {
-    channels: HashMap<[u8; 16], (PeerId, mpsc::Sender<Attach>)>,
+    channels: HashMap<[u8; 16], (PeerId, TorPolicy, mpsc::Sender<Attach>)>,
     /// ponytail: grows with every peer dialled; prune if a node dials many short-lived peers.
     pub(crate) addrs: HashMap<PeerId, Vec<Multiaddr>>,
     /// Peers that lost a connection. yamux doesn't wake streams of a connection we closed
@@ -323,8 +360,14 @@ impl Node {
     /// the connection breaking, e.g. when hole punching replaces a relayed connection (see
     /// [`ChannelState::Stalled`]).
     pub async fn open_channel(&self, peer: PeerId, protocol: &str) -> Result<Channel> {
+        self.open_channel_with(peer, protocol, TorPolicy::Auto).await
+    }
+
+    /// [`Node::open_channel`] on a connection `policy` allows (see [`Node::connect_with`]). The
+    /// channel keeps to it: it resumes only on connections the policy allows.
+    pub async fn open_channel_with(&self, peer: PeerId, protocol: &str, policy: TorPolicy) -> Result<Channel> {
         let protocol = parse_protocol(protocol)?;
-        let mut stream = self.open_stream(peer, protocol.clone()).await?;
+        let mut stream = self.open_stream(peer, protocol.clone(), policy).await?;
         let id = random_id();
         write_frame(&mut stream, &Frame::Hello { id, received: 0 }, peer, &self.meter).await?;
         match handshake(&mut stream, peer, &self.meter).await? {
@@ -332,14 +375,22 @@ impl Node {
             Some(Frame::Reset) | None => return Err(Error::OpenChannel(format!("{peer} refused the channel"))),
             Some(other) => return Err(Error::OpenChannel(format!("{peer} answered {other:?} to HELLO"))),
         }
-        let (channel, driver) = Driver::new(self.clone(), id, peer, protocol, true);
+        let (channel, driver) = Driver::new(self.clone(), id, peer, protocol, true, policy);
         crate::rt::spawn(driver.run(Attach { stream, peer_received: 0, say_hello: false }));
         Ok(channel)
     }
 }
 
 /// Reads the opener's HELLO and resumes the channel it names, or starts a new one.
-async fn accept_channel(node: Node, peer: PeerId, protocol: StreamProtocol, mut stream: Stream, sink: Option<mpsc::Sender<Channel>>) {
+/// `sink`: where new channels go, and the tor policy they get.
+async fn accept_channel(
+    node: Node,
+    peer: PeerId,
+    connection: ConnectionId,
+    protocol: StreamProtocol,
+    mut stream: Stream,
+    sink: Option<(mpsc::Sender<Channel>, TorPolicy)>,
+) {
     let (id, received) = match handshake(&mut stream, peer, &node.meter).await {
         Ok(Some(Frame::Hello { id, received })) => (id, received),
         outcome => {
@@ -347,17 +398,27 @@ async fn accept_channel(node: Node, peer: PeerId, protocol: StreamProtocol, mut 
             return;
         }
     };
-    let resume = lock(&node.resumable).channels.get(&id).filter(|(p, _)| *p == peer).map(|(_, tx)| tx.clone());
+    let resume = lock(&node.resumable).channels.get(&id).filter(|(p, _, _)| *p == peer).map(|(_, policy, tx)| (*policy, tx.clone()));
+    // A resumed channel keeps its own policy; a new one gets its protocol's.
+    let policy = resume.as_ref().map(|(policy, _)| *policy).or(sink.as_ref().map(|(_, policy)| *policy)).unwrap_or_default();
+    let allowed = match policy {
+        TorPolicy::Auto => true,
+        _ => matches!(node.over_tor(peer, connection).await, Ok(Some(over_tor)) if policy.allows(over_tor)),
+    };
     let attach = Attach { stream, peer_received: received, say_hello: true };
-    match (resume, sink) {
+    if !allowed {
+        tracing::debug!(%peer, %protocol, ?policy, "refusing a channel on a connection the tor policy refuses");
+        return refuse(attach.stream, peer, &node.meter).await;
+    }
+    match (resume.map(|(_, tx)| tx), sink) {
         (Some(driver), _) => {
             tracing::debug!(%peer, %protocol, received, "peer is resuming a channel");
             if let Err(e) = driver.try_send(attach) {
                 tracing::debug!(%peer, "channel is busy resuming, dropping the extra stream: {e}");
             }
         }
-        (None, Some(sink)) if received == 0 => {
-            let (channel, driver) = Driver::new(node.clone(), id, peer, protocol, false);
+        (None, Some((sink, policy))) if received == 0 => {
+            let (channel, driver) = Driver::new(node.clone(), id, peer, protocol, false, policy);
             match sink.try_send(channel) {
                 Ok(()) => {
                     crate::rt::spawn(driver.run(attach));
@@ -583,6 +644,8 @@ struct Driver {
     peer: PeerId,
     protocol: StreamProtocol,
     opener: bool,
+    /// Which connections may carry it, on resume too.
+    policy: TorPolicy,
     unacked: VecDeque<Sent>,
     /// Sequence number of `unacked[0]`. DATA and FIN each take one.
     base: u64,
@@ -603,7 +666,7 @@ struct Driver {
 }
 
 impl Driver {
-    fn new(node: Node, id: [u8; 16], peer: PeerId, protocol: StreamProtocol, opener: bool) -> (Channel, Driver) {
+    fn new(node: Node, id: [u8; 16], peer: PeerId, protocol: StreamProtocol, opener: bool, policy: TorPolicy) -> (Channel, Driver) {
         let (outbound_tx, outbound) = mpsc::unbounded_channel();
         let (inbound, inbound_rx) = mpsc::unbounded_channel();
         let (attach_tx, attach) = mpsc::channel(2);
@@ -611,7 +674,7 @@ impl Driver {
         let consumed = Arc::new(Consumed { count: AtomicU64::new(0), notify: Notify::new() });
         let credit = Arc::new(Semaphore::new(WINDOW));
         let _tag = node.tag(peer, protocol.to_string());
-        lock(&node.resumable).channels.insert(id, (peer, attach_tx));
+        lock(&node.resumable).channels.insert(id, (peer, policy, attach_tx));
         let channel = Channel {
             reader: ChannelReader { inbound: inbound_rx, consumed: consumed.clone(), state: state_rx.clone(), finished: false },
             writer: ChannelWriter { peer, protocol: protocol.clone(), outbound: outbound_tx, credit: credit.clone(), state: state_rx, closed: false },
@@ -623,6 +686,7 @@ impl Driver {
             peer,
             protocol,
             opener,
+            policy,
             unacked: VecDeque::new(),
             base: 0,
             fin_queued: false,
@@ -842,16 +906,17 @@ impl Driver {
         let mut tries = 0u32;
         loop {
             let node = self.node.clone();
-            let (peer, protocol, id, received, opener) = (self.peer, self.protocol.clone(), self.id, self.received, self.opener);
+            let (peer, protocol, id, received, opener, policy) =
+                (self.peer, self.protocol.clone(), self.id, self.received, self.opener, self.policy);
             let attempt = async move {
                 if tries > 0 {
                     crate::rt::sleep(RETRY).await;
                 }
-                reconnect(&node, peer).await;
+                reconnect(&node, peer, policy).await;
                 if !opener {
                     return std::future::pending().await;
                 }
-                reopen(&node, peer, protocol, id, received).await
+                reopen(&node, peer, protocol, id, received, policy).await
             };
             tokio::select! {
                 () = crate::rt::sleep_until(deadline) => return Err(CloseReason::ResumeTimeout),
@@ -879,15 +944,22 @@ enum Reopen {
 }
 
 /// Connects to `peer` again: known addresses first, then discovery. A no-op while connected.
-async fn reconnect(node: &Node, peer: PeerId) {
-    if let Ok(Err(e)) = crate::rt::timeout(Duration::from_secs(20), node.connect(peer, None)).await {
+async fn reconnect(node: &Node, peer: PeerId, policy: TorPolicy) {
+    if let Ok(Err(e)) = crate::rt::timeout(Duration::from_secs(20), node.connect_with(peer, None, policy)).await {
         tracing::debug!(%peer, error = %e, "reconnecting failed");
     }
 }
 
-async fn reopen(node: &Node, peer: PeerId, protocol: StreamProtocol, id: [u8; 16], received: u64) -> std::result::Result<Attach, Reopen> {
+async fn reopen(
+    node: &Node,
+    peer: PeerId,
+    protocol: StreamProtocol,
+    id: [u8; 16],
+    received: u64,
+    policy: TorPolicy,
+) -> std::result::Result<Attach, Reopen> {
     let retry = |e: &dyn std::fmt::Display| Reopen::Retry(e.to_string());
-    let mut stream = crate::rt::timeout(HANDSHAKE_TIMEOUT, node.open_stream(peer, protocol))
+    let mut stream = crate::rt::timeout(HANDSHAKE_TIMEOUT, node.open_stream(peer, protocol, policy))
         .await
         .map_err(|e| retry(&e))?
         .map_err(|e| retry(&e))?;

@@ -19,7 +19,7 @@ use safelog::DisplayRedacted;
 use tokio::sync::mpsc;
 use tor_cell::relaycell::msg::Connected;
 use tor_hsservice::config::OnionServiceConfigBuilder;
-use tor_hsservice::HsNickname;
+use tor_hsservice::{HsNickname, RunningOnionService, StreamRequest};
 use tor_proto::stream::IncomingStreamRequest;
 use tor_rtcompat::PreferredRuntime;
 
@@ -91,28 +91,16 @@ impl TorTransport {
         self.tor.offline
     }
 
-    /// Launches the onion service in the background: `NewAddress` once it has its address. A
-    /// node restarted in this process waits for the previous one's service to let go of its keys.
+    /// Starts serving the onion service in the background: `NewAddress` once it has its
+    /// address. The service itself belongs to the [`Tor`] handle, so a node restarted in this
+    /// process takes over the running one (Arti locks a service's state while it runs).
     fn launch(&mut self, id: ListenerId, port: u16) -> io::Result<()> {
-        let config = OnionServiceConfigBuilder::default()
-            .nickname(self.nickname.clone())
-            .build()
-            .map_err(io::Error::other)?;
-        let (client, events) = (self.tor.client.clone(), self.events_tx.clone());
+        let (tor, nickname, events) = (self.tor.clone(), self.nickname.clone(), self.events_tx.clone());
         let task = tokio::spawn(async move {
             let closed = |reason| TransportEvent::ListenerClosed { listener_id: id, reason };
-            let mut tries = 0;
-            let (service, rend_requests) = loop {
-                use arti_client::HasKind;
-                match client.launch_onion_service(config.clone()) {
-                    Ok(Some(launched)) => break launched,
-                    Ok(None) => return drop(events.send(closed(Err(io::Error::other("onion services are disabled in the Tor config"))))),
-                    Err(e) if e.kind() == arti_client::ErrorKind::LocalResourceAlreadyInUse && tries < 50 => {
-                        tries += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    }
-                    Err(e) => return drop(events.send(closed(Err(io::Error::other(e))))),
-                }
+            let (service, requests) = match tor.service(&nickname) {
+                Ok(running) => running,
+                Err(e) => return drop(events.send(closed(Err(e)))),
             };
             let addr = match service.onion_address().ok_or_else(|| io::Error::other("onion service has no address")).and_then(|hsid| onion_multiaddr(&hsid.display_unredacted().to_string(), port)) {
                 Ok(addr) => addr,
@@ -120,8 +108,9 @@ impl TorTransport {
             };
             tracing::info!(%addr, "onion service launched; reachable once its descriptor is published");
             let _ = events.send(TransportEvent::NewAddress { listener_id: id, listen_addr: addr.clone() });
-            let mut streams = std::pin::pin!(tor_hsservice::handle_rend_requests(rend_requests));
-            while let Some(request) = streams.next().await {
+            // A previous node's listener lets go of the requests once its task is aborted.
+            let mut requests = requests.lock().await;
+            while let Some(request) = requests.next().await {
                 // Answer BEGIN on our port only; anything else ends the circuit, like other onion services.
                 let ours = matches!(request.request(), IncomingStreamRequest::Begin(b) if b.port().get() == port);
                 if !ours {
@@ -144,7 +133,6 @@ impl TorTransport {
                     Err(e) => tracing::debug!(error = %e, "accepting an onion stream failed"),
                 }
             }
-            drop(service);
             let _ = events.send(closed(Ok(())));
         });
         self.listeners.insert(id, task);
@@ -153,7 +141,7 @@ impl TorTransport {
 }
 
 impl Drop for TorTransport {
-    /// Stops the onion services (each task owns its service).
+    /// Stops listening; the services keep running while the [`Tor`] handle lives.
     fn drop(&mut self) {
         for task in self.listeners.values() {
             task.abort();
@@ -161,11 +149,16 @@ impl Drop for TorTransport {
     }
 }
 
+type Requests = Arc<tokio::sync::Mutex<Pin<Box<dyn futures::Stream<Item = StreamRequest> + Send>>>>;
+type Services = Arc<std::sync::Mutex<HashMap<HsNickname, (Arc<RunningOnionService>, Requests)>>>;
+
 /// A Tor client (Arti), shared by clones.
 #[derive(Clone)]
 pub struct Tor {
     client: Arc<TorClient<PreferredRuntime>>,
     offline: bool,
+    /// Running onion services by nickname, with their incoming stream requests.
+    services: Services,
     /// Bootstraps in the background until the last clone is gone.
     _bootstrapping: Option<Arc<AbortOnDrop>>,
 }
@@ -210,13 +203,37 @@ impl Tor {
         };
         let client = TorClient::builder().config(tor_config).create_unbootstrapped_async().await.map_err(io::Error::other)?;
         let bootstrapping = (!config.offline).then(|| Arc::new(AbortOnDrop(tokio::spawn(bootstrap(client.clone())))));
-        Ok(Self { client, offline: config.offline, _bootstrapping: bootstrapping })
+        Ok(Self { client, offline: config.offline, services: Arc::default(), _bootstrapping: bootstrapping })
     }
 
     /// The same Tor client, whose circuits are never shared with this one's: activity through
-    /// the two can't be linked on the Tor network.
+    /// the two can't be linked on the Tor network. Its onion services are its own.
     pub fn isolated(&self) -> Self {
-        Self { client: self.client.isolated_client(), ..self.clone() }
+        Self { client: self.client.isolated_client(), services: Arc::default(), ..self.clone() }
+    }
+
+    /// The onion service named `nickname`, launched on first use.
+    fn service(&self, nickname: &HsNickname) -> io::Result<(Arc<RunningOnionService>, Requests)> {
+        let mut services = self.services.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(running) = services.get(nickname) {
+            return Ok(running.clone());
+        }
+        let config = OnionServiceConfigBuilder::default().nickname(nickname.clone()).build().map_err(io::Error::other)?;
+        let (service, rend_requests) = self
+            .client
+            .launch_onion_service(config)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("onion services are disabled in the Tor config"))?;
+        let requests: Requests = Arc::new(tokio::sync::Mutex::new(Box::pin(tor_hsservice::handle_rend_requests(rend_requests))));
+        services.insert(nickname.clone(), (service.clone(), requests.clone()));
+        Ok((service, requests))
+    }
+
+    /// Stops the onion service named `nickname` (once no node listens on it any more).
+    pub fn stop_service(&self, nickname: &str) {
+        if let Ok(nickname) = nickname.parse::<HsNickname>() {
+            self.services.lock().unwrap_or_else(|e| e.into_inner()).remove(&nickname);
+        }
     }
 }
 

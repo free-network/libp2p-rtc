@@ -58,3 +58,40 @@ async fn onion_only_peers_exchange_messages() {
     b_ch.send(b"ack").await.unwrap();
     assert_eq!(timeout(minutes(1), a_ch.recv()).await.unwrap().unwrap().unwrap(), b"ack");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Tor network"]
+async fn tor_only_channels_take_the_onion_path_next_to_clearnet() {
+    use libp2p_rtc::{ConnectionKind, TorPolicy};
+    let _ = tracing_subscriber::fmt().with_env_filter("libp2p_rtc=info").try_init();
+    let minutes = |m: u64| Duration::from_secs(60 * m);
+    let node = |name: &str| {
+        let mut config = Config::new(Keypair::generate_ed25519());
+        config.onion = onion_config(name);
+        (config.upnp, config.mdns, config.mesh_peers, config.relay) = (false, false, 0, None);
+        config.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        config
+    };
+    let (a, _a_events) = Node::start(node("ca")).await.unwrap();
+    let (b, _b_events) = Node::start(node("cb")).await.unwrap();
+    let mut b_in = b.accept_with("/test/tor/1", TorPolicy::Only).unwrap();
+    let b_addrs = b.listen_addrs().await.unwrap();
+    a.dial_with(b.peer_id(), b_addrs.clone(), TorPolicy::Never).await.unwrap();
+
+    // Next to the clearnet connection, a Tor one, once b's onion service is published.
+    timeout(minutes(5), async {
+        while let Err(e) = a.dial_with(b.peer_id(), b_addrs.clone(), TorPolicy::Only).await {
+            println!("onion dial failed, retrying: {e}");
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    })
+    .await
+    .expect("onion service never became reachable");
+    let kinds: Vec<ConnectionKind> = a.status().await.unwrap().connections.iter().filter(|c| c.peer == b.peer_id()).map(|c| c.kind.clone()).collect();
+    assert!(kinds.contains(&ConnectionKind::Tor) && kinds.contains(&ConnectionKind::Direct), "{kinds:?}");
+
+    let mut a_ch = timeout(minutes(1), a.open_channel_with(b.peer_id(), "/test/tor/1", TorPolicy::Only)).await.unwrap().unwrap();
+    let mut b_ch = timeout(minutes(1), b_in.next()).await.unwrap().unwrap();
+    a_ch.send(b"over tor").await.unwrap();
+    assert_eq!(timeout(minutes(1), b_ch.recv()).await.unwrap().unwrap().unwrap(), b"over tor");
+}

@@ -353,3 +353,39 @@ async fn relays_only_once_a_public_address_is_confirmed() {
         .expect("relaying once reachable");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tor_policy_keeps_channels_off_connections_it_refuses() {
+    use libp2p_rtc::{Error, TorPolicy};
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_any = b.accept(FILES).unwrap();
+    let mut b_tor_only = b.accept_with("/test/tor-only/1", TorPolicy::Only).unwrap();
+    let b_addrs = b.listen_addrs().await.unwrap();
+
+    // Tor only, but b has only clearnet addresses: nothing to dial.
+    match a.dial_with(b.peer_id(), b_addrs.clone(), TorPolicy::Only).await {
+        Err(Error::Dial(_, why)) => assert!(why.contains("no address"), "{why}"),
+        other => panic!("dialled without an onion address: {other:?}"),
+    }
+    a.dial_with(b.peer_id(), b_addrs, TorPolicy::Never).await.unwrap();
+
+    // The clearnet connection doesn't carry a Tor-only channel, whichever side insists.
+    match timeout(T, a.open_channel_with(b.peer_id(), FILES, TorPolicy::Only)).await.unwrap() {
+        Err(Error::OpenChannel(why)) => assert!(why.contains("tor policy"), "{why}"),
+        Ok(_) => panic!("a Tor-only channel opened over clearnet"),
+        Err(e) => panic!("{e}"),
+    }
+    match timeout(T, a.open_channel_with(b.peer_id(), "/test/tor-only/1", TorPolicy::Never)).await.unwrap() {
+        Err(Error::OpenChannel(why)) => assert!(why.contains("refused"), "{why}"),
+        Ok(_) => panic!("b accepted a channel its Tor-only protocol refuses"),
+        Err(e) => panic!("{e}"),
+    }
+    assert!(timeout(Duration::from_millis(200), b_tor_only.next()).await.is_err(), "nothing reached the app");
+
+    // Never-Tor runs on the clearnet connection as usual.
+    let mut a_ch = timeout(T, a.open_channel_with(b.peer_id(), FILES, TorPolicy::Never)).await.unwrap().unwrap();
+    let mut b_ch = timeout(T, b_any.next()).await.unwrap().unwrap();
+    a_ch.send(b"clearnet").await.unwrap();
+    assert_eq!(b_ch.recv().await.unwrap().unwrap(), b"clearnet");
+}

@@ -290,7 +290,10 @@ struct Behaviour {
 }
 
 enum Command {
-    Dial { peer: PeerId, addrs: Vec<Multiaddr>, reply: oneshot::Sender<Result<()>> },
+    /// `always`: also while connected.
+    Dial { peer: PeerId, addrs: Vec<Multiaddr>, always: bool, reply: oneshot::Sender<Result<()>> },
+    /// Open connections to `peer`.
+    Connections { peer: PeerId, reply: oneshot::Sender<Vec<(ConnectionId, ConnectionInfo)>> },
     Reserve { relay_addr: Multiaddr, relay: PeerId, reply: oneshot::Sender<Result<Multiaddr>> },
     /// Listen addresses and confirmed external ones, with `/p2p/<our id>`.
     ListenAddrs { reply: oneshot::Sender<(Vec<Multiaddr>, Vec<Multiaddr>)> },
@@ -306,7 +309,7 @@ enum Command {
     Metering { peer: PeerId, request: metering::Request, reply: oneshot::Sender<Result<metering::Response>> },
     Disconnect(PeerId),
     /// Our signed peer record, as a hint.
-    Hint { reply: oneshot::Sender<String> },
+    Hint { policy: TorPolicy, reply: oneshot::Sender<String> },
     /// A peer's addresses from the peers topic or the DHT; empty if none were found.
     Resolve { peer: PeerId, reply: oneshot::Sender<Vec<Multiaddr>> },
     /// Stops the swarm; replies once its listeners are closed.
@@ -414,6 +417,33 @@ pub struct Status {
     pub relays: Vec<AnnouncedRelay>,
     /// Whether we relay for other peers right now (see [`Config::relay_only_when_reachable`]).
     pub relaying: bool,
+}
+
+/// Whether a channel may run over Tor, for one channel ([`Node::open_channel_with`]) or a
+/// protocol's inbound channels ([`Node::accept_with`]). Either way, this is about the path, not
+/// anonymity: on a clearnet node, peers still learn our addresses (from identify and our hint).
+/// Anonymity is [`Config::onion_only`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TorPolicy {
+    /// Clearnet first, Tor as the last resort.
+    #[default]
+    Auto,
+    /// Never over Tor.
+    Never,
+    /// Only over Tor.
+    Only,
+}
+
+impl TorPolicy {
+    /// Whether a connection (over Tor or not) may carry the channel.
+    pub fn allows(self, over_tor: bool) -> bool {
+        match self {
+            TorPolicy::Auto => true,
+            TorPolicy::Never => !over_tor,
+            TorPolicy::Only => over_tor,
+        }
+    }
 }
 
 /// Handle to a running node. Cheap to clone; the node shuts down when every handle is dropped.
@@ -633,25 +663,68 @@ impl Node {
     /// Onion addresses are tried only after every other address failed: Tor is the slow last resort.
     /// The addresses are remembered, to redial `peer` when a channel to it breaks.
     pub async fn dial(&self, peer: PeerId, addrs: Vec<Multiaddr>) -> Result<()> {
-        {
-            let mut resumable = lock(&self.resumable);
-            let known = resumable.addrs.entry(peer).or_default();
-            known.extend(addrs.iter().filter(|a| !known.contains(a)).cloned().collect::<Vec<_>>());
+        self.dial_with(peer, addrs, TorPolicy::Auto).await
+    }
+
+    /// [`Node::dial`], only on the addresses `policy` allows. Unless it's [`TorPolicy::Auto`],
+    /// succeeds only once there is a connection it allows: a connection over the other kind of
+    /// path doesn't count, and a new one is dialled next to it.
+    pub async fn dial_with(&self, peer: PeerId, addrs: Vec<Multiaddr>, policy: TorPolicy) -> Result<()> {
+        if policy != TorPolicy::Auto {
+            if self.connection_for(peer, policy).await?.is_some() {
+                return Ok(());
+            }
+            let addrs: Vec<Multiaddr> = addrs.into_iter().filter(|a| policy.allows(is_onion(a))).collect();
+            if addrs.is_empty() {
+                return Err(Error::Dial(peer, format!("no address allowed by tor policy {policy:?}")));
+            }
+            self.remember(peer, &addrs);
+            self.dial_once(peer, addrs, true).await?;
+            return match self.connection_for(peer, policy).await? {
+                Some(_) => Ok(()),
+                None => Err(Error::Dial(peer, format!("connected, but not as tor policy {policy:?} allows"))),
+            };
         }
+        self.remember(peer, &addrs);
         let (onion, clear): (Vec<_>, Vec<_>) = addrs.into_iter().partition(is_onion);
         if clear.is_empty() {
-            return self.dial_once(peer, onion).await;
+            return self.dial_once(peer, onion, false).await;
         }
-        match self.dial_once(peer, clear).await {
+        match self.dial_once(peer, clear, false).await {
             Err(e) if !onion.is_empty() => {
                 tracing::debug!(%peer, error = %e, "clearnet dial failed, trying Tor");
-                self.dial_once(peer, onion).await
+                self.dial_once(peer, onion, false).await
             }
             result => result,
         }
     }
 
-    async fn dial_once(&self, peer: PeerId, addrs: Vec<Multiaddr>) -> Result<()> {
+    /// Remembers `addrs` to redial `peer` when a channel to it breaks.
+    fn remember(&self, peer: PeerId, addrs: &[Multiaddr]) {
+        let mut resumable = lock(&self.resumable);
+        let known = resumable.addrs.entry(peer).or_default();
+        known.extend(addrs.iter().filter(|a| !known.contains(a)).cloned().collect::<Vec<_>>());
+    }
+
+    /// An open connection to `peer` that `policy` allows, preferring direct ones.
+    pub(crate) async fn connection_for(&self, peer: PeerId, policy: TorPolicy) -> Result<Option<ConnectionId>> {
+        let (reply, rx) = oneshot::channel();
+        self.command(Command::Connections { peer, reply }).await?;
+        let mut connections = rx.await.map_err(|_| Error::Shutdown)?;
+        connections.sort_by_key(|(_, info)| !matches!(info.kind, ConnectionKind::Direct));
+        Ok(connections.into_iter().find(|(_, info)| policy.allows(is_onion(&info.addr))).map(|(id, _)| id))
+    }
+
+    /// Whether `connection` (to anyone) runs over Tor; `None` once it's closed.
+    pub(crate) async fn over_tor(&self, peer: PeerId, connection: ConnectionId) -> Result<Option<bool>> {
+        let (reply, rx) = oneshot::channel();
+        self.command(Command::Connections { peer, reply }).await?;
+        let connections = rx.await.map_err(|_| Error::Shutdown)?;
+        Ok(connections.into_iter().find(|(id, _)| *id == connection).map(|(_, info)| is_onion(&info.addr)))
+    }
+
+    /// `always`: dial even while connected (a connection of the wrong kind for a tor policy).
+    async fn dial_once(&self, peer: PeerId, addrs: Vec<Multiaddr>, always: bool) -> Result<()> {
         // Connect to each relay first and wait for identify: it tells us our public address, which
         // DCUtR offers the other side. Dialling the circuit cold races that and the punch fails.
         let relays: HashMap<PeerId, Multiaddr> = addrs.iter().filter_map(relay_of).collect();
@@ -673,12 +746,16 @@ impl Node {
         // unreachable addresses is still reached at once (DCUtR then goes direct).
         let mut addrs = addrs;
         addrs.sort_by_key(discovery::rank);
-        self.dial_direct(peer, addrs).await
+        self.dial_peer(peer, addrs, always).await
     }
 
     async fn dial_direct(&self, peer: PeerId, addrs: Vec<Multiaddr>) -> Result<()> {
+        self.dial_peer(peer, addrs, false).await
+    }
+
+    async fn dial_peer(&self, peer: PeerId, addrs: Vec<Multiaddr>, always: bool) -> Result<()> {
         let (reply, rx) = oneshot::channel();
-        self.command(Command::Dial { peer, addrs, reply }).await?;
+        self.command(Command::Dial { peer, addrs, always, reply }).await?;
         rx.await.map_err(|_| Error::Shutdown)?
     }
 
@@ -1306,8 +1383,13 @@ impl EventLoop {
 
     fn on_command(&mut self, command: Command) {
         match command {
-            Command::Dial { peer, addrs, reply } => {
-                match self.swarm.dial(DialOpts::peer_id(peer).addresses(addrs).build()) {
+            Command::Connections { peer, reply } => {
+                let connections = self.connections.iter().filter(|(_, c)| c.peer == peer).map(|(id, c)| (*id, c.clone())).collect();
+                let _ = reply.send(connections);
+            }
+            Command::Dial { peer, addrs, always, reply } => {
+                let condition = if always { PeerCondition::Always } else { PeerCondition::Disconnected };
+                match self.swarm.dial(DialOpts::peer_id(peer).condition(condition).addresses(addrs).build()) {
                     Ok(()) => self.dials.entry(peer).or_default().push(reply),
                     Err(DialError::DialPeerConditionFalse(_)) => {
                         if self.swarm.is_connected(&peer) {
@@ -1391,9 +1473,10 @@ impl EventLoop {
                 self.trusted = addrs;
                 self.announce_trusted();
             }
-            Command::Hint { reply } => {
+            Command::Hint { policy, reply } => {
                 let (listen, external) = self.our_addrs();
-                let addrs = discovery::hint_addrs(listen, external);
+                let mut addrs = discovery::hint_addrs(listen, external);
+                addrs.retain(|a| policy.allows(is_onion(a)));
                 let _ = reply.send(discovery::encode_hint(&discovery::sign_hint(&self.metering.keypair, &addrs)));
             }
             Command::Resolve { peer, reply } => {
@@ -1991,8 +2074,14 @@ impl Node {
     /// This node's hint: its addresses, signed, as an opaque string. Apps publish it wherever
     /// their peers look and pass it to [`Node::connect`]. It changes when our addresses do.
     pub async fn hint(&self) -> Result<String> {
+        self.hint_with(TorPolicy::Auto).await
+    }
+
+    /// [`Node::hint`] with only the addresses `policy` allows: without onion addresses for
+    /// [`TorPolicy::Never`], only them for [`TorPolicy::Only`].
+    pub async fn hint_with(&self, policy: TorPolicy) -> Result<String> {
         let (reply, rx) = oneshot::channel();
-        self.command(Command::Hint { reply }).await?;
+        self.command(Command::Hint { policy, reply }).await?;
         rx.await.map_err(|_| Error::Shutdown)
     }
 
@@ -2006,6 +2095,11 @@ impl Node {
     /// Connects to `peer` unless already connected: on the addresses in `hint` and the ones we
     /// know (including the DHT's routing table), then on what [`Node::resolve`] finds.
     pub async fn connect(&self, peer: PeerId, hint: Option<&str>) -> Result<()> {
+        self.connect_with(peer, hint, TorPolicy::Auto).await
+    }
+
+    /// [`Node::connect`], until there's a connection `policy` allows (see [`Node::dial_with`]).
+    pub async fn connect_with(&self, peer: PeerId, hint: Option<&str>, policy: TorPolicy) -> Result<()> {
         if peer == self.peer_id {
             return Err(Error::Dial(peer, "that's this node".into()));
         }
@@ -2017,7 +2111,7 @@ impl Node {
             }
             known.extend(addrs.into_iter().filter(|a| !known.contains(a)).collect::<Vec<_>>());
         }
-        let first = self.dial(peer, known.clone()).await;
+        let first = self.dial_with(peer, known.clone(), policy).await;
         if first.is_ok() {
             return first;
         }
@@ -2025,7 +2119,7 @@ impl Node {
         match (found.is_empty(), known.is_empty()) {
             (true, true) => Err(Error::NotFound(peer)),
             (true, false) => first,
-            (false, _) => self.dial(peer, found).await,
+            (false, _) => self.dial_with(peer, found, policy).await,
         }
     }
 }
