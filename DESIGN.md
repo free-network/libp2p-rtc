@@ -87,7 +87,8 @@ the ledger. With it, the node stays connected to 3 relays. While no public IPv4 
 confirmed, it reserves on the best ones: not failing, then most credit left, then lowest RTT.
 Failed relays back off exponentially (30 s to 1 h) and are forgotten after failing for a day,
 even while still announced (bootstrap relays excepted). Whenever it owes a connected relay
-(the relay carried more for it than it paid), it pays the debt off with proof-of-work, and also
+(the relay carried more for it than it paid), it pays the whole debt off with one proof-of-work challenge (a relay lets one challenge
+exceed its per-challenge limit by as much as the payer owes), and also
 pays when a relay refuses it. A challenge's hash covers the relay that issued it and the payer,
 and nodes only solve challenges issued by the relay they asked, for themselves, so a peer can't
 pass a challenge on to have others do its work.

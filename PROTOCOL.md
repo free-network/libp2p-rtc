@@ -191,7 +191,8 @@ The node makes the reachability decisions itself:
   then the lowest RTT. A lost reservation is replaced. The resulting circuit addresses appear in
   `addresses`.
 - **Credit.** When a relay refuses us, or we owe a connected relay anything, the node buys credit
-  with proof-of-work. A challenge carries the issuing relay's and the payer's peer IDs, both
+  with proof-of-work: a debt is settled with one challenge, which a relay allows beyond its
+  `max-pow-bytes` up to what the payer owes it. A challenge carries the issuing relay's and the payer's peer IDs, both
   covered by the hash; the node solves only challenges issued by the relay it asked, for itself.
   There's no budget limit yet.
 - **Connections** close on the idle timeout. Apps don't disconnect peers.

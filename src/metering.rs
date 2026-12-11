@@ -126,7 +126,8 @@ pub struct Terms {
     /// Exchange rate for proof-of-work: credit per expected hash. A solution at difficulty `d`
     /// is expected to take 2^d hashes. Tune to what a relay's bandwidth is worth vs. CPU time.
     pub pow_bytes_per_hash: u64,
-    /// Most credit one challenge can buy; bounds the difficulty (and the time to solve).
+    /// Most credit one challenge can buy, beyond settling a debt; bounds the difficulty (and the
+    /// time to solve). A peer that owes more can pay all it owes with one challenge.
     pub max_pow_bytes: u64,
     pub challenge_ttl: Duration,
 }
@@ -219,9 +220,13 @@ impl Ledger {
         *seen = (*seen).max(receipt.bytes);
     }
 
-    /// Issues a single-use proof-of-work challenge worth (about) `bytes` of credit.
+    /// Issues a single-use proof-of-work challenge worth (about) `bytes` of credit: at most
+    /// `max_pow_bytes`, or all the payer owes us if that's more. Asking for more gets the most
+    /// allowed; the challenge says how much it's worth.
     pub fn issue_challenge(&mut self, us: PeerId, payer: PeerId, bytes: u64, terms: &Terms) -> Result<Challenge, MeteringError> {
-        let (difficulty, granted) = terms.price(bytes)?;
+        let owed = u64::try_from(-self.balance(&payer)).unwrap_or(0);
+        let limit = Terms { max_pow_bytes: terms.max_pow_bytes.max(owed), ..terms.clone() };
+        let (difficulty, granted) = limit.price(bytes.min(limit.max_pow_bytes))?;
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).expect("OS randomness");
         let challenge = Challenge { issuer: us, payer, nonce, difficulty, bytes: granted };
@@ -344,11 +349,28 @@ mod tests {
         let other_payer = Challenge { payer: PeerId::random(), ..challenge.clone() };
         assert_ne!(challenge.digest(0), other_relay.digest(0));
         assert_ne!(challenge.digest(0), other_payer.digest(0));
-        assert!(ledger.issue_challenge(relay, payer_id, terms.max_pow_bytes + 1, &terms).is_err());
+        let capped = Ledger::default().issue_challenge(relay, payer_id, terms.max_pow_bytes * 4, &terms).unwrap();
+        assert_eq!(capped.bytes, terms.max_pow_bytes, "asking for more than allowed gets the most allowed");
         for _ in 1..MAX_OPEN_CHALLENGES {
             ledger.issue_challenge(relay, payer_id, 1, &terms).unwrap();
         }
         assert_eq!(ledger.issue_challenge(relay, payer_id, 1, &terms), Err(MeteringError::TooManyChallenges));
+    }
+
+    #[test]
+    fn one_challenge_settles_a_debt_beyond_the_per_challenge_limit() {
+        let (payer, payer_id, relay) = ids();
+        let terms = Terms { free_allowance: 0, pow_bytes_per_hash: 1024, max_pow_bytes: 4096, ..Terms::default() };
+        let mut ledger = Ledger::default();
+        let used = Receipt { relay, payer: payer_id, epoch: 1, bytes: 100_000 }.sign(&payer);
+        ledger.apply_receipt(relay, payer_id, &used).unwrap();
+        let challenge = ledger.issue_challenge(relay, payer_id, 100_000, &terms).unwrap();
+        assert!(challenge.bytes >= 100_000, "the whole debt in one challenge: {}", challenge.bytes);
+        assert_eq!(ledger.redeem(payer_id, challenge.nonce, challenge.solve()), Ok(challenge.bytes));
+        assert!(ledger.balance(&payer_id) >= 0);
+        // Out of debt, the per-challenge limit applies again.
+        let next = ledger.issue_challenge(relay, payer_id, 100_000, &terms).unwrap();
+        assert_eq!(next.bytes, 4096);
     }
 
     #[test]

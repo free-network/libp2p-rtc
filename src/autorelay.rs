@@ -242,17 +242,19 @@ impl Manager {
         }
 
         // Pay off what we owe any connected relay with proof-of-work.
-        let owed: Vec<(PeerId, u64, crate::metering::Terms)> = {
+        let owed: Vec<(PeerId, u64)> = {
             let ledger = lock(&self.node.ledger);
             candidates
                 .iter()
                 .filter(|(r, _)| connected.contains(r) && self.idle(r))
-                .filter_map(|(r, k)| Some((*r, ledger.debt(r), k.limits.as_ref()?.terms.clone())))
-                .filter(|(_, debt, _)| *debt > 0)
+                // Only relays with terms sell credit.
+                .filter(|(_, k)| k.limits.is_some())
+                .map(|(r, _)| (*r, ledger.debt(r)))
+                .filter(|(_, debt)| *debt > 0)
                 .collect()
         };
-        for (relay, debt, terms) in owed {
-            self.attempt(node, relay, false, move |node, relay| async move { buy(&node, relay, debt, &terms).await });
+        for (relay, debt) in owed {
+            self.attempt(node, relay, false, move |node, relay| async move { buy(&node, relay, debt).await });
         }
         Ok(())
     }
@@ -319,7 +321,7 @@ async fn reserve(node: &Node, relay: PeerId, known: &KnownRelay) -> crate::Resul
         (Ok(()), _) => Ok(()),
         (Err(e), Some(limits)) if node.status().await?.connections.iter().any(|c| c.peer == relay) => {
             tracing::info!(%relay, error = %e, "relay refused a reservation; paying with proof-of-work");
-            buy(node, relay, limits.terms.free_allowance, &limits.terms).await?;
+            buy(node, relay, limits.terms.free_allowance.min(limits.terms.max_pow_bytes)).await?;
             try_all().await
         }
         (Err(e), _) => Err(e),
@@ -327,9 +329,9 @@ async fn reserve(node: &Node, relay: PeerId, known: &KnownRelay) -> crate::Resul
 }
 
 /// Buys at least `bytes` of credit (1 MiB minimum, so small debts don't mean a challenge per
-/// tick), within what one challenge may buy; larger debts are paid off over several ticks.
-async fn buy(node: &Node, relay: PeerId, bytes: u64, terms: &crate::metering::Terms) -> crate::Result<()> {
-    let bytes = bytes.max(1024 * 1024).min(terms.max_pow_bytes);
+/// tick) with one challenge: the relay lets one challenge settle all we owe it.
+async fn buy(node: &Node, relay: PeerId, bytes: u64) -> crate::Result<()> {
+    let bytes = bytes.max(1024 * 1024);
     let granted = node.buy_credit(relay, bytes).await?;
     tracing::info!(%relay, granted, "bought relay credit with proof-of-work");
     Ok(())
