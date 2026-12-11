@@ -175,6 +175,40 @@ async fn a_failed_dial_is_not_repeated_on_the_same_addresses_at_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn probes_measure_direct_and_relayed_paths() {
+    use libp2p_rtc::probe::{Failure, Path};
+    let mut relay_config = config();
+    relay_config.relay = Some(RelayLimits::default());
+    relay_config.relay_only_when_reachable = false;
+    let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
+    let relay_addr = tcp_addr(&relay.listen_addrs().await.unwrap());
+    relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
+    let (buddy, _buddy_events) = Node::start(config()).await.unwrap();
+    let circuit = timeout(T, buddy.reserve(relay_addr)).await.expect("timed out").unwrap();
+
+    // Direct.
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let probe = a.probe(buddy.peer_id(), buddy.listen_addrs().await.unwrap()).await;
+    assert_eq!(probe.error, None, "{probe:?}");
+    assert_eq!(probe.path, Some(Path::Direct));
+    assert!(probe.connect_ms.is_some() && probe.rtt_median_ms.unwrap() < 1000.0 && probe.loss == Some(0.0), "{probe:?}");
+    assert!(probe.throughput_kbps.unwrap() > 0);
+    // The buddy takes one probe per peer every few minutes.
+    assert_eq!(a.probe(buddy.peer_id(), vec![]).await.error, Some(Failure::Refused));
+
+    // Through the relay (on loopback, DCUtR then punches a direct path).
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let probe = b.probe(buddy.peer_id(), vec![circuit]).await;
+    assert_eq!(probe.error, None, "{probe:?}");
+    assert!(matches!(probe.path, Some(Path::Relayed | Path::Punched)), "{probe:?}");
+    assert_eq!(probe.relay, Some(relay.peer_id().to_string()));
+
+    // Targets: peers we know but aren't connected to.
+    let (targets, _nat) = b.probe_targets().await.unwrap();
+    assert!(targets.iter().all(|(p, _)| *p != buddy.peer_id() && *p != b.peer_id()), "{targets:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn split_channels_send_and_receive_concurrently() {
     let (a, _a_events) = Node::start(config()).await.unwrap();
     let (b, _b_events) = Node::start(config()).await.unwrap();

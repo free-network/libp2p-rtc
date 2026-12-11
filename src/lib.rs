@@ -39,6 +39,7 @@ pub use channel::{
     RESUME_TIMEOUT, WINDOW,
 };
 pub mod metering;
+pub mod probe;
 use metering::{Ledger, Receipt, Terms};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -321,6 +322,8 @@ enum Command {
     WaitIdentified { peer: PeerId, reply: oneshot::Sender<()> },
     Metering { peer: PeerId, request: metering::Request, reply: oneshot::Sender<Result<metering::Response>> },
     Disconnect(PeerId),
+    /// Peers we know addresses of and aren't connected to, and our NAT ([`probe`]).
+    ProbeTargets { reply: oneshot::Sender<(probe::Targets, probe::Nat)> },
     /// Our signed peer record, as a hint.
     Hint { policy: TorPolicy, reply: oneshot::Sender<String> },
     /// A peer's addresses from the peers topic or the DHT; empty if none were found.
@@ -514,6 +517,10 @@ impl Node {
     pub async fn start(config: Config) -> Result<(Node, mpsc::UnboundedReceiver<Event>)> {
         #[cfg(not(target_arch = "wasm32"))]
         ensure_crypto_provider();
+        #[cfg(not(target_arch = "wasm32"))]
+        let onion_only = config.onion_only;
+        #[cfg(target_arch = "wasm32")]
+        let onion_only = false;
         let ledger: Shared<Ledger> = Arc::new(Mutex::new(config.ledger.clone()));
         let relaying = Arc::new(AtomicBool::new(config.relay.is_some() && !config.relay_only_when_reachable));
         #[allow(unused_mut)]
@@ -602,6 +609,10 @@ impl Node {
             }
             None => event_rx,
         };
+        // An onion-only node's timing would give it away.
+        if !onion_only {
+            probe::serve(&node)?;
+        }
         Ok((node, event_rx))
     }
 
@@ -1282,6 +1293,8 @@ struct EventLoop {
     /// Mesh dials in flight, and peers not to dial for the mesh again until then (see `mesh`).
     mesh_dialing: HashMap<PeerId, rt::Instant>,
     mesh_backoff: HashMap<PeerId, rt::Instant>,
+    /// Hole punches that worked and that failed, for [`probe::Nat`].
+    punches: (u32, u32),
     peer_book: Shared<PeerBook>,
     mesh_peers: usize,
     /// Reservations and circuits we hold for each peer, as a relay.
@@ -1340,6 +1353,7 @@ impl EventLoop {
             lan: HashMap::new(),
             mesh_dialing: HashMap::new(),
             mesh_backoff: HashMap::new(),
+            punches: (0, 0),
             peer_book: Arc::default(),
             mesh_peers: 0,
             pex: HashMap::new(),
@@ -1478,6 +1492,24 @@ impl EventLoop {
             Command::Shutdown(_) => unreachable!("handled in run"),
             Command::Disconnect(peer) => {
                 let _ = self.swarm.disconnect_peer_id(peer); // Err just means not connected
+            }
+            Command::ProbeTargets { reply } => {
+                let us = *self.swarm.local_peer_id();
+                let mut targets: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
+                for c in self.known_peers() {
+                    if c.peer != us && !self.swarm.is_connected(&c.peer) && !c.addrs.is_empty() {
+                        let addrs = targets.entry(c.peer).or_default();
+                        addrs.extend(c.addrs.into_iter().filter(|a| !addrs.contains(a)).collect::<Vec<_>>());
+                    }
+                }
+                let public = self.swarm.external_addresses().any(|a| !a.iter().any(|p| matches!(p, Protocol::P2pCircuit | Protocol::Onion3(_))));
+                let nat = match self.punches {
+                    _ if public => probe::Nat::Public,
+                    (worked, _) if worked > 0 => probe::Nat::Cone,
+                    (_, failed) if failed > 0 => probe::Nat::Symmetric,
+                    _ => probe::Nat::Unknown,
+                };
+                let _ = reply.send((targets.into_iter().collect(), nat));
             }
             Command::Status { reply } => {
                 let mut connections: Vec<ConnectionInfo> = self.connections.values().cloned().collect();
@@ -1647,6 +1679,7 @@ impl EventLoop {
             #[cfg(not(target_arch = "wasm32"))]
             BehaviourEvent::Dcutr(dcutr::Event { remote_peer_id, result }) => match result {
                 Ok(_) => {
+                    self.punches.0 += 1;
                     let relayed = self.relayed.get(&remote_peer_id).cloned().unwrap_or_default();
                     if relayed.is_empty() {
                         self.emit(Event::HolePunched { peer: remote_peer_id });
@@ -1658,6 +1691,7 @@ impl EventLoop {
                     }
                 }
                 Err(e) => {
+                    self.punches.1 += 1;
                     // Only relayed: not worth a mesh slot (or relay capacity) again soon.
                     self.mesh_backoff.insert(remote_peer_id, rt::Instant::now() + mesh::BACKOFF);
                     self.emit(Event::HolePunchFailed { peer: remote_peer_id, error: e.to_string() })
@@ -1787,6 +1821,26 @@ impl EventLoop {
 }
 
 impl EventLoop {
+    /// Every peer we know an address of: LAN, peer records, announced relays, PEX, the
+    /// PeerBook and the DHT's routing table. The same peer can appear more than once.
+    fn known_peers(&mut self) -> Vec<mesh::Candidate> {
+        let candidate = |peer: PeerId, addrs: Vec<Multiaddr>, lan: bool| mesh::Candidate { peer, addrs, lan };
+        let mut candidates: Vec<mesh::Candidate> = Vec::new();
+        candidates.extend(self.lan.iter().map(|(p, a)| candidate(*p, a.clone(), true)));
+        candidates.extend(self.peer_records.iter().filter(|(_, r)| r.fresh()).map(|(p, r)| candidate(*p, r.addrs.clone(), false)));
+        candidates.extend(self.announced.iter().map(|(p, a)| candidate(*p, a.addrs.clone(), false)));
+        candidates.extend(self.pex.iter().map(|(p, a)| candidate(*p, a.clone(), false)));
+        candidates.extend(lock(&self.peer_book).peers.iter().map(|(p, k)| candidate(*p, k.addrs.clone(), false)));
+        if let Some(kad) = self.swarm.behaviour_mut().kad.as_mut() {
+            for bucket in kad.kbuckets() {
+                for entry in bucket.iter() {
+                    candidates.push(candidate(*entry.node.key.preimage(), entry.node.value.iter().cloned().collect(), false));
+                }
+            }
+        }
+        candidates
+    }
+
     /// Dials a few more peers while we're directly connected to fewer than `mesh_peers`.
     fn grow_mesh(&mut self) {
         let now = rt::Instant::now();
@@ -1814,20 +1868,7 @@ impl EventLoop {
             .copied()
             .chain([us])
             .collect();
-        let candidate = |peer: PeerId, addrs: Vec<Multiaddr>, lan: bool| mesh::Candidate { peer, addrs, lan };
-        let mut candidates: Vec<mesh::Candidate> = Vec::new();
-        candidates.extend(self.lan.iter().map(|(p, a)| candidate(*p, a.clone(), true)));
-        candidates.extend(self.peer_records.iter().filter(|(_, r)| r.fresh()).map(|(p, r)| candidate(*p, r.addrs.clone(), false)));
-        candidates.extend(self.announced.iter().map(|(p, a)| candidate(*p, a.addrs.clone(), false)));
-        candidates.extend(self.pex.iter().map(|(p, a)| candidate(*p, a.clone(), false)));
-        candidates.extend(lock(&self.peer_book).peers.iter().map(|(p, k)| candidate(*p, k.addrs.clone(), false)));
-        if let Some(kad) = self.swarm.behaviour_mut().kad.as_mut() {
-            for bucket in kad.kbuckets() {
-                for entry in bucket.iter() {
-                    candidates.push(candidate(*entry.node.key.preimage(), entry.node.value.iter().cloned().collect(), false));
-                }
-            }
-        }
+        let candidates = self.known_peers();
         for (peer, addrs) in mesh::pick(candidates, |p| skip.contains(p), budget, random_u64()) {
             let opts = DialOpts::peer_id(peer).addresses(addrs).condition(PeerCondition::DisconnectedAndNotDialing).build();
             match self.swarm.dial(opts) {

@@ -107,7 +107,7 @@ impl Challenge {
     }
 }
 
-fn leading_zero_bits(hash: &[u8]) -> u32 {
+pub(crate) fn leading_zero_bits(hash: &[u8]) -> u32 {
     let mut bits = 0;
     for byte in hash {
         bits += byte.leading_zeros();
