@@ -28,9 +28,16 @@ impl NodeProc {
     }
 
     fn start_with(name: &str, extra: &[&str]) -> Self {
+        Self::start_prepared(name, extra, |_| {})
+    }
+
+    /// Like `start_with`, with `prepare` filling the fresh state dir first.
+    fn start_prepared(name: &str, extra: &[&str], prepare: impl FnOnce(&std::path::Path)) -> Self {
         let ws = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let dir = std::env::temp_dir().join(format!("rtc-node-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        prepare(&dir);
         let child = std::process::Command::new(env!("CARGO_BIN_EXE_rtc-node"))
             .args(["--state-dir", dir.to_str().unwrap(), "--ws-listen", &ws.to_string()])
             .args(["--listen", "/ip4/127.0.0.1/tcp/0", "--dns", "false", "--auto-relay", "false"])
@@ -487,4 +494,99 @@ async fn v3_the_nodes_own_token_allows_everything() {
     let mut wrong = v3_client(a.ws, Some("tauri://localhost")).await;
     let reply = wrong.request(json!({ "op": "hello", "version": 3, "auth": { "token": "nope" } })).await;
     assert_eq!(reply["rejected"], "unknown token");
+}
+
+/// Lag watching end to end (plans/lag-watching.md): a node probes the peer it knows, and its
+/// report reaches a collector (over TCP here; nodes use Tor) and shows in its figures.
+#[tokio::test(flavor = "multi_thread")]
+async fn probes_reach_the_collector_as_anonymous_reports() {
+    // The collector: its binary next to ours, built if it isn't yet.
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_rtc-node")).with_file_name(format!("rtc-collector{}", std::env::consts::EXE_SUFFIX));
+    if !exe.exists() {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let built = std::process::Command::new(cargo).args(["build", "-p", "rtc-collector"]).status().unwrap();
+        assert!(built.success(), "building rtc-collector");
+    }
+    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let (intake, web) = (free(), free());
+    let dir = std::env::temp_dir().join(format!("rtc-collector-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    struct Kill(std::process::Child, PathBuf);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+    let _collector = Kill(
+        std::process::Command::new(&exe)
+            .args(["--state-dir", dir.to_str().unwrap(), "--offline", "--tcp-listen", &intake.to_string()])
+            .args(["--http-listen", &web.to_string(), "--difficulty", "8", "--roll-up-secs", "1"])
+            .spawn()
+            .unwrap(),
+        dir,
+    );
+
+    // The buddy, and a node that knows it (its peers.json) and nobody else.
+    let buddy = NodeProc::start_with("lag-buddy", &["--probe", "false"]);
+    let mut shown = Value::Null;
+    for _ in 0..100 {
+        shown = http_try(buddy.ws, "/admin").await;
+        if shown["addrs"].as_array().is_some_and(|a| !a.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let peer = shown["status"]["peer_id"].as_str().unwrap().to_owned();
+    let addrs: Vec<String> = shown["addrs"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_owned()).collect();
+    let book = json!({ "peers": { peer.clone(): { "addrs": addrs, "last_seen": 0 } } });
+    let collector = intake.to_string();
+    let args = ["--collector", &collector, "--probe-interval-secs", "2", "--report-interval-secs", "1", "--report-difficulty", "8"];
+    let prober = NodeProc::start_prepared("lag-prober", &args, |dir| std::fs::write(dir.join("peers.json"), book.to_string()).unwrap());
+
+    // Its own view first, then the collector's.
+    let mut probes = Value::Null;
+    for _ in 0..300 {
+        probes = http_try(prober.ws, "/admin/probes").await;
+        if probes["probes"].as_array().is_some_and(|p| !p.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let first = &probes["probes"][0]["probe"];
+    assert_eq!(first["path"], "direct", "{probes}");
+    assert!(first["rtt_median_ms"].as_f64().is_some() && first["error"].is_null(), "{probes}");
+    assert!(!probes.to_string().contains(&peer), "the buddy isn't named, even locally");
+
+    let mut figures = Value::Null;
+    for _ in 0..300 {
+        figures = http_try(web, "/api/hourly?dim=path&days=1").await;
+        if figures.as_array().is_some_and(|f| f.iter().any(|h| h["key"] == "direct")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let direct = figures.as_array().and_then(|f| f.iter().find(|h| h["key"] == "direct")).unwrap_or_else(|| panic!("{figures}"));
+    assert!(direct["probes"].as_u64().unwrap() >= 1 && direct["rtt_med"].as_f64().is_some(), "{direct}");
+    let page = http_text(web, "/").await;
+    assert!(page.contains("Round-trip time by path") && page.contains("<svg"), "{page}");
+}
+
+/// GET `path` as JSON, `Null` while the server isn't up yet.
+async fn http_try(addr: SocketAddr, path: &str) -> Value {
+    match tokio::net::TcpStream::connect(addr).await {
+        Ok(_) => serde_json::from_str(&http_text(addr, path).await.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default()).unwrap_or(Value::Null),
+        Err(_) => Value::Null,
+    }
+}
+
+/// GET `path`: the whole response, headers and body.
+async fn http_text(addr: SocketAddr, path: &str) -> String {
+    let Ok(mut stream) = tokio::net::TcpStream::connect(addr).await else { return String::new() };
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    let _ = timeout(T, stream.read_to_string(&mut response)).await;
+    response
 }

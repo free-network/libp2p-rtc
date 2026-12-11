@@ -142,6 +142,10 @@ pub struct Settings {
     #[arg(long, hide = true)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report_interval_secs: Option<u64>,
+    /// Tests: the proof-of-work difficulty to seal reports with until the collector names one.
+    #[arg(long, hide = true)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_difficulty: Option<u8>,
 
     /// Once publicly reachable, get a certificate for our IP's name from a nodetrust issuer and
     /// serve secure websockets with it, so browsers can dial us [default: true; never in

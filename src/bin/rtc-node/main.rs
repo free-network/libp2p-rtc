@@ -272,7 +272,7 @@ async fn serve(
         let collector = effective.collector.clone().unwrap_or_else(|| lag::DEFAULT_COLLECTOR.to_owned());
         let every = effective.report_interval_secs.map(Duration::from_secs);
         let reporting = match effective.report.unwrap_or(true) {
-            true if collector.ends_with(".onion") || collector.contains(':') => Some(lag::Reporting { tor: app.tor.clone(), collector, every }),
+            true if collector.ends_with(".onion") || collector.contains(':') => Some(lag::Reporting { tor: app.tor.clone(), collector, every, difficulty: effective.report_difficulty }),
             true => {
                 tracing::warn!(%collector, "lag reports need the collector's onion address; not sending any");
                 None

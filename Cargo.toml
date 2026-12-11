@@ -7,7 +7,7 @@ description = "WebRTC-like peer links on rust-libp2p: hole punching, metered rel
 repository = "https://github.com/free-network/libp2p-rtc"
 
 [workspace]
-members = [".", "web"]
+members = [".", "web", "collector"]
 exclude = ["vendor"]
 
 # Streams on a chosen connection, inbound streams with their connection (vendor/libp2p-stream/PATCHED.md).

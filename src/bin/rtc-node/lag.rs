@@ -107,6 +107,8 @@ pub struct Reporting {
     pub collector: String,
     /// Close a report once its probes are this old, besides at the end of their hour (tests).
     pub every: Option<Duration>,
+    /// Until the collector names one.
+    pub difficulty: Option<u8>,
 }
 
 /// Probes every `interval` (jittered) until aborted; reports too if `reporting` is set.
@@ -115,7 +117,7 @@ pub fn spawn(node: Node, lag: std::sync::Arc<Lag>, interval: Option<Duration>, r
     tokio::spawn(async move {
         // A new reporter id every UTC day, and every run: reports can't be linked beyond that.
         let mut reporter: (u64, [u8; 16]) = (now_secs() / 86_400, rand_id());
-        let mut difficulty = DIFFICULTY;
+        let mut difficulty = reporting.as_ref().and_then(|r| r.difficulty).unwrap_or(DIFFICULTY);
         // This hour's probes, sent once the hour is over.
         let mut hour: Vec<Record> = Vec::new();
         tokio::time::sleep(jitter(FIRST_PROBE.min(interval))).await;

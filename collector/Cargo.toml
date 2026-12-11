@@ -1,0 +1,24 @@
+[package]
+name = "rtc-collector"
+description = "Collects libp2p-rtc nodes' anonymous lag reports over Tor and shows them (plans/lag-watching.md)"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+axum = "0.8.9"
+clap = { version = "4.6.10", features = ["derive"] }
+futures = "0.3"
+libp2p-rtc = { path = "..", default-features = false }
+# Arti links SQLite statically already (its static-sqlite feature); the same build here.
+rusqlite = { version = "0.42", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"
