@@ -66,6 +66,31 @@ to a direct connection when it can.
   different origins to a browser; list each one you use. A 403 on the WebSocket handshake means
   the page's origin isn't listed.
 
+## Run it with the node in the browser
+
+With `?node=browser`, the app runs its node in the page with
+[`@libp2p-rtc/web`](../../web/README.md) (the same node, compiled to wasm), and needs no rtc-node.
+Browsers can't be dialled, so they reach each other through relay circuits, over secure
+websockets: the public relay by default, or `?bootstrap=<relay multiaddr>` (repeatable). The
+identity is kept in localStorage, one per `?name=`, so two tabs can call each other.
+
+Build the SDK into `web/` (tools in `nix develop .#web`) and serve the repo root:
+
+```sh
+cargo build --release --target wasm32-unknown-unknown -p libp2p-rtc-web
+wasm-bindgen --target web --out-dir web/pkg target/wasm32-unknown-unknown/release/libp2p_rtc_web.wasm
+(cd web && tsc -p .)
+python3 -m http.server 8080 -b 127.0.0.1
+```
+
+Then open http://127.0.0.1:8080/examples/call/?node=browser&name=Alice and, in another tab,
+`…&name=Bob`. Wait until each says connected and has a hint, then call Bob with his ID and hint
+(it names his relay circuit; by ID alone, his record has to be found through the DHT first). `?sdk=<url of index.js>` loads the SDK from elsewhere, e.g. `nix build .#web`'s
+`result/dist/index.js`.
+
+All media goes through the relay, so it counts against your credit there. The node solves
+proof-of-work on the page's main thread when it buys more, which can stutter the video briefly.
+
 ## How it works
 
 Every app registers four protocols on its node:
@@ -108,6 +133,9 @@ cd examples/call
 npm ci
 npm test
 ```
+
+`npm run test:in-page` (in `nix develop .#web`, which also builds the SDK) calls between two
+browsers with in-page nodes, through a relay on `/ws`.
 
 `@playwright/test` in `package.json` has to match nixpkgs' `playwright-driver`; bump both
 together. Without Nix, `npx playwright install chromium` fetches a browser instead.

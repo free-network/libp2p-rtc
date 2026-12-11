@@ -7,6 +7,7 @@ export const APP_PORT = 8090;
 
 export default defineConfig({
   testDir: 'e2e',
+  testIgnore: 'in-page.spec.js', // playwright.in-page.config.js
   timeout: 90_000,
   expect: { timeout: 30_000 },
   // The tests share one set of nodes, and calls on one node can't overlap.

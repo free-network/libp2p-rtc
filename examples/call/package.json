@@ -5,7 +5,8 @@
   "description": "Video/audio group calls over rtc-node; the app is the static files here.",
   "scripts": {
     "serve": "python3 -m http.server 8080 -b 127.0.0.1",
-    "test": "playwright test"
+    "test": "playwright test",
+    "test:in-page": "playwright test -c playwright.in-page.config.js"
   },
   "devDependencies": {
     "@playwright/test": "1.64.1"

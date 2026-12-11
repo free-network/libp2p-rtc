@@ -1,6 +1,7 @@
 // Video/audio calls with groups, over rtc-node. See README.md for the protocol.
 
 import { RtcNode, json } from './rtc-node.js';
+import { startInPage } from './in-page.js';
 import { LocalMedia, RemoteAudio, RemoteVideo, configMessage, audioContext, VIDEO, AUDIO } from './media.js';
 
 const INCOMING = '/call/incoming';
@@ -81,11 +82,14 @@ function nameOf(peer) {
 // ------------------------------------------------------------------ connecting
 
 async function connect() {
-  $('status').textContent = `connecting to ${nodeUrl}…`;
+  const inPage = nodeUrl === 'browser';
+  $('status').textContent = inPage ? 'starting the node in this page…' : `connecting to ${nodeUrl}…`;
   try {
-    node = await RtcNode.connect(nodeUrl);
+    node = inPage ? await startInPage(params) : await RtcNode.connect(nodeUrl);
   } catch (e) {
-    $('status').textContent = `${e.message} — is rtc-node running, and does it allow this page's origin (--allow-origin ${location.origin})?`;
+    $('status').textContent = inPage
+      ? `can't start the node in this page: ${e.message}`
+      : `${e.message} — is rtc-node running, and does it allow this page's origin (--allow-origin ${location.origin})?`;
     setTimeout(connect, 3000);
     return;
   }
