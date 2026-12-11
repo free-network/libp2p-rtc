@@ -190,8 +190,10 @@ The node makes the reachability decisions itself:
   private, CGNAT, unique-local and overlay (outside 2000::/3) addresses don't. It prefers relays where we have credit,
   then the lowest RTT. A lost reservation is replaced. The resulting circuit addresses appear in
   `addresses`.
-- **Credit.** When a relay refuses us, or our balance with it runs low, the node buys credit with
-  proof-of-work. There's no budget limit yet.
+- **Credit.** When a relay refuses us, or we owe a connected relay anything, the node buys credit
+  with proof-of-work. A challenge carries the issuing relay's and the payer's peer IDs, both
+  covered by the hash; the node solves only challenges issued by the relay it asked, for itself.
+  There's no budget limit yet.
 - **Connections** close on the idle timeout. Apps don't disconnect peers.
 - **Hole punching.** When DCUtR succeeds, the relayed connection is closed, and its channels
   resume on the direct one.

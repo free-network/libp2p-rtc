@@ -63,8 +63,9 @@ impl Node {
     }
 }
 
-/// Draws `status`. `names` replace peer ids in labels; `balances` (credit with each peer, positive
-/// when it gave us more than we gave it) are shown under relays and peers.
+/// Draws `status`. `names` replace peer ids in labels; `balances` (ledger balances, positive when
+/// a peer gave us more than we gave it) are shown under relays and peers as our credit with them:
+/// negative when we owe them.
 pub fn svg(status: &Status, names: &HashMap<PeerId, String>, balances: &HashMap<PeerId, i128>) -> String {
     // Each peer's best connection, and its purposes.
     let mut best: HashMap<PeerId, &ConnectionInfo> = HashMap::new();
@@ -124,7 +125,7 @@ pub fn svg(status: &Status, names: &HashMap<PeerId, String>, balances: &HashMap<
             parts.push(format!("↑{} ↓{}", bytes(t.sent as f64), bytes(t.received as f64)));
         }
         if let Some(b) = balances.get(id).filter(|b| **b != 0) {
-            parts.push(format!("credit {}{}", if *b > 0 { "+" } else { "−" }, bytes(b.unsigned_abs() as f64)));
+            parts.push(format!("credit {}{}", if *b < 0 { "+" } else { "−" }, bytes(b.unsigned_abs() as f64)));
         }
         parts.join(" · ")
     };
@@ -284,7 +285,7 @@ mod tests {
         };
         let svg = svg(&status, &HashMap::from([(relay, "bootstrap relay".to_owned())]), &HashMap::from([(relay, 2048)]));
         assert!(svg.starts_with("<svg xmlns=") && svg.ends_with("</svg>"));
-        for text in ["relay · dht", "/chat/1", "mesh", "bootstrap relay · slot reserved", "credit +2.0 kB"] {
+        for text in ["relay · dht", "/chat/1", "mesh", "bootstrap relay · slot reserved", "credit −2.0 kB"] {
             assert!(svg.contains(text), "{text} missing");
         }
         // The relayed peer hangs off the relay, above it, not off us.

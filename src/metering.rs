@@ -77,6 +77,8 @@ impl SignedReceipt {
 }
 
 /// Find `counter` so that SHA-256(challenge ‖ counter) starts with `difficulty` zero bits.
+/// The hash covers `issuer` (the relay it's for) and `payer`, so a solution only pays that relay
+/// on that payer's behalf: a peer can't pass on another relay's challenge to have it solved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Challenge {
     pub issuer: PeerId,
@@ -237,10 +239,9 @@ impl Ledger {
         self.accounts.entry(relay).or_default().pow_paid += bytes;
     }
 
-    /// Whether our credit with a relay offering `terms` has run low: we've used more than three
-    /// quarters of what its free allowance plus our payments cover.
-    pub fn credit_low(&self, relay: &PeerId, terms: &Terms) -> bool {
-        self.credit_left(relay, terms) < i128::from(terms.free_allowance / 4)
+    /// What we owe `peer`: how much more it has given us than we gave it (0 if nothing).
+    pub fn debt(&self, peer: &PeerId) -> u64 {
+        u64::try_from(self.balance(peer).max(0)).unwrap_or(u64::MAX)
     }
 
     /// Our remaining credit with a relay offering `terms`, as far as our receipts tell.
@@ -338,6 +339,11 @@ mod tests {
         let challenge = ledger.issue_challenge(relay, payer_id, 1 << 12, &terms).unwrap();
         let wrong = (0..).find(|&c| !challenge.is_solved_by(c)).unwrap();
         assert_eq!(ledger.redeem(payer_id, challenge.nonce, wrong), Err(MeteringError::BadSolution));
+        // A solution is bound to the relay and payer it was issued for.
+        let other_relay = Challenge { issuer: PeerId::random(), ..challenge.clone() };
+        let other_payer = Challenge { payer: PeerId::random(), ..challenge.clone() };
+        assert_ne!(challenge.digest(0), other_relay.digest(0));
+        assert_ne!(challenge.digest(0), other_payer.digest(0));
         assert!(ledger.issue_challenge(relay, payer_id, terms.max_pow_bytes + 1, &terms).is_err());
         for _ in 1..MAX_OPEN_CHALLENGES {
             ledger.issue_challenge(relay, payer_id, 1, &terms).unwrap();

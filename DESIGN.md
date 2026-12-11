@@ -86,9 +86,11 @@ to `reserve` on is up to them, unless they set `Config::auto_relay`. Then the no
 the ledger. With it, the node stays connected to 3 relays. While no public IPv4 or IPv6 address is
 confirmed, it reserves on the best ones: not failing, then most credit left, then lowest RTT.
 Failed relays back off exponentially (30 s to 1 h) and are forgotten after failing for a day,
-even while still announced (bootstrap relays excepted). It buys credit with
-proof-of-work when less than a quarter of a relay's allowance is left, or when a relay refuses
-it.
+even while still announced (bootstrap relays excepted). Whenever it owes a connected relay
+(the relay carried more for it than it paid), it pays the debt off with proof-of-work, and also
+pays when a relay refuses it. A challenge's hash covers the relay that issued it and the payer,
+and nodes only solve challenges issued by the relay they asked, for themselves, so a peer can't
+pass a challenge on to have others do its work.
 
 Gossipsub also speaks floodsub, which nodes used before it, and accepts their unsigned messages:
 the payloads carry their own signatures. Gossipsub keeps connections to its mesh peers open,

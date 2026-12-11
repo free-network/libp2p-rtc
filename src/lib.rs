@@ -749,7 +749,8 @@ impl Node {
     /// bits). Returns the credit granted. Solving runs on a blocking thread.
     pub async fn buy_credit(&self, relay: PeerId, bytes: u64) -> Result<u64> {
         let challenge = match self.metering(relay, metering::Request::Challenge { bytes }).await? {
-            metering::Response::Challenge(challenge) if challenge.payer == self.peer_id => challenge,
+            // Only solve what pays `relay` for us; anything else would be work relayed for someone else.
+            metering::Response::Challenge(challenge) if challenge.issuer == relay && challenge.payer == self.peer_id => challenge,
             other => return Err(Error::Metering(format!("expected a challenge, got {other:?}"))),
         };
         let nonce = challenge.nonce;
