@@ -460,7 +460,8 @@ async fn websocket(
     upgrade: WebSocketUpgrade,
     version: u8,
 ) -> Response {
-    if !origin_allowed(&app, &headers) && !(version >= 2 && loopback_origin(&headers)) {
+    let allowed = origin_allowed(&app, &headers) || (version >= 2 && loopback_origin(&headers));
+    if !allowed {
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
     }
     if let Some(token) = &app.settings.token {
