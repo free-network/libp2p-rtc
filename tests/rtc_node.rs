@@ -24,6 +24,10 @@ struct NodeProc {
 
 impl NodeProc {
     fn start(name: &str) -> Self {
+        Self::start_with(name, &[])
+    }
+
+    fn start_with(name: &str, extra: &[&str]) -> Self {
         let ws = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let dir = std::env::temp_dir().join(format!("rtc-node-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -31,6 +35,7 @@ impl NodeProc {
             .args(["--state-dir", dir.to_str().unwrap(), "--ws-listen", &ws.to_string()])
             .args(["--listen", "/ip4/127.0.0.1/tcp/0", "--dns", "false", "--auto-relay", "false"])
             .args(["--upnp", "false", "--mdns", "false", "--mesh-peers", "0"])
+            .args(extra)
             .spawn()
             .unwrap();
         Self { child, ws, dir }
@@ -457,4 +462,29 @@ async fn v3_native_programs_prove_they_can_read_the_cookie() {
     let ok = program.request(json!({ "op": "auth", "fs": { "proof": proof(&cookie, "libp2p-rtc client", &node_nonce, &client_nonce) } })).await;
     assert_eq!(ok["grant"]["scopes"]["protocols"], json!(["/"]), "reading the cookie means every scope");
     program.request(json!({ "op": "status" })).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v3_the_nodes_own_token_allows_everything() {
+    // Like Spore: it starts its own node with --token and says hello with it.
+    let a = NodeProc::start_with("v3master", &["--token", "s3cret"]);
+    let mut app = Client { ws: timeout(T, async {
+        loop {
+            match ws_with_origin(a.ws, "/v3", Some("tauri://localhost")).await {
+                Ok(ws) => return ws,
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+    }).await.unwrap(), seen: VecDeque::new(), next_id: 1 };
+    let hello = json!({ "op": "hello", "version": 3, "regular": false, "onionOnly": true, "app": "Spore",
+                        "scopes": { "protocols": ["/spore/"], "status": true }, "auth": { "token": "s3cret" } });
+    let ok = app.request(hello).await;
+    assert_eq!(ok["grant"]["scopes"]["protocols"], json!(["/"]));
+    assert!(ok["onion"]["peerId"].is_string() && ok["regular"].is_null());
+    app.request(json!({ "op": "register", "protocol": "/anything/1" })).await;
+    app.request(json!({ "op": "status" })).await;
+    // A wrong token gets a challenge, not the node.
+    let mut wrong = v3_client(a.ws, Some("tauri://localhost")).await;
+    let reply = wrong.request(json!({ "op": "hello", "version": 3, "auth": { "token": "nope" } })).await;
+    assert_eq!(reply["rejected"], "unknown token");
 }
