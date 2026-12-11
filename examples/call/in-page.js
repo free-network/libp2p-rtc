@@ -19,5 +19,7 @@ export async function startInPage(params) {
     bootstrap: bootstrap.length ? bootstrap : undefined,
     // Tabs share localStorage: one identity per name, so two tabs can call each other.
     storage: `libp2p-rtc-call:${params.get('name') || 'me'}`,
+    // Like the rtc-node client: clearnet only (browsers have no Tor anyway).
+    regular: { tor: false },
   });
 }

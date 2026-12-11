@@ -8,7 +8,7 @@ async function user(browser, name) {
   const page = await context.newPage();
   page.on('pageerror', (e) => console.log(`[${name}] page error: ${e.message}`));
   const label = name[0].toUpperCase() + name.slice(1);
-  await page.goto(`/index.html?node=ws://127.0.0.1:${USERS[name]}/v1&name=${label}`);
+  await page.goto(`/index.html?node=ws://127.0.0.1:${USERS[name]}/v2&name=${label}`);
   await expect(page.locator('#status')).toHaveText('connected');
   const peerId = await page.evaluate(() => window.callDebug().peerId);
   return { name, label, page, context, peerId, debug: () => page.evaluate(() => window.callDebug()) };

@@ -1,6 +1,7 @@
-// A small client for rtc-node's WebSocket protocol (PROTOCOL.md). No dependencies.
+// A small client for rtc-node's WebSocket protocol, version 2 (PROTOCOL.md). No dependencies.
+// It uses the node's regular identity, without Tor.
 //
-//   const node = await RtcNode.connect('ws://127.0.0.1:7700/v1');
+//   const node = await RtcNode.connect('ws://127.0.0.1:7700/v2');
 //   await node.register('/chat/1', (channel) => channel.addEventListener('message', ...));
 //   const channel = await node.open(peerId, '/chat/1', { hint });
 //   channel.sendJSON({ hello: 'world' });
@@ -34,16 +35,17 @@ export class RtcNode extends EventTarget {
 
   #open(url) {
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(url, 'libp2p-rtc.v1');
+      const ws = new WebSocket(url, 'libp2p-rtc.v2');
       ws.binaryType = 'arraybuffer';
       this.#ws = ws;
       let opened = false;
       ws.onopen = async () => {
         opened = true;
         try {
-          const hello = await this.request('hello', { version: 1 });
-          this.peerId = hello.peerId;
-          this.hint = hello.hint;
+          // Calls go over clearnet only: Tor is too slow for live media.
+          const hello = await this.request('hello', { version: 2, regular: { tor: false } });
+          this.peerId = hello.regular.peerId;
+          this.hint = hello.regular.hint;
           this.limits = hello.limits;
           resolve();
         } catch (e) {
@@ -132,6 +134,7 @@ export class RtcNode extends EventTarget {
         channel?._closed(msg.error);
         break;
       case 'hint':
+        if (msg.as !== 'regular') break;
         this.hint = msg.hint;
         this.dispatchEvent(new CustomEvent('hint', { detail: msg.hint }));
         break;

@@ -12,7 +12,7 @@ const AUDIO_P = '/call/audio';
 const REOPEN_MS = 2000;
 
 const params = new URLSearchParams(location.search);
-const nodeUrl = params.get('node') || 'ws://127.0.0.1:7700/v1';
+const nodeUrl = params.get('node') || 'ws://127.0.0.1:7700/v2';
 const $ = (id) => document.getElementById(id);
 
 let node = null;

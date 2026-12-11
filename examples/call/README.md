@@ -13,7 +13,7 @@ It's plain HTML and JavaScript with no build step:
 | `index.html` | the page |
 | `call.js` | calls: ringing, joining, the moderator's state, the media mesh |
 | `media.js` | camera and microphone → VP8/Opus, and decoding and playback per participant |
-| `rtc-node.js` | a small, reusable client for rtc-node's WebSocket protocol |
+| `rtc-node.js` | a small, reusable client for rtc-node's WebSocket protocol (v2, regular identity without Tor: live media needs clearnet) |
 | `e2e/` | Playwright tests: real nodes, Chromium with a fake camera and microphone |
 
 Browsers: it needs WebCodecs with VP8 and Opus encoding (Chrome and Edge, Firefox 130+). The tests
@@ -30,13 +30,13 @@ overmind start
 
 That starts:
 - a local relay, which also serves the DHT, so peers find each other by ID without the internet;
-- two nodes, Alice (`ws://127.0.0.1:7711/v1`) and Bob (`:7712`);
+- two nodes, Alice (`ws://127.0.0.1:7711/v2`) and Bob (`:7712`);
 - a static server for the app on port 8080.
 
 Open two tabs:
 
-- http://127.0.0.1:8080/?node=ws://127.0.0.1:7711/v1&name=Alice
-- http://127.0.0.1:8080/?node=ws://127.0.0.1:7712/v1&name=Bob
+- http://127.0.0.1:8080/?node=ws://127.0.0.1:7711/v2&name=Alice
+- http://127.0.0.1:8080/?node=ws://127.0.0.1:7712/v2&name=Bob
 
 Copy Bob's ID (top right), paste it into Alice's "Call someone" box and press **Call**. Bob gets a
 ring; **Accept** it. Both tabs use the same camera, which is fine for trying it. State, including
@@ -54,7 +54,7 @@ cargo run --bin rtc-node -- --allow-origin http://127.0.0.1:8080 --allow-origin 
 python3 -m http.server 8080 -b 127.0.0.1 -d examples/call
 ```
 
-Then open http://127.0.0.1:8080/ (the node is `ws://127.0.0.1:7700/v1` by default; pass
+Then open http://127.0.0.1:8080/ (the node is `ws://127.0.0.1:7700/v2` by default; pass
 `?node=…` otherwise). The nodes find each other by peer ID through the public bootstrap relay and
 the DHT. Behind NATs they reserve a relay slot on their own, and hole punching upgrades the call
 to a direct connection when it can.
