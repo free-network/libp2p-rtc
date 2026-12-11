@@ -131,13 +131,13 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nodetrust_issuer: Option<Multiaddr>,
 
-    /// Where to serve secure websockets with the nodetrust certificate
-    /// [default: /ip4/0.0.0.0/tcp/4443/tls/ws].
+    /// Where to serve secure websockets with the nodetrust certificate (repeatable)
+    /// [default: /ip4/0.0.0.0/tcp/4443/tls/ws and /ip6/::/tcp/4443/tls/ws].
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub wss_listen: Option<Multiaddr>,
+    pub wss_listen: Option<Vec<Multiaddr>>,
 
-    /// Relay for other peers, metered: true always, false never [default: while a public IPv4
+    /// Relay for other peers, metered: true always, false never [default: while a public IP
     /// address of ours is confirmed].
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     #[serde(skip_serializing_if = "Option::is_none")]

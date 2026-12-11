@@ -185,9 +185,9 @@ channel stalls right away.
 
 The node makes the reachability decisions itself:
 
-- **Reservations.** While no public IPv4 address is confirmed (AutoNAT says unreachable, nothing
-  is known yet, or only IPv6 works, which many peers lack), the node holds reservations on 2
-  relays. It prefers relays where we have credit,
+- **Reservations.** While no public address is confirmed (AutoNAT says unreachable, or nothing
+  is known yet), the node holds reservations on 2 relays. Public IPv4 and IPv6 count alike;
+  private, CGNAT, unique-local and overlay (outside 2000::/3) addresses don't. It prefers relays where we have credit,
   then the lowest RTT. A lost reservation is replaced. The resulting circuit addresses appear in
   `addresses`.
 - **Credit.** When a relay refuses us, or our balance with it runs low, the node buys credit with
@@ -283,7 +283,7 @@ lists them all:
   `idle-timeout-secs`, `upnp` (router port mappings), `mdns` (peers on the local network),
   `mesh-peers` (peers to stay connected to, default 6).
 - **Relay use:** `auto-relay`, `reservations`, `bootstrap`.
-- **Relaying for others:** `is-relay` (unset: while a public IPv4 address is confirmed; `true`:
+- **Relaying for others:** `is-relay` (unset: while a public IP address is confirmed; `true`:
   always; `false`: never) plus its limits (`max-circuit-bytes`, `max-circuit-secs`,
   `max-circuits`, `max-circuits-per-peer`, `max-reservations`, `free-allowance`,
   `pow-bytes-per-hash`, `max-pow-bytes`).
@@ -297,11 +297,13 @@ Browsers can only dial `/tls/ws` with a CA-signed certificate. Once a node has a
 public address, it uses [nodetrust](https://github.com/mkg20001/rust-libp2p-nodetrust): proof
 servers vouch for the IPs they see it at, and the issuer (by default
 `/dns4/issue.nt.libp2p-nodetrust.dev/tcp/25893/p2p/12D3KooWLXaMncRkTG9GtCMLnUsTRw1A6VVZoWDqK6XGSKMFGgoC`)
-gets it a certificate for `ip4-1-2-3-4.nt.libp2p-nodetrust.dev` and friends. The node serves
-`/tls/ws` with it on `wss-listen` and adds `/dns4/<name>/tcp/<port>/tls/ws` to its external
+gets it a certificate for `ip4-1-2-3-4.nt.libp2p-nodetrust.dev`, `ip6-….nt.libp2p-nodetrust.dev`
+and friends. The node serves `/tls/ws` with it on `wss-listen` (by default port 4443 on IPv4 and
+IPv6) and adds `/dns4/<name>/tcp/<port>/tls/ws` (`/dns6` for IPv6 names) to its external
 addresses, so it's in the node's record and hint. It also announces them on nodetrust's
 gossipsub topic `_nodetrust_discovery_v2`, and adds the addresses others announce there.
-Certificates renew in place once less than a third of their lifetime is left. Every node also
+Certificates renew in place once less than a third of their lifetime is left, and right away
+once none of their names is for an IP of ours (we moved); until then the names are withdrawn. Every node also
 listens on and dials plain `/ws`.
 
 Browsers run `@libp2p-rtc/web` (`web/`): the same node, compiled to wasm, dialling only

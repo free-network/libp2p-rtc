@@ -3,10 +3,11 @@
 //! with it, and publish those addresses, so browsers, which can only dial `/tls/ws`, reach us
 //! directly. Renewed in place before it expires.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use libp2p::multiaddr::Protocol;
 use libp2p::{Multiaddr, PeerId, StreamProtocol};
 use nodetrust::client::{self, Host, Ports};
 use nodetrust::wss::CertHandle;
@@ -17,7 +18,7 @@ use crate::{discovery, rt, Node, WeakNode};
 pub const DEFAULT_ISSUER: &str =
     "/dns4/issue.nt.libp2p-nodetrust.dev/tcp/25893/p2p/12D3KooWLXaMncRkTG9GtCMLnUsTRw1A6VVZoWDqK6XGSKMFGgoC";
 /// A fixed port, so a relay's browser address stays the same across restarts.
-pub const DEFAULT_LISTEN: &str = "/ip4/0.0.0.0/tcp/4443/tls/ws";
+pub const DEFAULT_LISTEN: [&str; 2] = ["/ip4/0.0.0.0/tcp/4443/tls/ws", "/ip6/::/tcp/4443/tls/ws"];
 
 /// Settings for [`crate::Config::nodetrust`].
 #[derive(Debug, Clone)]
@@ -26,8 +27,9 @@ pub struct Nodetrust {
     pub issuer: Multiaddr,
     /// Where the certificate and its key are kept (`cert.json`, `tls.key`).
     pub state_dir: PathBuf,
-    /// Where to serve secure websockets, e.g. `/ip4/0.0.0.0/tcp/4443/tls/ws`.
-    pub listen: Multiaddr,
+    /// Where to serve secure websockets, e.g. `/ip4/0.0.0.0/tcp/4443/tls/ws`: an IPv4 and an IPv6
+    /// address, for `ip4-…` and `ip6-…` names.
+    pub listen: Vec<Multiaddr>,
 }
 
 impl Nodetrust {
@@ -35,7 +37,7 @@ impl Nodetrust {
         Self {
             issuer: DEFAULT_ISSUER.parse().expect("valid issuer address"),
             state_dir,
-            listen: DEFAULT_LISTEN.parse().expect("valid listen address"),
+            listen: DEFAULT_LISTEN.iter().map(|a| a.parse().expect("valid listen address")).collect(),
         }
     }
 }
@@ -96,7 +98,13 @@ async fn run(node: WeakNode, config: Nodetrust, handle: CertHandle) -> anyhow::R
     let mut ports = Ports::default();
     {
         let Some(node) = node.upgrade() else { return Ok(()) };
-        ports.listening(&node.listen(config.listen.clone()).await?);
+        for addr in &config.listen {
+            // A host without IPv6 can't listen there; its names then go without that family.
+            match node.listen(addr.clone()).await {
+                Ok(listening) => _ = ports.listening(&listening),
+                Err(e) => tracing::warn!(%addr, "nodetrust: can't serve secure websockets here: {e}"),
+            }
+        }
     }
     tracing::info!(name = %cert.cn, "nodetrust: serving secure websockets");
     let mut advertised: Option<Vec<Multiaddr>> = None;
@@ -128,18 +136,19 @@ async fn run(node: WeakNode, config: Nodetrust, handle: CertHandle) -> anyhow::R
 }
 
 /// Whether one of the certificate's names is for one of `ips`.
-fn names_one_of(cert: &client::CertState, ips: &[Ipv4Addr]) -> bool {
-    cert.altnames.iter().filter_map(|n| nodetrust::names::parse_ip_label(n.split('.').next()?)).any(|ip| matches!(ip, IpAddr::V4(v4) if ips.contains(&v4)))
+fn names_one_of(cert: &client::CertState, ips: &[IpAddr]) -> bool {
+    cert.altnames.iter().filter_map(|n| nodetrust::names::parse_ip_label(n.split('.').next()?)).any(|ip| ips.contains(&ip))
 }
 
-/// Our confirmed public IPv4 addresses (not our nodetrust names, which would count themselves).
-async fn public_ips(node: &Node) -> crate::Result<Vec<Ipv4Addr>> {
+/// Our confirmed public IP addresses (not our nodetrust names, which would count themselves).
+async fn public_ips(node: &Node) -> crate::Result<Vec<IpAddr>> {
     let (_, external) = node.listen_and_external_addrs().await?;
     Ok(external
         .iter()
         .filter(|a| discovery::publicly_reachable(a))
         .filter_map(|a| a.iter().find_map(|p| match p {
-            libp2p::multiaddr::Protocol::Ip4(ip) => Some(ip),
+            Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
+            Protocol::Ip6(ip) => Some(IpAddr::V6(ip)),
             _ => None,
         }))
         .collect())
@@ -153,7 +162,7 @@ mod tests {
     fn a_certificate_counts_only_for_the_ip_it_names() {
         let cert = client::CertState {
             cn: "abc.nt.example".into(),
-            altnames: vec!["ip4-203-0-113-7.nt.example".into()],
+            altnames: vec!["ip4-203-0-113-7.nt.example".into(), "ip6-2001-db8-0-0-0-0-0-1.nt.example".into()],
             not_before_ms: 0,
             not_after_ms: 0,
             from_cache: false,
@@ -161,6 +170,7 @@ mod tests {
             chain: String::new(),
         };
         assert!(names_one_of(&cert, &["198.51.100.1".parse().unwrap(), "203.0.113.7".parse().unwrap()]));
+        assert!(names_one_of(&cert, &["2001:db8::1".parse().unwrap()]));
         assert!(!names_one_of(&cert, &["203.0.113.8".parse().unwrap()]));
         assert!(!names_one_of(&cert, &[]));
     }

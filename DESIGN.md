@@ -83,8 +83,8 @@ signed timestamp expires after 5 min, so replaying an old one can't keep a dead 
 Apps get `Event::RelayAnnounced` when a relay is new or changes, and `Status::relays`; picking one
 to `reserve` on is up to them, unless they set `Config::auto_relay`. Then the node keeps a
 `RelayBook`, seeded with `BOOTSTRAP_RELAYS` and filled from announcements, which apps persist like
-the ledger. With it, the node stays connected to 3 relays. While no external IPv4 address is
-confirmed (IPv6 alone leaves out peers without it), it reserves on the best ones: not failing, then most credit left, then lowest RTT.
+the ledger. With it, the node stays connected to 3 relays. While no public IPv4 or IPv6 address is
+confirmed, it reserves on the best ones: not failing, then most credit left, then lowest RTT.
 Failed relays back off exponentially (30 s to 1 h) and are forgotten after failing for a day,
 even while still announced (bootstrap relays excepted). It buys credit with
 proof-of-work when less than a quarter of a relay's allowance is left, or when a relay refuses
@@ -157,8 +157,8 @@ Relay v2's defaults are sized for hole-punch coordination only (2 min, 128 KiB p
 `Config::relay` (`RelayLimits::default()` unless changed) sets:
 
 - bytes and duration per circuit, circuits in total and per peer;
-- by default (`relay_only_when_reachable`), the node relays only while a **public IPv4 address
-  or DNS name** of its own is confirmed: by AutoNAT, a UPnP port mapping, or
+- by default (`relay_only_when_reachable`), the node relays only while a **public IPv4 or IPv6
+  address or DNS name** of its own is confirmed: by AutoNAT, a UPnP port mapping, or
   `Config::external_addrs` on public hosts. Then every peer can reach it, so every reachable node
   adds relay capacity. `relay_only_when_reachable = false` relays from the start; `relay = None`
   never. Until then it refuses reservations, circuits and credit challenges, and doesn't announce

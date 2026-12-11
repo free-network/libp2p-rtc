@@ -172,6 +172,8 @@ in
               [
                 "--wss-listen"
                 "/ip4/0.0.0.0/tcp/${toString cfg.wssPort}/tls/ws"
+                "--wss-listen"
+                "/ip6/::/tcp/${toString cfg.wssPort}/tls/ws"
               ]
           )
           ++ optionalFlag "nodetrust-issuer" cfg.nodetrustIssuer

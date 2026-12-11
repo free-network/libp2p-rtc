@@ -129,7 +129,7 @@ pub struct Config {
     /// `Some` makes this node relay for other peers, with these limits; see
     /// `relay_only_when_reachable`. `None` never relays.
     pub relay: Option<RelayLimits>,
-    /// Relay only while a public IPv4 address (or DNS name) of ours is confirmed, e.g. by AutoNAT
+    /// Relay only while a public IPv4 or IPv6 address (or DNS name) of ours is confirmed, e.g. by AutoNAT
     /// or a UPnP port mapping: every peer can reach us then. False relays from the start.
     pub relay_only_when_reachable: bool,
     /// Ask the router for port mappings (UPnP IGD), which make NATed nodes directly reachable.

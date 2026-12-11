@@ -228,7 +228,7 @@ function renderOverview(status, relaying) {
       ? 'This node carries circuits for peers behind NATs, metered by credit.'
       : mode === false
         ? 'This node only uses relays; it doesn’t relay for others.'
-        : 'This node relays for others once a public IPv4 address of it is confirmed (AutoNAT, UPnP or external-ip).'),
+        : 'This node relays for others once a public IP address of it is confirmed (AutoNAT, UPnP or external-ip).'),
     h('div', { class: 'row' },
       choice('Automatic', null), choice('Always', true), choice('Never', false),
       flagged && h('span', { class: 'muted' }, 'set by the --is-relay flag; change it there')),

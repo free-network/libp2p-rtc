@@ -1,6 +1,5 @@
 //! Automatic relay use: a book of known relays (bootstrap list + announcements), staying in
-//! touch with a few of them, holding reservations while we aren't publicly reachable over IPv4
-//! (IPv6 alone leaves out peers without it), and buying
+//! touch with a few of them, holding reservations while we aren't publicly reachable, and buying
 //! credit with proof-of-work when it runs low. See PROTOCOL.md, "Node behaviour".
 
 use std::collections::{HashMap, HashSet};
@@ -213,7 +212,7 @@ impl Manager {
     async fn maintain(&mut self, node: &Node) -> crate::Result<()> {
         let status = node.status().await?;
         // Re-checked every tick: confirmed addresses expire, e.g. when we move networks.
-        let reachable = node.listen_and_external_addrs().await?.1.iter().any(crate::discovery::reachable_by_all);
+        let reachable = node.listen_and_external_addrs().await?.1.iter().any(crate::discovery::reachable);
         let connected: HashSet<PeerId> = status.connections.iter().map(|c| c.peer).collect();
         let rtt: HashMap<PeerId, u64> = status.connections.iter().filter_map(|c| Some((c.peer, c.rtt_ms?))).collect();
         let reserved: HashSet<PeerId> = status.reservations.iter().copied().collect();

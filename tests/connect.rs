@@ -329,22 +329,24 @@ async fn shutdown_frees_the_ports_while_handles_remain() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn relays_only_once_a_public_ipv4_address_is_confirmed() {
-    let mut relay_config = config();
-    relay_config.relay = Some(RelayLimits::default()); // relay_only_when_reachable: the default
-    let (node, _events) = Node::start(relay_config).await.unwrap();
-    assert!(!node.status().await.unwrap().relaying);
-    for not_enough in ["/ip4/192.168.1.2/tcp/4001", "/ip6/2001:db8::1/tcp/4001"] {
-        node.add_external_addr(not_enough.parse().unwrap()).await.unwrap();
-    }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!node.status().await.unwrap().relaying, "private and IPv6-only addresses don't count");
-    node.add_external_addr("/ip4/203.0.113.7/tcp/4001".parse().unwrap()).await.unwrap();
-    timeout(T, async {
-        while !node.status().await.unwrap().relaying {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+async fn relays_only_once_a_public_address_is_confirmed() {
+    for public in ["/ip4/203.0.113.7/tcp/4001", "/ip6/2a01:4f9::7/tcp/4001"] {
+        let mut relay_config = config();
+        relay_config.relay = Some(RelayLimits::default()); // relay_only_when_reachable: the default
+        let (node, _events) = Node::start(relay_config).await.unwrap();
+        assert!(!node.status().await.unwrap().relaying);
+        for not_enough in ["/ip4/192.168.1.2/tcp/4001", "/ip6/fd00::2/tcp/4001", "/ip6/201:39a5::2/tcp/4001"] {
+            node.add_external_addr(not_enough.parse().unwrap()).await.unwrap();
         }
-    })
-    .await
-    .expect("relaying once reachable");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!node.status().await.unwrap().relaying, "private, unique-local and overlay addresses don't count");
+        node.add_external_addr(public.parse().unwrap()).await.unwrap();
+        timeout(T, async {
+            while !node.status().await.unwrap().relaying {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("relaying once reachable");
+    }
 }

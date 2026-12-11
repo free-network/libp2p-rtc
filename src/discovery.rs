@@ -131,21 +131,22 @@ pub(crate) fn rank(addr: &Multiaddr) -> u8 {
         Some(IpAddr::V4(ip)) if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() => 3,
         Some(IpAddr::V6(ip)) if ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unspecified() => 3,
         Some(IpAddr::V4(ip)) if ip.is_private() || ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64 => 2,
-        Some(IpAddr::V6(ip)) if ip.is_unique_local() => 2,
+        // Outside global unicast (2000::/3): unique local, and overlays like Yggdrasil (200::/7).
+        Some(IpAddr::V6(ip)) if ip.segments()[0] & 0xe000 != 0x2000 => 2,
         Some(_) => 1,
     }
 }
 
-/// A confirmed public address every peer can dial: public IPv4 or a DNS name. Many networks have
-/// no IPv6, so a node reachable only over IPv6 still needs a relay. A private or CGNAT address
-/// doesn't count, though a LAN peer's AutoNAT or a double-NATed router's UPnP may confirm one.
-pub(crate) fn reachable_by_all(addr: &Multiaddr) -> bool {
-    rank(addr) == 1 && !addr.iter().any(|p| matches!(p, Protocol::Ip6(_)))
+/// A confirmed address that makes us reachable without a relay: public IPv4 or IPv6, a DNS name or
+/// an onion address. A private or CGNAT address doesn't count, though a LAN peer's AutoNAT or a
+/// double-NATed router's UPnP may confirm one.
+pub(crate) fn reachable(addr: &Multiaddr) -> bool {
+    rank(addr) == 1
 }
 
-/// A confirmed address that makes us worth relaying through: public IPv4 or a DNS name.
+/// A confirmed address that makes us worth relaying through: public IPv4 or IPv6, or a DNS name.
 pub(crate) fn publicly_reachable(addr: &Multiaddr) -> bool {
-    reachable_by_all(addr) && !addr.iter().any(|p| matches!(p, Protocol::Onion3(_)))
+    reachable(addr) && !addr.iter().any(|p| matches!(p, Protocol::Onion3(_)))
 }
 
 /// The addresses to publish: deduplicated, best first, at most [`MAX_RECORD_ADDRS`]. Within a
@@ -284,10 +285,12 @@ mod tests {
         assert!(!picked.iter().any(|a| rank(a) == 3), "loopback cut first");
         let quic = picked.iter().filter(|a| a.iter().any(|p| matches!(p, Protocol::Udp(_)))).count();
         assert!(quic >= 15 && picked.len() - quic >= 15, "QUIC and TCP share the slots: {quic} QUIC");
-        assert!(reachable_by_all(&"/ip4/1.2.3.4/udp/1/quic-v1".parse().unwrap()));
-        assert!(!reachable_by_all(&"/ip6/2001:db8::1/udp/1/quic-v1".parse().unwrap()));
-        assert!(!reachable_by_all(&"/ip4/192.168.1.5/udp/1/quic-v1".parse().unwrap()));
-        assert!(!reachable_by_all(&"/ip4/100.64.0.1/udp/1/quic-v1".parse().unwrap()));
+        assert!(reachable(&"/ip4/1.2.3.4/udp/1/quic-v1".parse().unwrap()));
+        assert!(reachable(&"/ip6/2a01:4f9::1/udp/1/quic-v1".parse().unwrap()));
+        assert!(!reachable(&"/ip4/192.168.1.5/udp/1/quic-v1".parse().unwrap()));
+        assert!(!reachable(&"/ip4/100.64.0.1/udp/1/quic-v1".parse().unwrap()));
+        assert!(!reachable(&"/ip6/fd00::1/udp/1/quic-v1".parse().unwrap()));
+        assert!(!reachable(&"/ip6/201:39a5::1/udp/1/quic-v1".parse().unwrap()));
         let signed = sign(&key, &picked);
         assert!(signed.len() < 8 * 1024, "{} bytes", signed.len());
         assert_eq!(rank(&"/ip4/192.168.1.2/tcp/1".parse().unwrap()), 2);
