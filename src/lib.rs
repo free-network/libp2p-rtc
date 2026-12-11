@@ -57,6 +57,19 @@ const RECEIPT_INTERVAL: Duration = Duration::from_secs(1);
 pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 /// How long dialling waits for a relay to tell us our public address before using its circuit.
 const RELAY_WARMUP: Duration = Duration::from_secs(10);
+/// After a failed dial, dialling the peer again on the same addresses fails at once for this long,
+/// doubling per further failure up to `DIAL_BACKOFF_MAX`: apps retrying a peer that's gone would
+/// otherwise cost a relay a circuit request per address each time. New addresses dial at once.
+const DIAL_BACKOFF: Duration = Duration::from_secs(5);
+const DIAL_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// A peer we failed to dial: see [`DIAL_BACKOFF`].
+struct DialFailure {
+    addrs: HashSet<Multiaddr>,
+    error: String,
+    until: rt::Instant,
+    backoff: Duration,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -1243,6 +1256,9 @@ struct EventLoop {
     /// Tells channels a connection to a peer closed (see `channel::Resumable::closed`).
     closed: tokio::sync::broadcast::Sender<PeerId>,
     dials: HashMap<PeerId, Vec<oneshot::Sender<Result<()>>>>,
+    /// The addresses of the dials in `dials`, and peers we recently failed to dial.
+    dial_addrs: HashMap<PeerId, HashSet<Multiaddr>>,
+    dial_failures: HashMap<PeerId, DialFailure>,
     reservations: HashMap<PeerId, (ListenerId, Multiaddr, oneshot::Sender<Result<Multiaddr>>)>,
     /// Relayed connections per peer, closed once DCUtR finds a direct path: libp2p-stream picks a
     /// random connection per stream, so leaving them open would keep sending through the relay.
@@ -1309,6 +1325,8 @@ impl EventLoop {
             events,
             closed,
             dials: HashMap::new(),
+            dial_addrs: HashMap::new(),
+            dial_failures: HashMap::new(),
             reservations: HashMap::new(),
             relayed: HashMap::new(),
             punched: HashSet::new(),
@@ -1400,6 +1418,17 @@ impl EventLoop {
                 let _ = reply.send(connections);
             }
             Command::Dial { peer, addrs, always, reply } => {
+                if !self.swarm.is_connected(&peer)
+                    && let Some(failed) = self.dial_failures.get(&peer)
+                {
+                    let wait = failed.until.saturating_duration_since(rt::Instant::now());
+                    if !wait.is_zero() && addrs.iter().all(|a| failed.addrs.contains(a)) {
+                        let error = format!("{} (not retried for another {}s)", failed.error, wait.as_secs() + 1);
+                        let _ = reply.send(Err(Error::Dial(peer, error)));
+                        return;
+                    }
+                }
+                self.dial_addrs.entry(peer).or_default().extend(addrs.iter().cloned());
                 let condition = if always { PeerCondition::Always } else { PeerCondition::Disconnected };
                 match self.swarm.dial(DialOpts::peer_id(peer).condition(condition).addresses(addrs).build()) {
                     Ok(()) => self.dials.entry(peer).or_default().push(reply),
@@ -1514,6 +1543,8 @@ impl EventLoop {
         match event {
             SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, num_established, .. } => {
                 self.mesh_dialing.remove(&peer_id);
+                self.dial_addrs.remove(&peer_id);
+                self.dial_failures.remove(&peer_id);
                 for reply in self.dials.remove(&peer_id).unwrap_or_default() {
                     let _ = reply.send(Ok(()));
                 }
@@ -1560,6 +1591,13 @@ impl EventLoop {
                 }
                 if self.swarm.is_connected(&peer) {
                     return; // e.g. a losing hole-punch attempt; the peer is reachable
+                }
+                if let Some(addrs) = self.dial_addrs.remove(&peer) {
+                    let now = rt::Instant::now();
+                    self.dial_failures.retain(|_, f| f.until + DIAL_BACKOFF_MAX > now);
+                    let backoff = self.dial_failures.get(&peer).map_or(DIAL_BACKOFF, |f| (f.backoff * 2).min(DIAL_BACKOFF_MAX));
+                    let failure = DialFailure { addrs, error: error.to_string(), until: now + backoff, backoff };
+                    self.dial_failures.insert(peer, failure);
                 }
                 for reply in self.dials.remove(&peer).unwrap_or_default() {
                     let _ = reply.send(Err(Error::Dial(peer, error.to_string())));

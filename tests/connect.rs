@@ -156,6 +156,25 @@ async fn relays_keep_serving_an_address_whose_peers_retry_unreachable_ones() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_failed_dial_is_not_repeated_on_the_same_addresses_at_once() {
+    let (relay, _relay_events) = Node::start(config()).await.unwrap();
+    let relay_addr = tcp_addr(&relay.listen_addrs().await.unwrap());
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let ghost = Keypair::generate_ed25519().public().to_peer_id();
+    let via_relay = relay_addr.clone().with(libp2p::multiaddr::Protocol::P2pCircuit).with(libp2p::multiaddr::Protocol::P2p(ghost));
+
+    let first = timeout(T, a.dial(ghost, vec![via_relay.clone()])).await.expect("timed out").unwrap_err().to_string();
+    assert!(!first.contains("not retried"), "{first}");
+    // The same address again: the earlier failure, without dialling.
+    let again = timeout(T, a.dial(ghost, vec![via_relay.clone()])).await.expect("timed out").unwrap_err().to_string();
+    assert!(again.contains("not retried"), "{again}");
+    // A new address (say, from a fresh hint) is dialled.
+    let elsewhere: Multiaddr = format!("/ip4/127.0.0.1/tcp/9/p2p/{ghost}").parse().unwrap();
+    let fresh = timeout(T, a.dial(ghost, vec![via_relay, elsewhere])).await.expect("timed out").unwrap_err().to_string();
+    assert!(!fresh.contains("not retried"), "{fresh}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn split_channels_send_and_receive_concurrently() {
     let (a, _a_events) = Node::start(config()).await.unwrap();
     let (b, _b_events) = Node::start(config()).await.unwrap();
