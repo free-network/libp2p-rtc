@@ -10,6 +10,7 @@
 
 mod admin;
 mod auth;
+mod lag;
 mod session;
 mod report;
 mod settings;
@@ -61,6 +62,8 @@ pub struct App {
     pub tor_dir: PathBuf,
     /// Version 3's grants, cookie and pending approvals.
     pub auth: auth::Auth,
+    /// Lag probes' results (`/admin/probes`).
+    pub lag: Arc<lag::Lag>,
 }
 
 fn main() -> ExitCode {
@@ -261,6 +264,22 @@ async fn serve(
         tor: running,
         tor_dir,
         auth: auth::Auth::load(&state_dir, effective.token.clone())?,
+        lag: Arc::new(lag::Lag::load(&state_dir)),
+    });
+
+    let onion_only = effective.onion_only.unwrap_or(false);
+    let probing = (effective.probe.unwrap_or(true) && !onion_only).then(|| {
+        let collector = effective.collector.clone().unwrap_or_else(|| lag::DEFAULT_COLLECTOR.to_owned());
+        let every = effective.report_interval_secs.map(Duration::from_secs);
+        let reporting = match effective.report.unwrap_or(true) {
+            true if collector.ends_with(".onion") || collector.contains(':') => Some(lag::Reporting { tor: app.tor.clone(), collector, every }),
+            true => {
+                tracing::warn!(%collector, "lag reports need the collector's onion address; not sending any");
+                None
+            }
+            false => None,
+        };
+        lag::spawn(node.clone(), app.lag.clone(), effective.probe_interval_secs.map(Duration::from_secs), reporting)
     });
 
     // Node events go to every session; any of them may change our addresses, and so our hint.
@@ -314,6 +333,7 @@ async fn serve(
         .route("/admin", get(admin::show))
         .route("/admin/graph", get(admin::graph))
         .route("/admin/graph.svg", get(admin::graph_svg))
+        .route("/admin/probes", get(admin::probes))
         .route("/admin/config", patch(admin::change))
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(effective.ws_listen()).await.map_err(|e| format!("{}: {e}", effective.ws_listen()))?;
@@ -331,6 +351,9 @@ async fn serve(
 
     pump.abort();
     saver.abort();
+    if let Some(probing) = probing {
+        probing.abort();
+    }
     persist(&node, &state_dir);
     node.shutdown().await;
     Ok(())

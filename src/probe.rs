@@ -316,6 +316,63 @@ impl Report {
     }
 }
 
+/// The collector's answer to a report: a status byte, then `u8` the difficulty it requires now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Accepted = 0,
+    Malformed = 1,
+    /// The proof-of-work is below the difficulty the collector requires.
+    TooWeak = 2,
+    /// Older than the collector keeps, or from the future.
+    OutOfTime = 3,
+    Duplicate = 4,
+}
+
+impl Verdict {
+    fn from_byte(byte: u8) -> std::io::Result<Self> {
+        Ok(match byte {
+            0 => Self::Accepted,
+            1 => Self::Malformed,
+            2 => Self::TooWeak,
+            3 => Self::OutOfTime,
+            4 => Self::Duplicate,
+            _ => return Err(std::io::Error::other(format!("unknown verdict {byte}"))),
+        })
+    }
+}
+
+/// Sends a sealed report: `u32` length and the encoded report. Returns the collector's verdict
+/// and the difficulty it requires.
+pub async fn send_report<S: futures::AsyncRead + futures::AsyncWrite + Unpin>(stream: &mut S, report: &Report) -> std::io::Result<(Verdict, u8)> {
+    let bytes = report.encode();
+    stream.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
+    stream.write_all(&bytes).await?;
+    stream.flush().await?;
+    let mut answer = [0u8; 2];
+    stream.read_exact(&mut answer).await?;
+    Ok((Verdict::from_byte(answer[0])?, answer[1]))
+}
+
+/// The collector's side: reads one encoded report (at most [`Report::MAX_SIZE`]).
+pub async fn read_report<S: futures::AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Vec<u8>> {
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len).await?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > Report::MAX_SIZE {
+        return Err(std::io::Error::other("report too large"));
+    }
+    let mut bytes = vec![0u8; len];
+    stream.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+
+/// The collector's side: answers with `verdict` and the difficulty it requires.
+pub async fn answer_report<S: futures::AsyncWrite + Unpin>(stream: &mut S, verdict: Verdict, difficulty: u8) -> std::io::Result<()> {
+    stream.write_all(&[verdict as u8, difficulty]).await?;
+    stream.flush().await?;
+    stream.close().await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

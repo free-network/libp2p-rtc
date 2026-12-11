@@ -173,6 +173,7 @@ function render() {
   renderRelays(status);
   renderAddresses();
   renderApps(admin.grants || []);
+  renderLag();
   const fingerprint = JSON.stringify([admin.file, admin.cli]);
   if (fingerprint !== formFingerprint && !document.querySelector('.settings .changed')) {
     formFingerprint = fingerprint;
@@ -193,6 +194,7 @@ function buildSkeleton(app) {
     h('section', {}, h('h2', {}, 'Known relays'), h('div', { id: 'relays' })),
     h('section', {}, h('h2', {}, 'Addresses'), h('div', { id: 'addresses' })),
     h('section', {}, h('h2', {}, 'Apps'), h('div', { id: 'apps' })),
+    h('section', {}, h('h2', {}, 'Lag'), h('div', { id: 'lag' })),
     h('section', {}, h('h2', {}, 'Settings'), h('div', { id: 'settings' })));
   app.querySelector('.legend').textContent = 'Traffic: channel bytes sent ↑ / received ↓ since start. The node draws the graph: GET /admin/graph.svg.';
 }
@@ -279,6 +281,50 @@ function renderRelays(status) {
       h('td', {}, `${formatBytes(r.limits.max_circuit_bytes)}, ${Math.round(r.limits.max_circuit_duration.secs / 60)} min`),
       h('td', {}, formatBytes(r.limits.terms.free_allowance)),
       h('td', {}, credit(admin.balances[r.relay]) || '–'))))));
+}
+
+/** Lag probes (GET /admin/probes): the last day by path, and the latest probes. Fetched every 30 s. */
+let lagFetched = 0;
+async function renderLag() {
+  if (Date.now() - lagFetched < 30_000) return;
+  lagFetched = Date.now();
+  const el = document.getElementById('lag');
+  let probes;
+  try { probes = (await api('GET', '/admin/probes')).probes; } catch { return; }
+  const settings = admin.effective;
+  const reporting = settings.probe === false ? 'Probes are off.'
+    : settings.report === false ? 'Results stay on this node.'
+    : 'Each hour, the results go to the lag collector anonymously, over Tor: no peer ids, no addresses (PROTOCOL.md, "Lag reports").';
+  const note = h('p', { class: 'muted' }, `Every 15 minutes the node measures how it reaches two random peers. ${reporting}`);
+  const measured = probes.filter((r) => r.probe.error !== 'unsupported');
+  if (measured.length === 0) return el.replaceChildren(note, h('p', { class: 'empty' }, 'No probes yet: the first runs a few minutes after the node starts.'));
+  const median = (xs) => { xs = xs.filter((x) => x != null).sort((a, b) => a - b); return xs.length ? xs[Math.floor((xs.length - 1) / 2)] : null; };
+  const ms = (x) => x == null ? '–' : `${Math.round(x)} ms`;
+  const day = measured.filter((r) => r.at > Date.now() / 1000 - 86400);
+  const paths = ['direct', 'punched', 'relayed', 'tor', 'failed'];
+  const byPath = (path) => day.filter((r) => path === 'failed' ? r.probe.error : (!r.probe.error && r.probe.path === path));
+  const summary = h('table', {},
+    h('thead', {}, h('tr', {}, ['Last 24 h', 'Probes', 'Connect', 'RTT', 'RTT p90', 'Loss', 'Throughput'].map((t) => h('th', {}, t)))),
+    h('tbody', {}, paths.filter((p) => byPath(p).length).map((p) => {
+      const rs = byPath(p).map((r) => r.probe);
+      return h('tr', {},
+        h('td', {}, p), h('td', {}, String(rs.length)),
+        h('td', {}, ms(median(rs.map((r) => r.connect_ms)))),
+        h('td', {}, ms(median(rs.map((r) => r.rtt_median_ms)))),
+        h('td', {}, ms(median(rs.map((r) => r.rtt_p90_ms)))),
+        h('td', {}, p === 'failed' ? rs.map((r) => r.error).join(', ') : `${Math.round(100 * (median(rs.map((r) => r.loss)) || 0))} %`),
+        h('td', {}, p === 'failed' ? '' : `${median(rs.map((r) => r.throughput_kbps)) ?? '–'} kbit/s`));
+    })));
+  const latest = h('table', { style: 'margin-top:.75rem' },
+    h('thead', {}, h('tr', {}, ['When', 'Path', 'Via relay', 'Connect', 'RTT', 'Result'].map((t) => h('th', {}, t)))),
+    h('tbody', {}, measured.slice(-8).reverse().map((r) => h('tr', {},
+      h('td', {}, new Date(r.at * 1000).toLocaleString()),
+      h('td', {}, r.probe.path || '–'),
+      h('td', { class: 'mono' }, r.probe.relay ? nameOf(admin, r.probe.relay) : '–'),
+      h('td', {}, ms(r.probe.connect_ms)),
+      h('td', {}, ms(r.probe.rtt_median_ms)),
+      h('td', {}, r.probe.error ? h('span', { class: 'badge bad' }, r.probe.error) : h('span', { class: 'badge ok' }, 'ok'))))));
+  el.replaceChildren(note, summary, latest);
 }
 
 /** Apps allowed through protocol v3 (PROTOCOL.md, Version 3), each revocable. */

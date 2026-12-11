@@ -43,7 +43,9 @@ libp2p = { version = "0.57", features = ["tokio", "tcp", "quic", "dns", "websock
 nodetrust = { git = "https://github.com/mkg20001/rust-libp2p-nodetrust", rev = "7e513c9", default-features = false, features = ["client"], optional = true }
 anyhow = { version = "1", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
-tokio = { version = "1", features = ["rt-multi-thread", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "signal", "net"] }
+# Lag reports over plain TCP (tests): tokio streams as futures-io ones.
+tokio-util = { version = "0.7", features = ["compat"] }
 # Tor (Arti): always on, see DESIGN.md "Tor".
 arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "compression", "onion-service-client", "onion-service-service", "vanguards", "static-sqlite"] }
 safelog = { version = "0.10" }

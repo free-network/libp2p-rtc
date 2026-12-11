@@ -233,6 +233,40 @@ impl Tor {
         Ok((service, requests))
     }
 
+    /// A stream to `host` (a `….onion` name or a clearnet host) on `port`, through Tor.
+    pub async fn connect(&self, host: &str, port: u16) -> io::Result<DataStream> {
+        let client = self.client.as_ref().ok_or_else(|| io::Error::other("Tor is offline (OnionConfig::offline)"))?;
+        client.connect((host, port)).await.map_err(io::Error::other)
+    }
+
+    /// Serves plain streams on `port` of the onion service `nickname` (its key, so its address,
+    /// lives in the state dir): returns the service's `….onion` name and the incoming streams.
+    pub fn serve(&self, nickname: &str, port: u16) -> io::Result<(String, mpsc::Receiver<DataStream>)> {
+        let nickname = nickname.parse::<HsNickname>().map_err(io::Error::other)?;
+        let (service, requests) = self.service(&nickname)?;
+        let onion = service.onion_address().ok_or_else(|| io::Error::other("onion service has no address"))?;
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            let mut requests = requests.lock().await;
+            while let Some(request) = requests.next().await {
+                let ours = matches!(request.request(), IncomingStreamRequest::Begin(b) if b.port().get() == port);
+                if !ours {
+                    let _ = request.shutdown_circuit();
+                    continue;
+                }
+                match request.accept(Connected::new_empty()).await {
+                    Ok(stream) => {
+                        if tx.send(stream).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => tracing::debug!(error = %e, "accepting an onion stream failed"),
+                }
+            }
+        });
+        Ok((onion.display_unredacted().to_string(), rx))
+    }
+
     /// Stops the onion service named `nickname` (once no node listens on it any more).
     pub fn stop_service(&self, nickname: &str) {
         if let Ok(nickname) = nickname.parse::<HsNickname>() {

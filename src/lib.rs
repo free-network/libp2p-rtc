@@ -46,6 +46,9 @@ use metering::{Ledger, Receipt, Terms};
 mod tor;
 #[cfg(not(target_arch = "wasm32"))]
 pub use tor::{OnionConfig, Tor};
+/// A stream through Tor ([`Tor::connect`], [`Tor::serve`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub use arti_client::DataStream as TorStream;
 
 pub use libp2p::identity::Keypair;
 pub use libp2p::{Multiaddr, PeerId};

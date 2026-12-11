@@ -119,6 +119,30 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crash_reports: Option<bool>,
 
+    /// Every 15 minutes, probe two random peers: connect time, path, round trips (the "Lag"
+    /// view in the admin UI) [default: true; never in onion-only mode].
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe: Option<bool>,
+    /// Send the probes' results to the lag collector hourly, anonymously and over Tor: no peer
+    /// ids, no addresses, times by the hour (PROTOCOL.md, "Lag reports") [default: true].
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<bool>,
+    /// The lag collector's onion address (`….onion`) [default: the public collector]. A
+    /// `host:port` is reached without Tor, revealing our IP: for tests and private setups.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collector: Option<String>,
+    /// Tests: seconds between probe rounds [default: 900].
+    #[arg(long, hide = true)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe_interval_secs: Option<u64>,
+    /// Tests: send a report once its probes are this old, not only once their hour is over.
+    #[arg(long, hide = true)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_interval_secs: Option<u64>,
+
     /// Once publicly reachable, get a certificate for our IP's name from a nodetrust issuer and
     /// serve secure websockets with it, so browsers can dial us [default: true; never in
     /// onion-only mode].

@@ -4,6 +4,7 @@
 //!                        hint, sessions, open channels
 //!   GET   /admin/graph.svg  the connection graph, rendered by the node (`Node::graph`)
 //!   GET   /admin/graph   a page polling it (`?token=` for --admin-token)
+//!   GET   /admin/probes  the lag probes of the last week (lag.rs), oldest first
 //!   GET   /              the admin web UI (ui/index.html), built on these endpoints
 //!   PATCH /admin/config  JSON object of settings to change; `null` removes a key. Written to the
 //!                        config file, then the node restarts with it. Flags still win.
@@ -144,4 +145,12 @@ pub async fn change(
         "restarting": true,
     }))
     .into_response()
+}
+
+pub async fn probes(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
+    if let Err(denied) = authorize(&app, from, &headers) {
+        return denied;
+    }
+    let records: Vec<crate::lag::Record> = app.lag.records.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+    Json(json!({ "probes": records, "version": crate::lag::version() })).into_response()
 }
