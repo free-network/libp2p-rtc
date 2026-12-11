@@ -42,7 +42,7 @@ web-time = "1"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libp2p = { version = "0.57", features = ["tokio", "tcp", "quic", "dns", "websocket", "autonat", "dcutr", "mdns", "upnp"] }
 # Certificates for /tls/ws, so browsers can dial us (see the `nodetrust` feature).
-nodetrust = { git = "https://github.com/mkg20001/rust-libp2p-nodetrust", rev = "f19a9fe", default-features = false, features = ["client"], optional = true }
+nodetrust = { git = "https://github.com/mkg20001/rust-libp2p-nodetrust", rev = "7e513c9", default-features = false, features = ["client"], optional = true }
 anyhow = { version = "1", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "signal"] }

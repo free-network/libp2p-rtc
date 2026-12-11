@@ -20,7 +20,7 @@
       ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       # The nodetrust git dependency (Cargo.lock), fetched for both Rust builds.
-      nodetrustHash = "sha256-APjmtZGPLlr7sVERFaXWi0ORdI9BV8sSFnJo7XJQxmQ=";
+      nodetrustHash = "sha256-XgY5NMeykCscYiOz+R2E3IMwmfvVyaDE8gkk6E43hbk=";
     in
     {
       packages = forAll (
