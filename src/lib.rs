@@ -1116,10 +1116,11 @@ fn behaviour(
                     circuit_src_rate_limiters: Vec::new(),
                     ..Default::default()
                 }
-                .reservation_rate_per_peer(n(30), Duration::from_secs(10))
-                .reservation_rate_per_ip(n(300), Duration::from_secs(1))
-                .circuit_src_per_peer(n(60), Duration::from_secs(1))
-                .circuit_src_per_ip(n(600), Duration::from_millis(100));
+                // Per peer first: a peer it refuses doesn't use up its address's share.
+                .reservation_rate_per_peer(n(30), Duration::from_secs(2 * 60))
+                .reservation_rate_per_ip(n(120), Duration::from_secs(10))
+                .circuit_src_per_peer(n(30), Duration::from_secs(10))
+                .circuit_src_per_ip(n(300), Duration::from_secs(1));
                 config.reservation_rate_limiters.push(gate(l.terms.clone()));
                 config.circuit_src_rate_limiters.push(gate(l.terms.clone()));
                 relay::Behaviour::new(peer_id, config)
