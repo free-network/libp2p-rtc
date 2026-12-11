@@ -525,6 +525,11 @@ impl Session {
 
     /// v3 `hello`: authorized by a token or code, or answered with a challenge.
     async fn hello_v3(&mut self, id: Value, request: &Value, regular: Option<bool>, onion_only: bool) -> Result<(), ApiError> {
+        // Sandboxed frames and some redirects send `Origin: null`: every such page shares it, so a
+        // grant for it would let them all in.
+        if self.client.origin.as_deref() == Some("null") {
+            return Err(api_error("forbidden", "pages with an opaque origin (Origin: null, e.g. sandboxed frames) can't be told apart, so they can't be authorized"));
+        }
         let text = |name: &str| request.get(name).and_then(Value::as_str).map(str::to_owned);
         let auth = request.get("auth").cloned().unwrap_or(Value::Null);
         let auth_text = |name: &str| auth.get(name).and_then(Value::as_str).map(str::to_owned);

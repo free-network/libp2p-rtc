@@ -262,8 +262,12 @@ Grants live in `<state-dir>/grants.json` (tokens only as SHA-256 hashes). `GET /
 lists them (app, origin, scopes, created, last used); `DELETE /admin/grants/<id>` revokes one,
 which also closes its open sessions (`1008`). The admin UI shows them under *Apps*.
 
-Errors: `unauthorized` (not authorized yet), `forbidden` (outside the grant's scopes), and
-`bad_request` for a `returnTo` of another origin.
+Errors: `unauthorized` (not authorized yet), `forbidden` (outside the grant's scopes, or a
+`hello` from `Origin: null`), and `bad_request` for a `returnTo` of another origin.
+
+Pages with an opaque origin (sandboxed frames without `allow-same-origin`, some redirects) send
+`Origin: null`. They can't be told apart, so one grant would admit them all: their `hello` fails
+with `forbidden`, whatever credential it carries.
 
 `/v1` and `/v2` are unchanged: their `--allow-origin` list and `--token`.
 

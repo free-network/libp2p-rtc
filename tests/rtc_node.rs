@@ -410,6 +410,10 @@ async fn v3_asks_the_user_and_keeps_apps_to_their_scopes() {
     let closed = again.next(|m| matches!(m, Message::Close(_))).await;
     assert!(matches!(closed, Message::Close(Some(ref f)) if u16::from(f.code) == 1008), "{closed:?}");
 
+    // Opaque origins all look alike: refused, even with a token.
+    let mut opaque = v3_client(a.ws, Some("null")).await;
+    assert_eq!(opaque.try_request(v3_hello(json!({ "token": token }))).await["err"]["code"], "forbidden");
+
     // Denying closes the asking session.
     let mut denied = v3_client(a.ws, Some(APP_ORIGIN)).await;
     let challenge = denied.request(v3_hello(Value::Null)).await["challenge"].clone();
