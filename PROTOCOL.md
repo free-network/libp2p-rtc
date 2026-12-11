@@ -1,4 +1,4 @@
-# rtc-node protocol, v1
+# rtc-node protocol, v1 and v2
 
 `rtc-node` is a standalone libp2p-rtc node that applications drive over a WebSocket. Apps register
 libp2p protocols and open channels on them to peers named by their id. The node handles
@@ -35,7 +35,9 @@ There are two layers:
 
 ## Client protocol
 
-`ws://127.0.0.1:7700/v1`, subprotocol `libp2p-rtc.v1`.
+`ws://127.0.0.1:7700/v1`, subprotocol `libp2p-rtc.v1`, or `ws://127.0.0.1:7700/v2`, subprotocol
+`libp2p-rtc.v2`. Version 2 adds identities and Tor choices (see *Version 2*); everything else is
+the same in both.
 
 - **Text frames** carry control messages as JSON objects.
 - **Binary frames** carry data: `u32 big-endian channel id | payload`. In `messages` framing one
@@ -122,7 +124,7 @@ have to act on them.
 
 Request errors: `bad_request`, `bad_hint`, `not_found`, `dial_failed`, `open_failed`,
 `protocol_taken`, `not_registered`, `unknown_channel`, `unsupported_protocol`,
-`unsupported_kind`, `no_credit`, `shutdown`, `internal`.
+`unsupported_kind`, `no_credit`, `shutdown`, `internal`, and in version 2 `tor_policy`.
 
 `closed` errors: `reset`, `resume_timeout`, `protocol_error` (the peer broke the wire format),
 `io` (raw streams).
@@ -130,6 +132,54 @@ Request errors: `bad_request`, `bad_hint`, `not_found`, `dial_failed`, `open_fai
 The session ends with a WebSocket close frame on protocol violations (`1008`: a request before
 `hello`, data without credit, malformed frames), and when the node stops (`1001`) or restarts
 after a config change (`1012`).
+
+### Version 2
+
+Every node runs Tor (Arti): it hosts an onion service and reaches onion addresses. A v2 session
+picks the identities it uses in `hello`:
+
+```jsonc
+→ {"id":1,"op":"hello","version":2,"regular":{"tor":true},"onionOnly":true}
+← {"id":1,"ok":{"regular":{"peerId":"12D3…A","hint":"rtc1.…"},
+                "onion":{"peerId":"12D3…B","hint":"rtc1.…"},
+                "limits":{"maxMessage":16777216,"window":16}}}
+```
+
+- **`regular`**: the node's own identity. `{"tor": true}` (the default) uses Tor as the last
+  resort and publishes the onion address in the hint. `{"tor": false}` leaves onion addresses
+  out of the hint and keeps the session's channels off Tor, both ways: channels peers open over
+  Tor on its protocols are refused. `false`: no regular identity.
+- **`onionOnly`** (default `false`): the session also gets its own Tor-only node, with a peer id
+  and onion address made for it and forgotten when the session ends. Nothing on it reveals the
+  machine's IP: no clearnet transports, DNS, relays or hole punching. Its hint has only the
+  onion address, which is reachable once Tor has published the service (up to a few minutes).
+- A session needs at least one of the two. A key that's absent or `null` in the reply means
+  the session doesn't have that identity.
+
+Changes to the requests:
+
+| op | v2 |
+|---|---|
+| `get_node_hint` | `regular` and `onion`, as in the `hello` reply |
+| `register` | registers the protocol on every identity the session has |
+| `open` | also `as?` (`"regular"` or `"onion"`) and `tor?` (`"auto"`, `"never"`, `"only"`) |
+| `status`, `graph` | also `as?`: of that identity; the regular one by default |
+
+- **Which identity opens a channel:** `as` if given. Otherwise a hint with only onion addresses
+  goes to the onion identity (if the session has one), anything else to the regular one.
+- **`tor` on `open`** (regular identity): `"never"` keeps the channel off Tor, `"only"` puts it on
+  Tor even next to a clearnet connection, `"auto"` is the session's default. A channel keeps its
+  choice when it resumes. On the regular identity, `"only"` routes through Tor but doesn't hide
+  the node's IP from the peer (identify and the hint carry its clearnet addresses): that's what
+  the onion identity is for.
+- **`tor_policy`** errors: asking for what the session's identities don't have, e.g. `"only"`
+  with `regular: {tor: false}`, `"never"` on the onion identity, or `as` naming an identity the
+  session didn't ask for.
+
+Changes to the events: `incoming` carries `"as"`, the identity the channel came to.
+`{"ev":"hint","as":"regular","hint":…}` is the regular identity's new hint (without onion
+addresses if the session asked so). `node` events are the regular identity's, and onion-only
+sessions don't get them.
 
 ## Channel wire format
 

@@ -218,6 +218,13 @@ Browsers (wasm) have no Tor.
   wait for it. `OnionConfig::tor` shares one running client (`Tor`): Arti locks its state dir, so
   a node restarted in the same process (rtc-node after a config change) reuses it.
   `OnionConfig::offline` is for tests and sandboxes: no Tor network, no onion service.
+- **Policy per channel:** `TorPolicy` (`Auto`, `Never`, `Only`) on `connect_with`,
+  `open_channel_with`, `accept_with`. Channels open on a connection the policy allows, thanks
+  to a vendored `libp2p-stream` that opens a stream on a chosen connection and reports the
+  connection of inbound streams (upstream picks one at random). `Only` next to a clearnet
+  connection dials a second, Tor, connection. The policy is about the path; anonymity takes
+  onion-only mode. rtc-node's protocol v2 exposes it per session and per channel, and gives a
+  session an onion-only node of its own (ephemeral peer id and onion address) on request.
 - **Order:** last resort: `Node::dial` tries onion addresses only after every clearnet address
   (direct and circuit) failed. It needs no relay quota, and it
   works when both peers are behind symmetric NAT and no relay is reachable.

@@ -1,3 +1,4 @@
+#![allow(unreachable_code)] // upstream code; newer rustc warns about its `unreachable(never)` calls
 #![doc = include_str!("../README.md")]
 
 mod behaviour;
