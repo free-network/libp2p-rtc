@@ -1,4 +1,4 @@
-# rtc-node protocol, v1 and v2
+# rtc-node protocol, v1 to v3
 
 `rtc-node` is a standalone libp2p-rtc node that applications drive over a WebSocket. Apps register
 libp2p protocols and open channels on them to peers named by their id. The node handles
@@ -35,9 +35,9 @@ There are two layers:
 
 ## Client protocol
 
-`ws://127.0.0.1:7700/v1`, subprotocol `libp2p-rtc.v1`, or `ws://127.0.0.1:7700/v2`, subprotocol
-`libp2p-rtc.v2`. Version 2 adds identities and Tor choices (see *Version 2*); everything else is
-the same in both.
+`ws://127.0.0.1:7700/v1`, subprotocol `libp2p-rtc.v1`; `/v2` with `libp2p-rtc.v2`; `/v3` with
+`libp2p-rtc.v3`. Version 2 adds identities and Tor choices (see *Version 2*), version 3 adds
+permissions on top (see *Version 3*); everything else is the same in all three.
 
 - **Text frames** carry control messages as JSON objects.
 - **Binary frames** carry data: `u32 big-endian channel id | payload`. In `messages` framing one
@@ -50,10 +50,8 @@ the same in both.
 - `--allow-origin O` (repeatable): browser `Origin`s allowed to connect. A request that carries
   an `Origin` header not on this list is refused, so a web page can't drive the node through
   `ws://localhost`. Native clients send no `Origin` header.
-- `/v2` also accepts pages served from this machine's loopback: `http(s)://localhost`,
-  `127.0.0.1` and `[::1]`, on any port, so local apps don't each need `--allow-origin`. Any
-  program on the machine can serve such a page, so set `--token` where that matters. `/v1` and
-  the admin API keep to the list.
+- `/v3` doesn't use this list or `--token` to let clients in: it asks the user instead (see
+  *Version 3*).
 
 ### Requests
 
@@ -184,6 +182,90 @@ Changes to the events: `incoming` carries `"as"`, the identity the channel came 
 `{"ev":"hint","as":"regular","hint":…}` is the regular identity's new hint (without onion
 addresses if the session asked so). `node` events are the regular identity's, and onion-only
 sessions don't get them.
+
+### Version 3
+
+Version 3 is version 2 with permissions: the node decides what each app may do, instead of the
+`--allow-origin` list and `--token` deciding who may connect at all. Any page or program may open
+`/v3`; until it's authorized, its session can only authenticate. The node sees the page's
+`Origin` (native programs send none) and shows it when asking the user.
+
+#### `hello`
+
+```jsonc
+→ {"id":1,"op":"hello","version":3,
+   "regular":{"tor":false},"onionOnly":false,           // identities, as in version 2
+   "app":"Spore",                                        // shown when asking the user
+   "scopes":{"protocols":["/spore/"],"status":true},     // what the app asks for
+   "auth":{"token":"…"}}                                 // or {"code":"…"}, {"fsNonce":"…"}, or none
+```
+
+- **`scopes.protocols`**: protocol prefixes the app may `register` and `open`, e.g. `"/spore/"`.
+  **`scopes.status`**: whether it may use `status` and `graph` and gets `node` events (they show
+  who the node talks to). Anything else fails with `forbidden`.
+- **`auth.token`**: a grant's token from an earlier approval, or the node's `--token`, which grants
+  everything (for apps that start their own node). A grant's token only counts with the same
+  `Origin` it was approved for (none, for native programs). `?token=` on the URL is the same as
+  `auth.token`.
+- **`auth.code`**: a code from the redirect flow, exchanged for the grant's token (below).
+
+Authorized, the reply is version 2's plus the grant: `{"regular":…,"onion":…,"limits":…,
+"grant":{"scopes":…,"origin":…},"token":"…"}`; `token` only when it's new (code exchange). If the
+app's credential is missing, unknown, revoked or for another origin, the reply is a challenge,
+with `rejected` saying why when a credential was given:
+
+```jsonc
+← {"id":1,"ok":{"challenge":{"ui":"http://127.0.0.1:7700/approve/5f1c…",
+                             "fs":{"path":"/home/me/.local/share/rtc-node/auth-cookie",
+                                   "nonce":"…","proof":"…"}},
+                "rejected":"unknown token"}}
+```
+
+The session then stays open, waiting. Every request but `auth` fails with `unauthorized`.
+
+#### Challenge: `fs` (native programs)
+
+Proves the program can read a file only the node's user can: `<state-dir>/auth-cookie`, 32 random
+bytes, mode 0600. Offered only to sessions without an `Origin`, and only when `hello` sent
+`auth.fsNonce` (32 random bytes, hex). The cookie never crosses the WebSocket, and the node proves
+itself first, as Tor's SAFECOOKIE does:
+
+- node `proof` = HMAC-SHA256(cookie, `"libp2p-rtc node"` ‖ nodeNonce ‖ clientNonce)
+- the client checks it, then sends `{"op":"auth","fs":{"proof": HMAC-SHA256(cookie,
+  "libp2p-rtc client" ‖ nodeNonce ‖ clientNonce)}}` (nonces as raw bytes, proofs as hex)
+- the reply is the authorized `hello` reply. Reading the cookie means running as the node's
+  user, so the session gets every scope; no grant is stored.
+
+#### Challenge: `ui` (asking the user)
+
+`ui` is a page on the node (loopback only, never in a frame) that shows the app's name, its origin
+(or "a program on this machine") and the scopes, with Approve and Deny. Approving stores a grant:
+a token for that origin and those scopes. A pending request is used once and expires after
+10 minutes. Two ways to get there:
+
+- **Popup** (the session waits): the app opens the `ui` URL in a new window. When the user
+  decides, the session gets `{"ev":"auth","granted":true,"token":"…","hello":{…}}` (`hello`: the
+  authorized reply), or `{"ev":"auth","granted":false}`, after which the node closes it (`1008`).
+  The page then says it can be closed.
+- **Redirect** (the app's page goes away): `hello` also carries `"returnTo"`, a URL of the app's
+  own origin (scheme, host and port must match `Origin`; anything else is refused), and
+  `"state"`, a random value the app keeps. The app navigates to `ui`; after the decision the
+  node sends the browser to `returnTo#rtc-code=<code>&state=<state>`, or
+  `returnTo#rtc-denied&state=<state>`. The app checks `state`, removes the fragment
+  (`history.replaceState`), and sends `hello` with `auth.code`. The code is good once, for five
+  minutes, and only from the same origin; the reply carries the token for later sessions. The
+  fragment keeps the code out of server logs and `Referer`, and the token never appears in a URL.
+
+#### Grants
+
+Grants live in `<state-dir>/grants.json` (tokens only as SHA-256 hashes). `GET /admin/grants`
+lists them (app, origin, scopes, created, last used); `DELETE /admin/grants/<id>` revokes one,
+which also closes its open sessions (`1008`). The admin UI shows them under *Apps*.
+
+Errors: `unauthorized` (not authorized yet), `forbidden` (outside the grant's scopes), and
+`bad_request` for a `returnTo` of another origin.
+
+`/v1` and `/v2` are unchanged: their `--allow-origin` list and `--token`.
 
 ## Channel wire format
 

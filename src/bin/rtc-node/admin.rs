@@ -7,6 +7,7 @@
 //!   GET   /              the admin web UI (ui/index.html), built on these endpoints
 //!   PATCH /admin/config  JSON object of settings to change; `null` removes a key. Written to the
 //!                        config file, then the node restarts with it. Flags still win.
+//!   GET/DELETE /admin/grants…  apps allowed through protocol v3 (auth.rs)
 //!
 //! With `--admin-token`, requests need `Authorization: Bearer <admin-token>`; without, they must
 //! come from loopback.
@@ -25,7 +26,7 @@ use serde_json::{json, Map, Value};
 use crate::settings::{self, from_object, load_file, merge, overridden, to_object, write_atomically};
 use crate::{bearer, origin_allowed, same_secret, App};
 
-fn authorize(app: &App, from: SocketAddr, headers: &HeaderMap) -> Result<(), Response> {
+pub fn authorize(app: &App, from: SocketAddr, headers: &HeaderMap) -> Result<(), Response> {
     if !origin_allowed(app, headers) {
         return Err((StatusCode::FORBIDDEN, "origin not allowed").into_response());
     }
@@ -73,6 +74,7 @@ pub async fn show(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<So
         "addrs": app.node.addresses().await.map(|a| a.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap_or_default(),
         "hint": *app.hint.borrow(),
         "sessions": app.sessions.load(Ordering::Relaxed),
+        "grants": app.auth.list(),
         "channels": crate::session::OPEN_CHANNELS.load(Ordering::Relaxed),
     }))
     .into_response()

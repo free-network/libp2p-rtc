@@ -172,6 +172,7 @@ function render() {
   renderPeers(status);
   renderRelays(status);
   renderAddresses();
+  renderApps(admin.grants || []);
   const fingerprint = JSON.stringify([admin.file, admin.cli]);
   if (fingerprint !== formFingerprint && !document.querySelector('.settings .changed')) {
     formFingerprint = fingerprint;
@@ -191,6 +192,7 @@ function buildSkeleton(app) {
     h('section', {}, h('h2', {}, 'Peers'), h('div', { id: 'peers' })),
     h('section', {}, h('h2', {}, 'Known relays'), h('div', { id: 'relays' })),
     h('section', {}, h('h2', {}, 'Addresses'), h('div', { id: 'addresses' })),
+    h('section', {}, h('h2', {}, 'Apps'), h('div', { id: 'apps' })),
     h('section', {}, h('h2', {}, 'Settings'), h('div', { id: 'settings' })));
   app.querySelector('.legend').textContent = 'Traffic: channel bytes sent ↑ / received ↓ since start. The node draws the graph: GET /admin/graph.svg.';
 }
@@ -277,6 +279,33 @@ function renderRelays(status) {
       h('td', {}, `${formatBytes(r.limits.max_circuit_bytes)}, ${Math.round(r.limits.max_circuit_duration.secs / 60)} min`),
       h('td', {}, formatBytes(r.limits.terms.free_allowance)),
       h('td', {}, credit(admin.balances[r.relay]) || '–'))))));
+}
+
+/** Apps allowed through protocol v3 (PROTOCOL.md, Version 3), each revocable. */
+function renderApps(grants) {
+  const el = document.getElementById('apps');
+  if (grants.length === 0) return el.replaceChildren(h('p', { class: 'empty' }, 'No app has been allowed yet (protocol v3).'));
+  const when = (secs) => new Date(secs * 1000).toLocaleString();
+  el.replaceChildren(h('table', {},
+    h('thead', {}, h('tr', {}, ['App', 'From', 'May use', 'Allowed', 'Last used', ''].map((t) => h('th', {}, t)))),
+    h('tbody', {}, grants.map((g) => h('tr', {},
+      h('td', {}, g.app),
+      h('td', { class: 'mono' }, g.origin || 'a program on this machine'),
+      h('td', { class: 'mono' }, [...g.scopes.protocols, ...(g.scopes.status ? ['status'] : [])].join(', ') || '–'),
+      h('td', {}, when(g.created)),
+      h('td', {}, when(g.lastUsed)),
+      h('td', {}, h('button', { onclick: () => revoke(g) }, 'Revoke')))))));
+}
+
+async function revoke(grant) {
+  if (!confirm(`Revoke ${grant.app}? Its open sessions close, and it has to ask again.`)) return;
+  try {
+    await api('DELETE', `/admin/grants/${grant.id}`);
+    banner('info', `Revoked ${grant.app}.`);
+    refresh();
+  } catch (e) {
+    banner('error', `Not revoked: ${e.message}`);
+  }
 }
 
 // ---------------------------------------------------------------- settings

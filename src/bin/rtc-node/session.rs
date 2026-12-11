@@ -131,6 +131,8 @@ enum Ctl {
     Opened { id: Value, protocol: String, purpose: Option<String>, ident: As, opened: Result<Opened, ApiError> },
     Incoming { protocol: String, purpose: Option<String>, ident: As, opened: Opened },
     Credit { ch: u32, n: usize },
+    /// The user's answer to this session's `ui` challenge (v3).
+    Decision(crate::auth::Decision),
     /// A message channel finished.
     Gone { ch: u32, error: Option<ApiError> },
     RawRead { ch: u32, error: Option<ApiError> },
@@ -173,10 +175,33 @@ impl Drop for OpenChannel {
     }
 }
 
+/// Who connected, as the WebSocket request said.
+pub struct Client {
+    /// The page's `Origin`; `None` for native programs.
+    pub origin: Option<String>,
+    /// `?token=`, which v3 treats like `auth.token`.
+    pub query_token: Option<String>,
+    /// The `Host` the client reached us at, for links back to the node (the approval page).
+    pub host: String,
+}
+
+/// A v3 session between its challenge and its authorization: the identities it asked for.
+struct Waiting {
+    regular: Option<bool>,
+    onion_only: bool,
+    fs: Option<crate::auth::FsChallenge>,
+}
+
 struct Session {
     app: Arc<App>,
-    /// Protocol version: 1 or 2.
+    /// Protocol version: 1, 2 or 3.
     version: u8,
+    client: Client,
+    /// v3: what the session may do, once authorized.
+    authorized: Option<crate::auth::Authorized>,
+    waiting: Option<Waiting>,
+    /// Set when the session must end (e.g. the user denied it).
+    closing: Option<(u16, String)>,
     /// Set by `hello`: v1 always has the regular identity and no onion one.
     regular: Option<Regular>,
     onion: Option<Onion>,
@@ -189,7 +214,7 @@ struct Session {
     hello: bool,
 }
 
-pub async fn run(socket: WebSocket, app: Arc<App>, version: u8) {
+pub async fn run(socket: WebSocket, app: Arc<App>, version: u8, client: Client) {
     let (mut sink, mut stream) = socket.split();
     let (out, mut out_rx) = mpsc::channel::<Message>(OUT_QUEUE);
     let writer = tokio::spawn(async move {
@@ -203,9 +228,14 @@ pub async fn run(socket: WebSocket, app: Arc<App>, version: u8) {
     let (ctl, mut ctl_rx) = mpsc::unbounded_channel();
     let mut stop = app.stop.clone();
     let mut hint = app.hint.clone();
+    let mut revoked = app.auth.revoked.subscribe();
     let mut session = Session {
         app,
         version,
+        client,
+        authorized: None,
+        waiting: None,
+        closing: None,
         regular: None,
         onion: None,
         out,
@@ -236,8 +266,8 @@ pub async fn run(socket: WebSocket, app: Arc<App>, version: u8) {
                 Ok(())
             }
             event = event => match event {
-                // Node events are about the node's own identity.
-                Ok(json) if session.regular.is_some() => {
+                // Node events are about the node's own identity; v3 apps need the status scope.
+                Ok(json) if session.regular.is_some() && session.may_see_status() => {
                     session.send_text(json.to_string()).await;
                     Ok(())
                 }
@@ -253,7 +283,16 @@ pub async fn run(socket: WebSocket, app: Arc<App>, version: u8) {
                 session.hint_changed().await;
                 Ok(())
             }
+            Ok(grant) = revoked.recv() => {
+                if session.authorized.as_ref().is_some_and(|a| a.grant.as_deref() == Some(grant.as_str())) {
+                    break Some((1008, "grant revoked".into()));
+                }
+                Ok(())
+            }
         };
+        if let Some(closing) = session.closing.take() {
+            break Some(closing);
+        }
         if events.is_none() && session.hello {
             events = Some(session.app.events.subscribe());
         }
@@ -311,6 +350,9 @@ impl Session {
             Some("raw") => true,
             Some(other) => return Err(api_error("bad_request", format!("unknown framing {other}"))),
         };
+        if self.version >= 3 && self.authorized.is_none() && op != "hello" && op != "auth" {
+            return Err(api_error("unauthorized", "authenticate first (PROTOCOL.md, Version 3)"));
+        }
         let node = self.app.node.clone();
         let ctl = self.ctl.clone();
         match op {
@@ -330,35 +372,29 @@ impl Session {
                     self.reply(id, ok).await;
                     return Ok(());
                 }
-                let regular = match request.get("regular") {
-                    None | Some(Value::Null) | Some(Value::Bool(true)) => Some(true),
-                    Some(Value::Bool(false)) => None,
-                    Some(Value::Object(o)) => match o.get("tor") {
-                        None | Some(Value::Null) => Some(true),
-                        Some(Value::Bool(tor)) => Some(*tor),
-                        Some(_) => return Err(api_error("bad_request", "regular.tor must be a boolean")),
-                    },
-                    Some(_) => return Err(api_error("bad_request", "regular must be false or {tor}")),
-                };
-                let onion_only = match request.get("onionOnly") {
-                    None | Some(Value::Null) => false,
-                    Some(Value::Bool(b)) => *b,
-                    Some(_) => return Err(api_error("bad_request", "onionOnly must be a boolean")),
-                };
-                if regular.is_none() && !onion_only {
-                    return Err(api_error("bad_request", "a session needs the regular identity, onionOnly, or both"));
+                let (regular, onion_only) = Self::identities_asked(request)?;
+                if self.version >= 3 {
+                    return self.hello_v3(id, request, regular, onion_only).await;
                 }
-                self.regular = regular.map(|tor| Regular { node: node.clone(), policy: if tor { TorPolicy::Auto } else { TorPolicy::Never } });
-                if onion_only {
-                    self.onion = Some(Onion::start(&self.app).await?);
+                let ok = self.open_identities(regular, onion_only).await?;
+                self.reply(id, ok).await;
+            }
+            "auth" => {
+                let Some(fs) = self.waiting.as_ref().and_then(|w| w.fs.as_ref()) else {
+                    return Err(api_error("bad_request", "no fs challenge is waiting for an answer"));
+                };
+                let proof = request.get("fs").and_then(|f| f.get("proof")).and_then(Value::as_str).unwrap_or_default();
+                if !fs.verify(proof) {
+                    return Err(api_error("unauthorized", "wrong fs proof"));
                 }
-                self.hello = true;
-                let mut ok = self.identities().await?;
-                ok["limits"] = limits;
+                let waiting = self.waiting.take().expect("checked above");
+                let authorized = crate::auth::Authorized { grant: None, scopes: crate::auth::Scopes::all(), origin: None };
+                let ok = self.authorize(authorized, waiting.regular, waiting.onion_only).await?;
                 self.reply(id, ok).await;
             }
             "register" => {
                 let protocol = str_field("protocol")?.to_owned();
+                self.may_use(&protocol)?;
                 let purpose = request.get("purpose").and_then(Value::as_str).map(str::to_owned);
                 if self.protocols.contains_key(&protocol) {
                     return Err(api_error("protocol_taken", format!("{protocol} is already registered")));
@@ -393,6 +429,7 @@ impl Session {
             }
             "open" => {
                 let (peer, protocol) = (peer_field()?, str_field("protocol")?.to_owned());
+                self.may_use(&protocol)?;
                 let purpose = request.get("purpose").and_then(Value::as_str).map(str::to_owned);
                 match request.get("kind").and_then(Value::as_str) {
                     None | Some("stream") => {}
@@ -418,6 +455,7 @@ impl Session {
                 self.reply(id, json!({})).await;
             }
             "graph" => {
+                self.may_see_status_or_err()?;
                 let node = self.node_as(request)?;
                 tokio::spawn(async move {
                     let result = node.graph().await.map(|svg| json!({ "svg": svg })).map_err(Into::into);
@@ -425,6 +463,7 @@ impl Session {
                 });
             }
             "status" => {
+                self.may_see_status_or_err()?;
                 let node = self.node_as(request)?;
                 tokio::spawn(async move {
                     let result = match node.status().await {
@@ -437,6 +476,156 @@ impl Session {
             other => return Err(api_error("bad_request", format!("unknown op {other:?}"))),
         }
         Ok(())
+    }
+
+    /// `regular` and `onionOnly` from a v2/v3 `hello`.
+    fn identities_asked(request: &Value) -> Result<(Option<bool>, bool), ApiError> {
+        let regular = match request.get("regular") {
+            None | Some(Value::Null) | Some(Value::Bool(true)) => Some(true),
+            Some(Value::Bool(false)) => None,
+            Some(Value::Object(o)) => match o.get("tor") {
+                None | Some(Value::Null) => Some(true),
+                Some(Value::Bool(tor)) => Some(*tor),
+                Some(_) => return Err(api_error("bad_request", "regular.tor must be a boolean")),
+            },
+            Some(_) => return Err(api_error("bad_request", "regular must be false or {tor}")),
+        };
+        let onion_only = match request.get("onionOnly") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(api_error("bad_request", "onionOnly must be a boolean")),
+        };
+        if regular.is_none() && !onion_only {
+            return Err(api_error("bad_request", "a session needs the regular identity, onionOnly, or both"));
+        }
+        Ok((regular, onion_only))
+    }
+
+    /// Sets up the identities a v2/v3 session asked for; the `hello` reply.
+    async fn open_identities(&mut self, regular: Option<bool>, onion_only: bool) -> Result<Value, ApiError> {
+        let node = self.app.node.clone();
+        self.regular = regular.map(|tor| Regular { node, policy: if tor { TorPolicy::Auto } else { TorPolicy::Never } });
+        if onion_only {
+            self.onion = Some(Onion::start(&self.app).await?);
+        }
+        self.hello = true;
+        let mut ok = self.identities().await?;
+        ok["limits"] = json!({ "maxMessage": MAX_MESSAGE, "window": WINDOW });
+        Ok(ok)
+    }
+
+    /// v3: the session may now do what `authorized` allows; the authorized `hello` reply.
+    async fn authorize(&mut self, authorized: crate::auth::Authorized, regular: Option<bool>, onion_only: bool) -> Result<Value, ApiError> {
+        let grant = json!({ "scopes": authorized.scopes, "origin": authorized.origin });
+        self.authorized = Some(authorized);
+        let mut ok = self.open_identities(regular, onion_only).await?;
+        ok["grant"] = grant;
+        Ok(ok)
+    }
+
+    /// v3 `hello`: authorized by a token or code, or answered with a challenge.
+    async fn hello_v3(&mut self, id: Value, request: &Value, regular: Option<bool>, onion_only: bool) -> Result<(), ApiError> {
+        let text = |name: &str| request.get(name).and_then(Value::as_str).map(str::to_owned);
+        let auth = request.get("auth").cloned().unwrap_or(Value::Null);
+        let auth_text = |name: &str| auth.get(name).and_then(Value::as_str).map(str::to_owned);
+        let app_name: String = text("app").unwrap_or_else(|| "An app".into()).chars().take(60).collect();
+        let scopes = match request.get("scopes") {
+            None | Some(Value::Null) => crate::auth::Scopes { protocols: vec![], status: false },
+            Some(v) => serde_json::from_value::<crate::auth::Scopes>(v.clone()).map_err(|e| api_error("bad_request", format!("scopes: {e}")))?,
+        };
+        if scopes.protocols.iter().any(|p| !p.starts_with('/')) {
+            return Err(api_error("bad_request", "protocol prefixes start with /"));
+        }
+        let origin = self.client.origin.clone();
+        let return_to = match (text("returnTo"), text("state")) {
+            (None, _) => None,
+            (Some(_), None) => return Err(api_error("bad_request", "returnTo needs state")),
+            (Some(to), Some(state)) => {
+                if origin.is_none() || crate::auth::origin_of(&to) != origin.as_deref() {
+                    return Err(api_error("bad_request", "returnTo must be on the page's own origin"));
+                }
+                Some((to, state))
+            }
+        };
+
+        let mut rejected = None;
+        let credential = if let Some(code) = auth_text("code") {
+            self.app.auth.exchange_code(&code, origin.as_deref()).map(|(a, token)| (a, Some(token))).map_err(|e| rejected = Some(e)).ok()
+        } else if let Some(token) = auth_text("token").or_else(|| self.client.query_token.clone()) {
+            self.app.auth.check_token(&token, origin.as_deref()).map(|a| (a, None)).map_err(|e| rejected = Some(e)).ok()
+        } else {
+            None
+        };
+        if let Some((authorized, new_token)) = credential {
+            let mut ok = self.authorize(authorized, regular, onion_only).await?;
+            if let Some(token) = new_token {
+                ok["token"] = token.into();
+            }
+            self.reply(id, ok).await;
+            return Ok(());
+        }
+
+        // A challenge: the session waits, able only to answer it.
+        self.hello = true;
+        let (decision_tx, mut decisions) = mpsc::unbounded_channel();
+        let ctl = self.ctl.clone();
+        tokio::spawn(async move {
+            while let Some(decision) = decisions.recv().await {
+                let _ = ctl.send(Ctl::Decision(decision));
+            }
+        });
+        let request_id = self.app.auth.request(app_name, origin.clone(), scopes, return_to, decision_tx);
+        let mut challenge = json!({ "ui": format!("http://{}/approve/{request_id}", self.client.host) });
+        let mut fs = None;
+        if let (None, Some(nonce)) = (&origin, auth_text("fsNonce")) {
+            let started = self.app.auth.fs_challenge(&nonce).ok_or_else(|| api_error("bad_request", "fsNonce must be 32 bytes, hex"))?;
+            challenge["fs"] = json!({ "path": self.app.auth.cookie_path, "nonce": started.node_nonce, "proof": started.node_proof });
+            fs = Some(started);
+        }
+        self.waiting = Some(Waiting { regular, onion_only, fs });
+        let mut ok = json!({ "challenge": challenge });
+        if let Some(why) = rejected {
+            ok["rejected"] = why.into();
+        }
+        self.reply(id, ok).await;
+        Ok(())
+    }
+
+    /// v3: the user answered the `ui` challenge.
+    async fn decided(&mut self, decision: crate::auth::Decision) {
+        let Some(waiting) = self.waiting.take() else { return };
+        match decision {
+            crate::auth::Decision::Granted { token, authorized } => match self.authorize(authorized, waiting.regular, waiting.onion_only).await {
+                Ok(hello) => self.send_json(json!({ "ev": "auth", "granted": true, "token": token, "hello": hello })).await,
+                Err(e) => {
+                    self.send_json(json!({ "ev": "auth", "granted": false, "error": e })).await;
+                    self.closing = Some((1011, "setting up the session failed".into()));
+                }
+            },
+            crate::auth::Decision::Denied => {
+                self.send_json(json!({ "ev": "auth", "granted": false })).await;
+                self.closing = Some((1008, "denied".into()));
+            }
+        }
+    }
+
+    /// v3: whether the grant covers `protocol`.
+    fn may_use(&self, protocol: &str) -> Result<(), ApiError> {
+        match &self.authorized {
+            Some(a) if self.version >= 3 && !a.scopes.allow_protocol(protocol) => {
+                Err(api_error("forbidden", format!("this app may not use {protocol}")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// `status`, `graph` and `node` events: always before v3, with the status scope from it.
+    fn may_see_status(&self) -> bool {
+        self.version < 3 || self.authorized.as_ref().is_some_and(|a| a.scopes.status)
+    }
+
+    fn may_see_status_or_err(&self) -> Result<(), ApiError> {
+        if self.may_see_status() { Ok(()) } else { Err(api_error("forbidden", "this app may not see the node's status")) }
     }
 
     /// The identities this session has, with what they accept channels under.
@@ -570,6 +759,7 @@ impl Session {
                 }
             }
             Ctl::Gone { ch, error } => self.finish(ch, error).await,
+            Ctl::Decision(decision) => self.decided(decision).await,
             Ctl::RawRead { ch, error } => self.raw_done(ch, true, error).await,
             Ctl::RawWritten { ch, error } => self.raw_done(ch, false, error).await,
         }

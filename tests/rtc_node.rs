@@ -313,18 +313,148 @@ async fn v2_sessions_choose_identities_and_tor() {
     assert_eq!(reply["err"]["code"], "tor_policy");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn v2_accepts_pages_served_from_loopback() {
+/// A WebSocket to `path` with an `Origin` header (`None`: a native program, which sends none).
+async fn ws_with_origin(addr: SocketAddr, path: &str, origin: Option<&str>) -> Result<Ws, tokio_tungstenite::tungstenite::Error> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    let a = NodeProc::start("origins");
-    Client::new(a.ws, "/v2").await; // up
-    let with_origin = |path: &str, origin: &str| {
-        let mut request = format!("ws://{}{path}", a.ws).into_client_request().unwrap();
+    let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
+    if let Some(origin) = origin {
         request.headers_mut().insert("origin", origin.parse().unwrap());
-        tokio_tungstenite::connect_async(request)
+    }
+    tokio_tungstenite::connect_async(request).await.map(|(ws, _)| ws)
+}
+
+async fn v3_client(addr: SocketAddr, origin: Option<&str>) -> Client {
+    Client { ws: ws_with_origin(addr, "/v3", origin).await.unwrap(), seen: VecDeque::new(), next_id: 1 }
+}
+
+/// An HTTP request as the browser on this machine sends it; returns status, headers and body.
+async fn browser(addr: SocketAddr, method: &str, path: &str, form: Option<&str>) -> (u16, String, String) {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let body = form.unwrap_or_default();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    timeout(T, stream.read_to_string(&mut response)).await.unwrap().unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+    (head[9..12].parse().unwrap(), head.to_owned(), body.to_owned())
+}
+
+/// Opens a `ui` challenge's page and clicks `decision`; returns the response.
+async fn decide(addr: SocketAddr, ui: &Value, decision: &str) -> (u16, String, String) {
+    let path = ui.as_str().unwrap().split_once(&addr.to_string()).unwrap().1.to_owned();
+    let (status, head, page) = browser(addr, "GET", &path, None).await;
+    assert_eq!(status, 200, "{page}");
+    assert!(head.to_lowercase().contains("frame-ancestors 'none'"), "never in a frame: {head}");
+    let csrf = page.split("name=csrf value='").nth(1).unwrap().split('\'').next().unwrap().to_owned();
+    browser(addr, "POST", &path, Some(&format!("decision={decision}&csrf={csrf}"))).await
+}
+
+const APP_ORIGIN: &str = "http://localhost:5173";
+
+fn v3_hello(auth: Value) -> Value {
+    json!({ "op": "hello", "version": 3, "regular": { "tor": false }, "app": "Echo", "auth": auth,
+            "scopes": { "protocols": ["/test/"], "status": false } })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v3_asks_the_user_and_keeps_apps_to_their_scopes() {
+    let a = NodeProc::start("v3popup");
+    Client::new(a.ws, "/v2").await; // up
+    // v2 keeps to --allow-origin: a page, even one on this machine, isn't let in.
+    assert!(ws_with_origin(a.ws, "/v2", Some(APP_ORIGIN)).await.is_err());
+
+    // v3 lets the page in, but it can do nothing until the user allows it.
+    let mut app = v3_client(a.ws, Some(APP_ORIGIN)).await;
+    let challenge = app.request(v3_hello(Value::Null)).await["challenge"].clone();
+    assert!(challenge.get("fs").is_none(), "pages can't read files: {challenge}");
+    assert_eq!(app.try_request(json!({ "op": "status" })).await["err"]["code"], "unauthorized");
+    assert_eq!(decide(a.ws, &challenge["ui"], "approve").await.0, 200);
+    let granted = app.event("auth", None).await;
+    assert_eq!(granted["granted"], true);
+    let token = granted["token"].as_str().unwrap().to_owned();
+    assert!(granted["hello"]["regular"]["peerId"].is_string());
+
+    // Within its scopes only.
+    app.request(json!({ "op": "register", "protocol": "/test/echo/1" })).await;
+    assert_eq!(app.try_request(json!({ "op": "register", "protocol": "/other/1" })).await["err"]["code"], "forbidden");
+    assert_eq!(app.try_request(json!({ "op": "status" })).await["err"]["code"], "forbidden");
+
+    // The token works next time, from the same origin only.
+    let mut again = v3_client(a.ws, Some(APP_ORIGIN)).await;
+    let hello = again.request(v3_hello(json!({ "token": token }))).await;
+    assert_eq!(hello["grant"]["scopes"]["protocols"], json!(["/test/"]));
+    let mut elsewhere = v3_client(a.ws, Some("http://evil.example")).await;
+    let reply = elsewhere.request(v3_hello(json!({ "token": token }))).await;
+    assert_eq!(reply["rejected"], "the token is for another origin");
+
+    // Revoking the grant closes its sessions.
+    let (_, grants) = http(a.ws, "GET", "/admin/grants", None).await;
+    let id = grants[0]["id"].as_str().unwrap().to_owned();
+    assert!(grants[0].get("tokenSha256").is_some() && grants[0].get("token").is_none());
+    assert_eq!(http(a.ws, "DELETE", &format!("/admin/grants/{id}"), None).await.0, 204);
+    let closed = again.next(|m| matches!(m, Message::Close(_))).await;
+    assert!(matches!(closed, Message::Close(Some(ref f)) if u16::from(f.code) == 1008), "{closed:?}");
+
+    // Denying closes the asking session.
+    let mut denied = v3_client(a.ws, Some(APP_ORIGIN)).await;
+    let challenge = denied.request(v3_hello(Value::Null)).await["challenge"].clone();
+    decide(a.ws, &challenge["ui"], "deny").await;
+    assert_eq!(denied.event("auth", None).await["granted"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v3_redirect_flow_trades_a_code_for_the_token() {
+    let a = NodeProc::start("v3redirect");
+    Client::new(a.ws, "/v2").await; // up
+    let mut app = v3_client(a.ws, Some(APP_ORIGIN)).await;
+    let mut hello = v3_hello(Value::Null);
+    hello["returnTo"] = json!("http://evil.example/cb");
+    hello["state"] = json!("xyz");
+    assert_eq!(app.try_request(hello.clone()).await["err"]["code"], "bad_request", "returnTo on another origin");
+
+    let mut app = v3_client(a.ws, Some(APP_ORIGIN)).await;
+    hello["returnTo"] = json!(format!("{APP_ORIGIN}/call"));
+    let challenge = app.request(hello).await["challenge"].clone();
+    let (status, head, _) = decide(a.ws, &challenge["ui"], "approve").await;
+    assert_eq!(status, 303);
+    let location = head.lines().find_map(|l| l.strip_prefix("location: ").or_else(|| l.strip_prefix("Location: "))).unwrap();
+    assert!(location.starts_with(&format!("{APP_ORIGIN}/call#rtc-code=")) && location.ends_with("&state=xyz"), "{location}");
+    let code = location.split("rtc-code=").nth(1).unwrap().split('&').next().unwrap();
+
+    // The page, back after the redirect, trades the code for the token.
+    let mut back = v3_client(a.ws, Some(APP_ORIGIN)).await;
+    let hello = back.request(v3_hello(json!({ "code": code }))).await;
+    assert!(hello["token"].is_string() && hello["grant"].is_object(), "{hello}");
+    let mut replay = v3_client(a.ws, Some(APP_ORIGIN)).await;
+    assert_eq!(replay.request(v3_hello(json!({ "code": code }))).await["rejected"], "unknown or used code");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v3_native_programs_prove_they_can_read_the_cookie() {
+    use hmac::{Hmac, KeyInit, Mac};
+    let a = NodeProc::start("v3fs");
+    Client::new(a.ws, "/v2").await; // up
+    let proof = |cookie: &[u8], label: &str, node: &[u8], client: &[u8]| {
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(cookie).unwrap();
+        mac.update(label.as_bytes());
+        mac.update(node);
+        mac.update(client);
+        data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes())
     };
-    assert!(with_origin("/v2", "http://localhost:5173").await.is_ok());
-    assert!(with_origin("/v2", "http://[::1]:8080").await.is_ok());
-    assert!(with_origin("/v2", "http://evil.example").await.is_err());
-    assert!(with_origin("/v1", "http://localhost:5173").await.is_err(), "v1 keeps its --allow-origin list");
+    let client_nonce = [7u8; 32];
+    let mut program = v3_client(a.ws, None).await;
+    let reply = program.request(v3_hello(json!({ "fsNonce": data_encoding::HEXLOWER.encode(&client_nonce) }))).await;
+    let fs = &reply["challenge"]["fs"];
+    let cookie = std::fs::read(fs["path"].as_str().unwrap()).unwrap();
+    let node_nonce = data_encoding::HEXLOWER.decode(fs["nonce"].as_str().unwrap().as_bytes()).unwrap();
+    assert_eq!(fs["proof"], proof(&cookie, "libp2p-rtc node", &node_nonce, &client_nonce), "the node knows the cookie");
+
+    let wrong = program.try_request(json!({ "op": "auth", "fs": { "proof": "00" } })).await;
+    assert_eq!(wrong["err"]["code"], "unauthorized");
+    let ok = program.request(json!({ "op": "auth", "fs": { "proof": proof(&cookie, "libp2p-rtc client", &node_nonce, &client_nonce) } })).await;
+    assert_eq!(ok["grant"]["scopes"]["protocols"], json!(["/"]), "reading the cookie means every scope");
+    program.request(json!({ "op": "status" })).await;
 }
