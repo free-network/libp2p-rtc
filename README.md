@@ -31,7 +31,7 @@ UPnP or `--external-ip`) it relays for others too; `--is-relay` makes it a relay
 
 Nodes measure how they reach random peers and send the results, anonymously and over Tor, to
 the lag collector ([`collector/`](collector/), PROTOCOL.md *Lag reports*); `--report false` keeps
-them local.
+them local. The figures: <https://libp2p-rtc-lag.mkg20001.net/>.
 
 Every push to `trunk` publishes static binaries for Linux, macOS and Windows as the
 [`nightly`](https://github.com/free-network/libp2p-rtc/releases/tag/nightly) release. Those

@@ -193,8 +193,8 @@ collector could pair the two reports by hour and numbers, and so learn who probe
 
 1. **Reports are on for every node by default**, relays and everyone else. `--report false`
    turns them off, and so does onion-only mode.
-2. **The dashboard is public.** It runs on the prod host behind the Cloudflare tunnel; the
-   hostname is set in the tunnel's ingress.
+2. **The dashboard is public**, at <https://libp2p-rtc-lag.mkg20001.net/>. It runs on the prod
+   host behind the Cloudflare tunnel.
 3. **The collector runs next to the prod relay**, on `freenet-prod-mkg`
    (`services.rtc-collector`).
 

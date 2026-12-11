@@ -36,6 +36,9 @@ the channel running.
   needs, and the node's user allows it once, from a popup or a redirect.
 - **[Browser SDK API](sdk/):** `@libp2p-rtc/web`. The API reference is generated from its
   TypeScript.
+- **[Lag dashboard](https://libp2p-rtc-lag.mkg20001.net/):** how nodes reach each other across
+  the network: round-trip and connect times by path, hole punching, and relay health. Nodes
+  report anonymously, over Tor ([what is sent](protocol.html#lag-reports)).
 
 ## Get it
 

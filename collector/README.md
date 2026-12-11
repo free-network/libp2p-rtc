@@ -27,5 +27,7 @@ What it does:
 For tests and private setups, `--tcp-listen ADDR --offline` takes reports over plain TCP and runs
 no Tor. Senders' IP addresses show then.
 
+The public collector's dashboards: <https://libp2p-rtc-lag.mkg20001.net/>.
+
 NixOS: `nixosModules.collector` (`services.rtc-collector`), with `package` set to this flake's
 default package, which has both `rtc-node` and `rtc-collector`.
