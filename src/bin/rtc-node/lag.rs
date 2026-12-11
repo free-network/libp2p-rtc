@@ -13,7 +13,7 @@ use libp2p_rtc::{Node, Tor};
 use serde::{Deserialize, Serialize};
 
 /// The public collector (`rtc-collector` on the free-network prod host).
-pub const DEFAULT_COLLECTOR: &str = "COLLECTOR_ONION_ADDRESS";
+pub const DEFAULT_COLLECTOR: &str = "e63uc2h52tihsbnakqljpd7bzrdhhhtvoffjiiivv4jrgoswkgnzheyd.onion";
 /// The collector's port on its onion address.
 pub const COLLECTOR_PORT: u16 = 7701;
 const PROBE_EVERY: Duration = Duration::from_secs(15 * 60);
