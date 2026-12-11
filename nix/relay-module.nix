@@ -114,10 +114,7 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       example = "/ip4/203.0.113.7/tcp/25893/p2p/12D3KooW...";
-      description = ''
-        nodetrust issue server (default: rtc-node's public one). The relay runs without DNS, so a
-        /dns4 issuer can't be dialed: give an /ip4 or /ip6 address.
-      '';
+      description = "nodetrust issue server (default: rtc-node's public one).";
     };
     wsListen = lib.mkOption {
       type = lib.types.str;
@@ -149,8 +146,13 @@ in
           [
             rtcNode
             "--is-relay"
+          ]
+          # A relay never dials by name, except for nodetrust: the issuer names its proof servers.
+          ++ lib.optionals (cfg.wssPort == null) [
             "--dns"
-            "false" # a relay never dials by name
+            "false"
+          ]
+          ++ [
             "--ws-listen"
             cfg.wsListen
             "--state-dir"
