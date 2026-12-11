@@ -1,0 +1,37 @@
+# A public libp2p-rtc relay, with the limits of the project's own relay
+# (free-network-nixos-infra, hosts/freenet-prod-mkg/libp2p-rtc-relay.nix):
+#
+#   EXTERNAL_IP=203.0.113.7 docker compose up -d
+#
+# It needs a public IP (EXTERNAL_IP) and ports 4001 (UDP and TCP) and 4443 (TCP) open. Its
+# dialable addresses end up in the volume's `addrs` file; clients put them in their relay settings.
+services:
+  relay:
+    image: ghcr.io/free-network/libp2p-rtc:nightly
+    restart: unless-stopped
+    command:
+      - --is-relay
+      - --ws-listen
+      - 0.0.0.0:7700
+      - --port
+      - "4001"
+      - --external-ip
+      - ${EXTERNAL_IP:?set EXTERNAL_IP to the relay's public IP}
+      - --max-circuit-bytes
+      - "10737418240" # 10 GiB per circuit
+      - --max-circuits
+      - "1024"
+      - --max-circuits-per-peer
+      - "16"
+      - --max-reservations
+      - "1024"
+    ports:
+      - 4001:4001/udp # QUIC
+      - 4001:4001/tcp
+      - 4443:4443/tcp # secure websockets for browsers (nodetrust certificate)
+      - 127.0.0.1:7700:7700/tcp # WebSocket and admin API: this host only
+    volumes:
+      - relay:/data
+
+volumes:
+  relay:

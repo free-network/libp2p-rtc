@@ -122,3 +122,55 @@ jobs:
           gh release edit nightly --prerelease --notes "$notes"
           (cd dist && sha256sum rtc-node-* > SHA256SUMS)
           gh release upload nightly dist/* --clobber
+
+  # Images from the same binaries (docker/Dockerfile): linux/amd64, linux/arm64 and windows/amd64
+  # under one tag, on the repository's container registry. macOS has no containers.
+  docker:
+    needs: zigbuild
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    concurrency: docker-nightly
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Lay out the build context
+        run: |
+          ctx=docker
+          install -Dm755 dist/rtc-node-linux-x86_64 $ctx/bin/linux-amd64/rtc-node
+          install -Dm755 dist/rtc-node-linux-aarch64 $ctx/bin/linux-arm64/rtc-node
+          install -Dm755 dist/rtc-node-windows-x86_64.exe $ctx/bin/windows-amd64/rtc-node.exe
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to the registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          platforms: linux/amd64,linux/arm64,windows/amd64
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.IMAGE }}:nightly
+            ${{ env.IMAGE }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}

@@ -1,0 +1,18 @@
+# A libp2p-rtc node for apps on this host (PROTOCOL.md): they connect to ws://127.0.0.1:7700/v2.
+#
+#   docker compose up -d
+#
+# Host networking, so UPnP and mDNS see the LAN like a node outside Docker would; the API then
+# listens on the host's loopback only. Linux only (Docker Desktop has no host networking for
+# UDP multicast): elsewhere, drop `network_mode` and publish 127.0.0.1:7700:7700 instead.
+services:
+  node:
+    image: ghcr.io/free-network/libp2p-rtc:nightly
+    restart: unless-stopped
+    network_mode: host
+    command: [--ws-listen, 127.0.0.1:7700]
+    volumes:
+      - node:/data
+
+volumes:
+  node:
