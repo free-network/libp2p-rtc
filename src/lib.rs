@@ -526,6 +526,7 @@ impl Node {
         let onion_only = config.onion_only;
         #[cfg(target_arch = "wasm32")]
         let onion_only = false;
+        let permits = platform::CircuitPermits::default();
         let ledger: Shared<Ledger> = Arc::new(Mutex::new(config.ledger.clone()));
         let relaying = Arc::new(AtomicBool::new(config.relay.is_some() && !config.relay_only_when_reachable));
         #[allow(unused_mut)]
@@ -552,9 +553,9 @@ impl Node {
             cert: cert.clone(),
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let mut swarm = build_swarm(&config, &ledger, &relaying, extra).await?;
+        let mut swarm = build_swarm(&config, &ledger, &relaying, extra, permits.clone()).await?;
         #[cfg(target_arch = "wasm32")]
-        let mut swarm = build_swarm(&config, &ledger, &relaying)?;
+        let mut swarm = build_swarm(&config, &ledger, &relaying, permits.clone())?;
         let peer_id = *swarm.local_peer_id();
 
         let mut pending: HashMap<ListenerId, Multiaddr> = HashMap::new();
@@ -599,6 +600,7 @@ impl Node {
         let peer_book: Shared<PeerBook> = Arc::new(Mutex::new(config.peers));
         let mut event_loop = EventLoop::new(swarm, command_rx, events, metering, relay, closed);
         (event_loop.peer_book, event_loop.mesh_peers) = (peer_book.clone(), config.mesh_peers);
+        event_loop.circuit_permits = permits;
         event_loop.update_relaying();
         rt::spawn(event_loop.run());
         let node = Node { peer_id, commands, streams, ledger, meter, protocols: Arc::default(), resumable, relay_book: Arc::default(), relaying, peer_book, tags: Arc::default() };
@@ -934,6 +936,7 @@ async fn build_swarm(
     ledger: &Shared<Ledger>,
     relaying: &Arc<AtomicBool>,
     mut extra: Extra,
+    permits: platform::CircuitPermits,
 ) -> Result<Swarm<Behaviour>> {
     let setup = |e: &dyn std::fmt::Display| Error::Setup(e.to_string());
     let relay_limits = config.relay.clone();
@@ -942,13 +945,11 @@ async fn build_swarm(
     let idle_timeout = config.idle_timeout;
     // The builder's phases have different types; the rest of the chain is identical.
     macro_rules! finish {
-        ($builder:expr) => {
+        ($builder:expr, $relay_client:expr) => {
             $builder
-                .with_relay_client(noise::Config::new, yamux::Config::default)
-                .map_err(|e| setup(&e))?
-                .with_behaviour(|key, relay_client| {
+                .with_behaviour(|key| {
                     let features = Features { hole_punching, upnp, mdns };
-                    behaviour(key, Some(relay_client), relay_limits.as_ref(), ledger, relaying, features)
+                    behaviour(key, Some($relay_client), relay_limits.as_ref(), ledger, relaying, features)
                 })
                 .map_err(|e| setup(&e))?
                 .with_swarm_config(|c| c.with_idle_connection_timeout(idle_timeout))
@@ -970,12 +971,20 @@ async fn build_swarm(
     }
 
     extra.plain_websocket = !config.dns;
+    // The relay client by hand, not the builder's: its transport goes behind the circuit gate.
+    let (relay_transport, relay_client) = relay::client::new(config.keypair.public().to_peer_id());
+    let gated = platform::DialFilter { inner: relay_transport, allow: Box::new(move |a| permits.allows(a)) };
     let builder = libp2p::SwarmBuilder::with_existing_identity(config.keypair.clone())
         .with_tokio()
         .with_tcp(tcp::Config::default().nodelay(true), noise::Config::new, yamux::Config::default)
         .map_err(|e| setup(&e))?
         .with_quic()
-        .with_other_transport(|key| extra.transport(key))
+        .with_other_transport(|key| {
+            use libp2p::Transport as _;
+            let relayed = secure(gated, key)?;
+            // Circuits first: their addresses start with the relay's, which the others would dial.
+            Ok::<_, BoxError>(relayed.or_transport(extra.transport(key)?).map(|either, _| either.into_inner()).boxed())
+        })
         .map_err(|e| setup(&e))?;
     Ok(if config.dns {
         // Reads the system resolver config; fails where there is none (e.g. the Nix build sandbox).
@@ -985,9 +994,9 @@ async fn build_swarm(
             .map_err(|e| setup(&e))?
             .with_websocket(noise::Config::new, yamux::Config::default)
             .await
-            .map_err(|e| setup(&e))?)
+            .map_err(|e| setup(&e))?, relay_client)
     } else {
-        finish!(builder)
+        finish!(builder, relay_client)
     })
 }
 
@@ -1070,25 +1079,39 @@ fn upgrade_tor(
 /// Browsers dial secure websockets (the only sockets they have) and are reached through relay
 /// circuits; they can't listen, punch holes or relay.
 #[cfg(target_arch = "wasm32")]
-fn build_swarm(config: &Config, ledger: &Shared<Ledger>, relaying: &Arc<AtomicBool>) -> Result<Swarm<Behaviour>> {
+fn build_swarm(config: &Config, ledger: &Shared<Ledger>, relaying: &Arc<AtomicBool>, permits: platform::CircuitPermits) -> Result<Swarm<Behaviour>> {
     use libp2p::Transport as _;
+    type Muxed = libp2p::core::transport::Boxed<(PeerId, libp2p::core::muxing::StreamMuxerBox)>;
+    type BoxError = Box<dyn std::error::Error + Send + Sync>;
     let setup = |e: &dyn std::fmt::Display| Error::Setup(e.to_string());
+    // The relay client by hand, not the builder's: its transport goes behind the circuit gate.
+    let (relay_transport, relay_client) = relay::client::new(config.keypair.public().to_peer_id());
     Ok(libp2p::SwarmBuilder::with_existing_identity(config.keypair.clone())
         .with_wasm_bindgen()
         .with_other_transport(|key| {
-            let websocket = platform::BrowserDialable { inner: libp2p::websocket_websys::Transport::default(), page_on_loopback: platform::page_on_loopback() };
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                websocket
-                    .upgrade(libp2p::core::upgrade::Version::V1)
-                    .authenticate(noise::Config::new(key)?)
-                    .multiplex(yamux::Config::default())
-                    .boxed(),
-            )
+            let loopback = platform::page_on_loopback();
+            let websocket = platform::DialFilter {
+                inner: libp2p::websocket_websys::Transport::default(),
+                allow: Box::new(move |a| platform::browser_dialable(a, loopback)),
+            };
+            let relayed = platform::DialFilter { inner: relay_transport, allow: Box::new(move |a| permits.allows(a)) };
+            let websocket: Muxed = websocket
+                .upgrade(libp2p::core::upgrade::Version::V1)
+                .authenticate(noise::Config::new(key)?)
+                .multiplex(yamux::Config::default())
+                .map(|(peer, muxer), _| (peer, libp2p::core::muxing::StreamMuxerBox::new(muxer)))
+                .boxed();
+            let relayed: Muxed = relayed
+                .upgrade(libp2p::core::upgrade::Version::V1)
+                .authenticate(noise::Config::new(key)?)
+                .multiplex(yamux::Config::default())
+                .map(|(peer, muxer), _| (peer, libp2p::core::muxing::StreamMuxerBox::new(muxer)))
+                .boxed();
+            // Circuits first: their addresses start with the relay's, which websockets would dial.
+            Ok::<_, BoxError>(relayed.or_transport(websocket).map(|either, _| either.into_inner()).boxed())
         })
         .map_err(|e| setup(&e))?
-        .with_relay_client(noise::Config::new, yamux::Config::default)
-        .map_err(|e| setup(&e))?
-        .with_behaviour(|key, relay_client| behaviour(key, Some(relay_client), None, ledger, relaying, Features::default()))
+        .with_behaviour(|key| behaviour(key, Some(relay_client), None, ledger, relaying, Features::default()))
         .map_err(|e| setup(&e))?
         .with_swarm_config(|c| c.with_idle_connection_timeout(config.idle_timeout))
         .build())
@@ -1351,6 +1374,8 @@ struct EventLoop {
     mesh_backoff: HashMap<PeerId, rt::Instant>,
     /// Hole punches that worked and that failed, for [`probe::Nat`].
     punches: (u32, u32),
+    /// Peers we may reach through relay circuits (see `platform::CircuitPermits`).
+    circuit_permits: platform::CircuitPermits,
     peer_book: Shared<PeerBook>,
     mesh_peers: usize,
     /// Reservations and circuits we hold for each peer, as a relay.
@@ -1410,6 +1435,7 @@ impl EventLoop {
             mesh_dialing: HashMap::new(),
             mesh_backoff: HashMap::new(),
             punches: (0, 0),
+            circuit_permits: platform::CircuitPermits::default(),
             peer_book: Arc::default(),
             mesh_peers: 0,
             pex: HashMap::new(),
@@ -1499,6 +1525,9 @@ impl EventLoop {
                     }
                 }
                 self.dial_addrs.entry(peer).or_default().extend(addrs.iter().cloned());
+                if addrs.iter().any(|a| a.iter().any(|p| p == Protocol::P2pCircuit)) {
+                    self.circuit_permits.allow(peer);
+                }
                 let condition = if always { PeerCondition::Always } else { PeerCondition::Disconnected };
                 match self.swarm.dial(DialOpts::peer_id(peer).condition(condition).addresses(addrs).build()) {
                     Ok(()) => self.dials.entry(peer).or_default().push(reply),
