@@ -313,11 +313,14 @@ export class RtcChannel extends EventTarget {
 
 /**
  * A live stream we publish. `ticket` is what subscribers need; it changes (event `ticket`,
- * detail: the new ticket) when the stream moves to other relays. Event `closed` (detail: null
- * or {code, message}) once it has ended.
+ * detail: the new ticket) when the stream moves to other relays. Events `subscribed` and
+ * `unsubscribed` (detail: the PeerId) say who listens; `subscribers` is the current set.
+ * Event `closed` (detail: null or {code, message}) once it has ended.
  */
 export class RtcPublication extends EventTarget {
   ticket: string;
+  /** Who subscribes, on any of the stream's relays (relays that predate this don't say). */
+  subscribers = new Set<string>();
   closed = false;
   private writes: Promise<unknown> = Promise.resolve();
 
@@ -328,6 +331,7 @@ export class RtcPublication extends EventTarget {
     super();
     this.ticket = wasm.ticket;
     this.watch();
+    this.watchSubscribers();
   }
 
   /** Sends one frame (at most 65508 bytes) to every subscriber, in order; resolves when the
@@ -354,6 +358,18 @@ export class RtcPublication extends EventTarget {
       if (ticket === undefined) return;
       this.ticket = ticket;
       this.dispatchEvent(new CustomEvent('ticket', { detail: ticket }));
+    }
+  }
+
+  private async watchSubscribers() {
+    while (!this.closed) {
+      const peers: string[] | undefined = await this.wasm.subscribersChanged();
+      if (peers === undefined) return;
+      const now = new Set(peers);
+      const before = this.subscribers;
+      this.subscribers = now;
+      for (const peer of now) if (!before.has(peer)) this.dispatchEvent(new CustomEvent('subscribed', { detail: peer }));
+      for (const peer of before) if (!now.has(peer)) this.dispatchEvent(new CustomEvent('unsubscribed', { detail: peer }));
     }
   }
 

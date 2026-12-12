@@ -2,6 +2,7 @@
 //! the same `RtcNode`/`RtcChannel` API apps use with rtc-node. Every async method returns a
 //! Promise built from cloned handles, since wasm-bindgen can't hold `&self` across an await.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use futures::lock::Mutex;
@@ -147,8 +148,13 @@ impl WasmNode {
             let candidates = via.unwrap_or_default().iter().map(|a| a.parse::<Multiaddr>()).collect::<Result<_, _>>().map_err(js_err)?;
             let options = PublishOptions { relays: relays.unwrap_or(1), candidates };
             let publication = node.publish(options).await.map_err(js_err)?;
-            let tickets = publication.tickets();
-            Ok(WasmPublication { publication: Rc::new(Mutex::new(Some(publication))), tickets: Rc::new(Mutex::new(tickets)) }.into())
+            let (tickets, subscribers) = (publication.tickets(), publication.subscribers());
+            Ok(WasmPublication {
+                publication: Rc::new(Mutex::new(Some(publication))),
+                tickets: Rc::new(Mutex::new(tickets)),
+                subscribers: Rc::new(Mutex::new(subscribers)),
+            }
+            .into())
         })
     }
 
@@ -326,6 +332,7 @@ impl WasmChannel {
 pub struct WasmPublication {
     publication: Rc<Mutex<Option<Publication>>>,
     tickets: Rc<Mutex<tokio::sync::watch::Receiver<Ticket>>>,
+    subscribers: Rc<Mutex<tokio::sync::watch::Receiver<HashSet<PeerId>>>>,
 }
 
 #[wasm_bindgen]
@@ -345,6 +352,23 @@ impl WasmPublication {
             let mut tickets = tickets.lock().await;
             match tickets.changed().await {
                 Ok(()) => Ok(tickets.borrow_and_update().encode().into()),
+                Err(_) => Ok(JsValue::UNDEFINED),
+            }
+        })
+    }
+
+    /// Resolves to the subscribers' PeerIds (strings) once they change; to `undefined` once the
+    /// stream has ended.
+    #[wasm_bindgen(js_name = subscribersChanged)]
+    pub fn subscribers_changed(&self) -> Promise {
+        let subscribers = self.subscribers.clone();
+        future_to_promise(async move {
+            let mut subscribers = subscribers.lock().await;
+            match subscribers.changed().await {
+                Ok(()) => {
+                    let peers: js_sys::Array = subscribers.borrow_and_update().iter().map(|p| JsValue::from(p.to_string())).collect();
+                    Ok(peers.into())
+                }
                 Err(_) => Ok(JsValue::UNDEFINED),
             }
         })
