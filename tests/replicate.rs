@@ -205,3 +205,76 @@ async fn subscribers_pay_for_what_they_receive() {
     assert!(account(listener.peer_id()).pow_credit > 0, "the subscriber paid with proof-of-work");
     assert!(account(publisher.peer_id()).replicated > 0, "and the publisher for its upload");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_moves_to_another_relay_when_its_relay_goes_away() {
+    let ((a, a_addr), (_b, b_addr)) = (relay(generous()).await, relay(generous()).await);
+    let publisher = node().await;
+    let options = PublishOptions { relays: 1, candidates: vec![a_addr.clone(), b_addr.clone()] };
+    let mut publication = timeout(T, publisher.publish(options)).await.expect("timed out").unwrap();
+    assert_eq!(publication.ticket().relays, vec![a_addr]);
+    let mut tickets = publication.tickets();
+
+    a.shutdown().await;
+    // The publisher notices with its next frame, and moves on.
+    let moved = timeout(T, async {
+        loop {
+            publication.send(b"anyone?").await.unwrap();
+            if let Ok(Ok(())) = timeout(Duration::from_millis(200), tickets.changed()).await {
+                return tickets.borrow_and_update().clone();
+            }
+        }
+    })
+    .await
+    .expect("the stream never moved");
+    assert_eq!(moved.relays, vec![b_addr]);
+
+    let listener = node().await;
+    let mut sub = subscribe(&listener, &moved).await;
+    publication.send(b"on the new relay").await.unwrap();
+    assert_eq!(next(&mut sub).await, Some(Frame::Data(b"on the new relay".to_vec())));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscribers_switch_relays_by_themselves_when_the_stream_has_two() {
+    let ((a, a_addr), (_b, b_addr)) = (relay(generous()).await, relay(generous()).await);
+    let publisher = node().await;
+    let options = PublishOptions { relays: 2, candidates: vec![a_addr.clone(), b_addr.clone()] };
+    let mut publication = timeout(T, publisher.publish(options)).await.expect("timed out").unwrap();
+    let ticket = publication.ticket();
+    assert_eq!(ticket.relays, vec![a_addr, b_addr]);
+    let listener = node().await;
+    let mut sub = subscribe(&listener, &ticket).await; // on the first relay, A
+    publication.send(b"through A").await.unwrap();
+    assert_eq!(next(&mut sub).await, Some(Frame::Data(b"through A".to_vec())));
+
+    a.shutdown().await;
+    timeout(T, async {
+        loop {
+            publication.send(b"through B").await.unwrap();
+            match timeout(Duration::from_millis(200), sub.next()).await {
+                Ok(Some(Ok(Frame::Data(d)))) if d == b"through B" => break,
+                Ok(Some(Ok(_))) | Err(_) => {}
+                other => panic!("subscription ended: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the subscriber never got frames through B");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn publishers_use_their_reserved_relay_by_themselves() {
+    let (relay, relay_addr) = relay(generous()).await;
+    // A relay only takes reservations with a confirmed external address; on loopback, its listen address.
+    relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
+    let publisher = node().await;
+    timeout(T, publisher.reserve(relay_addr.clone())).await.expect("timed out").unwrap();
+    let mut publication = timeout(T, publisher.publish(PublishOptions::default())).await.expect("timed out").unwrap();
+    assert_eq!(publication.ticket().relays, vec![relay_addr]);
+
+    let listener = node().await;
+    let mut sub = subscribe(&listener, &publication.ticket()).await;
+    publication.send(b"hello").await.unwrap();
+    assert_eq!(next(&mut sub).await, Some(Frame::Data(b"hello".to_vec())));
+}

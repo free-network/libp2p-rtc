@@ -168,3 +168,24 @@ New requests in v3. Both are allowed for any authorized session, like `open`.
 - Slow subscribers lose the oldest frames, and the loss is reported as `gap`.
 - Each side pays its own bytes.
 - Defaults: 64 subscribers per stream, 256 streams per relay, adjustable.
+
+## Where the build differs from this plan
+
+- **Metering:** the relay counts replicated bytes itself (`Account::replicated`). It needs no
+  receipts, since it sees every byte.
+- **`PAY`:** sent once credit drops below a quarter of the free allowance, not at zero, so the
+  peer pays before frames drop. A paying node buys 64 MiB at a time.
+- **Over the 64 MiB total:** the queue that's being pushed to drops its oldest frames, not the
+  longest queue.
+- **Relay writes:** a subscriber's backlog goes out in one write. Flushing per frame couldn't
+  keep up with bursts.
+- **Tickets:** they list relay multiaddrs, not relay hints, since a publisher can't sign a relay's
+  hint. The encoding is JSON in base64url.
+- **Requests:** `publish` and `subscribe` take no `purpose`. The relay connection is tagged with
+  the replicate protocol anyway. `publish` takes `via`, the relays to use.
+- **New tickets:** a subscription doesn't take a new ticket while it runs. When the ticket's
+  relays are gone for a minute, it closes, and the app subscribes with the newest ticket.
+- **Flag:** `--replicate` (bool, default true), like `--is-relay`, instead of `--no-replicate`.
+- **Relay choice:** the publisher tries its reserved relays, unless one announced that it doesn't
+  replicate, on the address it reaches them at if nothing else names one. Then it tries announced
+  and known relays that replicate.

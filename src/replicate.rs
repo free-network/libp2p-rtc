@@ -656,11 +656,17 @@ impl Node {
         };
         let replicates = |l: &Option<crate::RelayLimits>| l.as_ref().is_some_and(|l| l.replicate.is_some());
         let announced = |relay: PeerId| status.relays.iter().find(|a| a.relay == relay);
+        // Relays we're reserved on: connected, and with credit. Those that announced they don't
+        // replicate are skipped; others are tried, on the address we reach them at if nothing else.
         for relay in &status.reservations {
             match (announced(*relay), book.get(relay)) {
-                (Some(a), _) if a.limits.replicate.is_some() => add(*relay, &a.addrs),
-                (None, Some(known)) if replicates(&known.limits) => add(*relay, &known.addrs),
-                _ => {}
+                (Some(a), _) if a.limits.replicate.is_none() => {}
+                (Some(a), _) => add(*relay, &a.addrs),
+                (None, Some(known)) if !known.addrs.is_empty() => add(*relay, &known.addrs),
+                _ => {
+                    let direct = status.connections.iter().filter(|c| c.peer == *relay && c.kind == crate::ConnectionKind::Direct);
+                    add(*relay, &direct.map(|c| c.addr.clone()).collect::<Vec<_>>());
+                }
             }
         }
         for a in status.relays.iter().filter(|a| a.limits.replicate.is_some()) {
