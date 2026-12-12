@@ -278,3 +278,32 @@ async fn publishers_use_their_reserved_relay_by_themselves() {
     publication.send(b"hello").await.unwrap();
     assert_eq!(next(&mut sub).await, Some(Frame::Data(b"hello".to_vec())));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_publisher_learns_who_subscribes_and_leaves() {
+    let (_relay, relay_addr) = relay(generous()).await;
+    let publisher = node().await;
+    let mut publication = publish(&publisher, &relay_addr).await;
+    let subscribers = publication.subscribers();
+    let until = |want: Vec<libp2p_rtc::PeerId>| {
+        let mut subscribers = subscribers.clone();
+        async move {
+            let want: std::collections::HashSet<_> = want.into_iter().collect();
+            timeout(T, subscribers.wait_for(|set| *set == want)).await.expect("timed out").unwrap();
+        }
+    };
+
+    let (a, b) = (node().await, node().await);
+    let sub_a = subscribe(&a, &publication.ticket()).await;
+    until(vec![a.peer_id()]).await;
+    let _sub_b = subscribe(&b, &publication.ticket()).await;
+    until(vec![a.peer_id(), b.peer_id()]).await;
+
+    // A subscription notices it was dropped when the next frame comes.
+    drop(sub_a);
+    for i in 0..5u32 {
+        publication.send(&i.to_be_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    until(vec![b.peer_id()]).await;
+}

@@ -7,9 +7,10 @@
 //! 16-byte id; the relay answers `OK` or `ERROR reason`. Then the publisher sends `DATA`, the
 //! relay forwards it to subscribers, and ends them with `END` once the publisher closes. `PAY`
 //! (either way from the relay) means "out of credit": frames are dropped until the peer pays
-//! with [`Node::buy_credit`].
+//! with [`Node::buy_credit`]. `JOINED peer` and `LEFT peer` tell the publisher who subscribes;
+//! publishers that predate them ignore them.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -49,6 +50,11 @@ const ERROR: u8 = 4;
 const DATA: u8 = 5;
 const END: u8 = 6;
 const PAY: u8 = 7;
+/// Relay to publisher: a subscriber's PeerId, as bytes. Sent for each subscription, and for the
+/// current ones when the publisher (re)creates the stream.
+const JOINED: u8 = 8;
+/// Relay to publisher: a subscription of this PeerId ended.
+const LEFT: u8 = 9;
 
 type Id = [u8; 16];
 
@@ -236,6 +242,7 @@ fn with_p2p(addr: &Multiaddr, peer: PeerId) -> Multiaddr {
 
 /// One subscriber's frames, waiting to be written.
 struct Queue {
+    peer: PeerId,
     state: Mutex<QueueState>,
     notify: Notify,
 }
@@ -255,6 +262,8 @@ struct Room {
     /// When the publisher's stream broke, if it did.
     gone: Option<rt::Instant>,
     subscribers: Vec<Arc<Queue>>,
+    /// Messages for the publisher's current stream (`JOINED`, `LEFT`, `PAY`).
+    to_publisher: mpsc::UnboundedSender<(u8, Vec<u8>)>,
 }
 
 struct Hub {
@@ -413,7 +422,8 @@ async fn handle(relay: Relay, stream: RawStream) {
     }
 }
 
-async fn publish(relay: &Relay, peer: PeerId, id: Id, mut r: ReadHalf<RawStream>, mut w: WriteHalf<RawStream>) -> std::io::Result<()> {
+async fn publish(relay: &Relay, peer: PeerId, id: Id, r: ReadHalf<RawStream>, mut w: WriteHalf<RawStream>) -> std::io::Result<()> {
+    let (out, mut out_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
     let generation = {
         let mut hub = lock_hub(&relay.hub);
         let (max_streams, per_publisher) = (hub.limits.max_streams, hub.limits.max_streams_per_publisher);
@@ -425,12 +435,26 @@ async fn publish(relay: &Relay, peer: PeerId, id: Id, mut r: ReadHalf<RawStream>
                 room.generation += 1;
                 room.gone = None;
                 room.last_frame = rt::Instant::now();
+                room.to_publisher = out.clone();
+                // Taking the stream over again: who's still there.
+                let _ = out.send((OK, Vec::new()));
+                for queue in &room.subscribers {
+                    let _ = out.send((JOINED, queue.peer.to_bytes()));
+                }
                 Ok(room.generation)
             }
             None if count >= max_streams || theirs >= per_publisher => Err("full"),
             None => {
-                let room = Room { publisher: peer, generation: 0, last_frame: rt::Instant::now(), gone: None, subscribers: Vec::new() };
+                let room = Room {
+                    publisher: peer,
+                    generation: 0,
+                    last_frame: rt::Instant::now(),
+                    gone: None,
+                    subscribers: Vec::new(),
+                    to_publisher: out.clone(),
+                };
                 hub.rooms.insert(id, room);
+                let _ = out.send((OK, Vec::new()));
                 Ok(0)
             }
         }
@@ -439,7 +463,29 @@ async fn publish(relay: &Relay, peer: PeerId, id: Id, mut r: ReadHalf<RawStream>
         Ok(generation) => generation,
         Err(why) => return write_msg(&mut w, ERROR, why.as_bytes()).await,
     };
-    write_msg(&mut w, OK, &[]).await?;
+    // Subscribers' handlers write to the publisher too, so its messages go through one writer.
+    let writer = rt::spawn(async move {
+        while let Some((kind, payload)) = out_rx.recv().await {
+            if write_msg(&mut w, kind, &payload).await.is_err() {
+                break;
+            }
+        }
+    });
+    let result = take_frames(relay, peer, id, generation, &out, r).await;
+    writer.abort();
+    result
+}
+
+/// Queues the publisher's frames for the subscribers until it closes, its stream breaks, or a
+/// newer stream of its own takes over.
+async fn take_frames(
+    relay: &Relay,
+    peer: PeerId,
+    id: Id,
+    generation: u64,
+    out: &mpsc::UnboundedSender<(u8, Vec<u8>)>,
+    mut r: ReadHalf<RawStream>,
+) -> std::io::Result<()> {
     let current = |hub: &Hub| hub.rooms.get(&id).is_some_and(|room| room.generation == generation);
     let mut asked = false;
     loop {
@@ -447,7 +493,7 @@ async fn publish(relay: &Relay, peer: PeerId, id: Id, mut r: ReadHalf<RawStream>
             Ok(Some((DATA, frame))) => {
                 let credit = relay.charge(peer, frame.len() + 5);
                 if ask_to_pay(credit, &mut asked) {
-                    write_msg(&mut w, PAY, &[]).await?;
+                    let _ = out.send((PAY, Vec::new()));
                 }
                 if credit == Credit::Out {
                     continue;
@@ -479,7 +525,7 @@ async fn publish(relay: &Relay, peer: PeerId, id: Id, mut r: ReadHalf<RawStream>
 }
 
 async fn subscribe(relay: &Relay, peer: PeerId, id: Id, mut r: ReadHalf<RawStream>, mut w: WriteHalf<RawStream>) -> std::io::Result<()> {
-    let queue = Arc::new(Queue { state: Mutex::default(), notify: Notify::new() });
+    let queue = Arc::new(Queue { peer, state: Mutex::default(), notify: Notify::new() });
     let queued = {
         let mut hub = lock_hub(&relay.hub);
         let max = hub.limits.max_subscribers;
@@ -489,6 +535,7 @@ async fn subscribe(relay: &Relay, peer: PeerId, id: Id, mut r: ReadHalf<RawStrea
             Some(room) if room.subscribers.len() >= max => Err("full"),
             Some(room) => {
                 room.subscribers.push(queue.clone());
+                let _ = room.to_publisher.send((JOINED, peer.to_bytes()));
                 Ok(queued)
             }
         }
@@ -501,6 +548,7 @@ async fn subscribe(relay: &Relay, peer: PeerId, id: Id, mut r: ReadHalf<RawStrea
     let mut hub = lock_hub(&relay.hub);
     if let Some(room) = hub.rooms.get_mut(&id) {
         room.subscribers.retain(|q| !Arc::ptr_eq(q, &queue));
+        let _ = room.to_publisher.send((LEFT, peer.to_bytes()));
     }
     let left = std::mem::take(&mut lock_queue(&queue).bytes);
     queued.fetch_sub(left, Ordering::Relaxed);
@@ -574,6 +622,7 @@ impl Default for PublishOptions {
 pub struct Publication {
     tx: mpsc::Sender<Vec<u8>>,
     ticket: watch::Receiver<Ticket>,
+    subscribers: watch::Receiver<HashSet<PeerId>>,
     cipher: ChaCha20Poly1305,
     epoch: u32,
     seq: u64,
@@ -588,6 +637,12 @@ impl Publication {
     /// Changes whenever the stream's relays change; share each new ticket.
     pub fn tickets(&self) -> watch::Receiver<Ticket> {
         self.ticket.clone()
+    }
+
+    /// Who subscribes, on any of our relays; changes as peers subscribe and leave. Relays that
+    /// predate `JOINED` don't say, so their subscribers aren't in it.
+    pub fn subscribers(&self) -> watch::Receiver<HashSet<PeerId>> {
+        self.subscribers.clone()
     }
 
     /// Sends one frame of at most [`MAX_PAYLOAD`] bytes to every subscriber. Waits while the
@@ -605,6 +660,13 @@ impl Publication {
     pub fn close(self) {}
 }
 
+/// What a link's reader reports to its [`PublishTask`].
+enum LinkEvent {
+    Broken(PeerId),
+    Joined { relay: PeerId, peer: PeerId },
+    Left { relay: PeerId, peer: PeerId },
+}
+
 /// One relay carrying our stream.
 struct Link {
     relay: PeerId,
@@ -618,13 +680,13 @@ impl Node {
     /// takes it.
     pub async fn publish(&self, options: PublishOptions) -> Result<Publication> {
         let (id, key, epoch) = (random::<16>(), random::<32>(), u32::from_be_bytes(random()));
-        let (broken_tx, broken_rx) = mpsc::unbounded_channel();
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
         let mut links = Vec::new();
         for (relay, addrs) in self.replicators(&options).await? {
             if links.len() >= options.relays.max(1) {
                 break;
             }
-            match self.attach(id, relay, addrs, &broken_tx).await {
+            match self.attach(id, relay, addrs, &events_tx).await {
                 Ok(link) => links.push(link),
                 Err(e) => tracing::debug!(%relay, error = %e, "relay didn't take the stream"),
             }
@@ -635,9 +697,20 @@ impl Node {
         let ticket = Ticket { publisher: self.peer_id, id, key, relays: links.iter().flat_map(|l| l.addrs.clone()).collect() };
         let (ticket_tx, ticket_rx) = watch::channel(ticket);
         let (tx, rx) = mpsc::channel(crate::WINDOW);
-        let task = PublishTask { node: self.downgrade(), id, options, links, broken_tx, broken_rx, ticket: ticket_tx };
+        let (subscribers_tx, subscribers_rx) = watch::channel(HashSet::new());
+        let task = PublishTask {
+            node: self.downgrade(),
+            id,
+            options,
+            links,
+            events_tx,
+            events_rx,
+            ticket: ticket_tx,
+            subscriptions: HashMap::new(),
+            subscribers: subscribers_tx,
+        };
         rt::spawn(task.run(rx));
-        Ok(Publication { tx, ticket: ticket_rx, cipher: cipher(&key), epoch, seq: 0 })
+        Ok(Publication { tx, ticket: ticket_rx, subscribers: subscribers_rx, cipher: cipher(&key), epoch, seq: 0 })
     }
 
     /// Relays that may replicate, best first, with their addresses (each ending in `/p2p/<relay>`).
@@ -678,20 +751,32 @@ impl Node {
         Ok(out)
     }
 
-    /// Opens our stream `id` on `relay`; its reader reports a break on `broken`.
-    async fn attach(&self, id: Id, relay: PeerId, addrs: Vec<Multiaddr>, broken: &mpsc::UnboundedSender<PeerId>) -> Result<Link> {
+    /// Opens our stream `id` on `relay`; its reader reports subscribers and a break on `events`.
+    async fn attach(&self, id: Id, relay: PeerId, addrs: Vec<Multiaddr>, events: &mpsc::UnboundedSender<LinkEvent>) -> Result<Link> {
         let (mut r, w) = rt::timeout(HANDSHAKE_TIMEOUT * 2, self.open_on(relay, &addrs, CREATE, id))
             .await
             .map_err(|_| Error::Replicate(format!("{relay} didn't answer")))??;
-        let (node, broken) = (self.downgrade(), broken.clone());
+        let (node, events) = (self.downgrade(), events.clone());
         let reader = rt::spawn(async move {
             let paying = AtomicBool::new(false);
-            while let Ok(Some((kind, _))) = read_msg(&mut r).await {
-                if kind == PAY {
-                    pay(&node, relay, &paying).await;
+            while let Ok(Some((kind, payload))) = read_msg(&mut r).await {
+                let peer = || PeerId::from_bytes(&payload).ok();
+                match kind {
+                    PAY => pay(&node, relay, &paying).await,
+                    JOINED => {
+                        if let Some(peer) = peer() {
+                            let _ = events.send(LinkEvent::Joined { relay, peer });
+                        }
+                    }
+                    LEFT => {
+                        if let Some(peer) = peer() {
+                            let _ = events.send(LinkEvent::Left { relay, peer });
+                        }
+                    }
+                    _ => {}
                 }
             }
-            let _ = broken.send(relay);
+            let _ = events.send(LinkEvent::Broken(relay));
         });
         Ok(Link { relay, addrs, w, reader })
     }
@@ -728,9 +813,13 @@ struct PublishTask {
     id: Id,
     options: PublishOptions,
     links: Vec<Link>,
-    broken_tx: mpsc::UnboundedSender<PeerId>,
-    broken_rx: mpsc::UnboundedReceiver<PeerId>,
+    events_tx: mpsc::UnboundedSender<LinkEvent>,
+    events_rx: mpsc::UnboundedReceiver<LinkEvent>,
     ticket: watch::Sender<Ticket>,
+    /// Subscriptions by relay and subscriber: a peer may subscribe more than once, briefly, as
+    /// it moves between relays or reconnects.
+    subscriptions: HashMap<(PeerId, PeerId), usize>,
+    subscribers: watch::Sender<HashSet<PeerId>>,
 }
 
 impl PublishTask {
@@ -750,7 +839,22 @@ impl PublishTask {
                         self.drop_link(relay);
                     }
                 }
-                Some(relay) = self.broken_rx.recv() => self.drop_link(relay),
+                Some(event) = self.events_rx.recv() => match event {
+                    LinkEvent::Broken(relay) => self.drop_link(relay),
+                    LinkEvent::Joined { relay, peer } => {
+                        *self.subscriptions.entry((relay, peer)).or_default() += 1;
+                        self.update_subscribers();
+                    }
+                    LinkEvent::Left { relay, peer } => {
+                        if let Some(n) = self.subscriptions.get_mut(&(relay, peer)) {
+                            *n -= 1;
+                            if *n == 0 {
+                                self.subscriptions.remove(&(relay, peer));
+                            }
+                        }
+                        self.update_subscribers();
+                    }
+                },
             }
             if self.links.len() < self.options.relays.max(1) && last_attempt.is_none_or(|at| at.elapsed() > RETRY * 5) {
                 last_attempt = Some(rt::Instant::now());
@@ -768,7 +872,19 @@ impl PublishTask {
             let link = self.links.remove(at);
             link.reader.abort();
             tracing::info!(%relay, "relay stopped carrying our stream");
+            // Its subscribers move to our other relays, and say so there.
+            self.subscriptions.retain(|(r, _), _| *r != relay);
+            self.update_subscribers();
         }
+    }
+
+    fn update_subscribers(&self) {
+        let now: HashSet<PeerId> = self.subscriptions.keys().map(|(_, peer)| *peer).collect();
+        self.subscribers.send_if_modified(|set| {
+            let changed = *set != now;
+            *set = now;
+            changed
+        });
     }
 
     /// Finds relays for the missing links: the ones we lost first (their subscribers wait
@@ -787,7 +903,7 @@ impl PublishTask {
             if self.links.iter().any(|l| l.relay == relay) {
                 continue;
             }
-            match node.attach(self.id, relay, addrs, &self.broken_tx).await {
+            match node.attach(self.id, relay, addrs, &self.events_tx).await {
                 Ok(link) => {
                     tracing::info!(%relay, "relay carries our stream");
                     self.links.push(link);
@@ -964,9 +1080,16 @@ mod tests {
     fn full_queues_drop_their_oldest_frames() {
         let limits = ReplicateLimits { queue_frames: 3, max_queued: 1000, ..ReplicateLimits::default() };
         let mut hub = Hub { limits, rooms: HashMap::new(), queued: Arc::default(), bucket: (0.0, rt::Instant::now()) };
-        let queue = Arc::new(Queue { state: Mutex::default(), notify: Notify::new() });
+        let queue = Arc::new(Queue { peer: PeerId::random(), state: Mutex::default(), notify: Notify::new() });
         let id = [1; 16];
-        let room = Room { publisher: PeerId::random(), generation: 0, last_frame: rt::Instant::now(), gone: None, subscribers: vec![queue.clone()] };
+        let room = Room {
+            publisher: PeerId::random(),
+            generation: 0,
+            last_frame: rt::Instant::now(),
+            gone: None,
+            subscribers: vec![queue.clone()],
+            to_publisher: mpsc::unbounded_channel().0,
+        };
         hub.rooms.insert(id, room);
         for i in 0..5u8 {
             hub.push(&id, vec![i; 100].into());
