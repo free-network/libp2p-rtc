@@ -17,7 +17,7 @@ use crate::Fail;
 /// A standalone libp2p-rtc node that apps drive over a WebSocket (see PROTOCOL.md). With
 /// `--is-relay` it also relays for other peers.
 #[derive(Parser, Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
-#[command(name = "rtc-node", version)]
+#[command(name = "rtc-node", version = crate::report::version())]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Settings {
     #[command(subcommand)]

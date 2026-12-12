@@ -42,7 +42,10 @@ channel is open (after a day at the latest)
 (`--auto-update false` turns this off; `rtc-node update` updates once). Builds from source never
 update themselves. The NixOS module seeds the nightly into its state dir and lets it update itself.
 If the node stops on a fatal error or panic, it checks for a newer nightly first and restarts
-into it if there is one.
+into it if there is one. A freshly updated binary is on trial for 10 minutes: if it crashes, or is
+killed and started again, in that time, the node puts the previous binary back and skips that
+release until the next one. `rtc-node --version` and the admin page show the commit a release
+binary was built from.
 
 The same binaries are published as container images (linux/amd64, linux/arm64, windows/amd64):
 `ghcr.io/free-network/libp2p-rtc:nightly` updates itself the same way, and `:immutable` (or

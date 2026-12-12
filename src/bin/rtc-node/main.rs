@@ -73,6 +73,9 @@ fn main() -> ExitCode {
     // Before any update: once replaced, Linux reports the running binary as "… (deleted)".
     let exe = std::env::current_exe();
     let recover = cli.command.is_none() && settings::effective_or_flags(&cli).auto_update.unwrap_or(true);
+    if let (true, Some(_), Ok(exe)) = (recover, update::ASSET, &exe) {
+        check_trial(exe);
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a tokio runtime");
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         runtime.block_on(async {
@@ -84,13 +87,44 @@ fn main() -> ExitCode {
     }))
     // The panic hook printed it, and Sentry has it.
     .unwrap_or_else(|_| Err("panicked".into()));
-    let Err(e) = result else { return ExitCode::SUCCESS };
+    let Err(e) = result else {
+        if let Ok(exe) = &exe {
+            update::pause_trial(exe);
+        }
+        return ExitCode::SUCCESS;
+    };
     eprintln!("rtc-node: {e}");
     sentry::capture_message(&format!("rtc-node: {e}"), sentry::Level::Error);
-    if let (true, Ok(exe)) = (recover, &exe) {
-        runtime.block_on(update_after_crash(exe));
+    match (recover, &exe) {
+        (true, Ok(exe)) if update::on_trial() => roll_back(exe, "crashed"),
+        (true, Ok(exe)) => runtime.block_on(update_after_crash(exe)),
+        _ => {}
     }
     ExitCode::FAILURE
+}
+
+/// A binary an update just installed that already started once without stopping cleanly (killed,
+/// segfault, OOM) goes back to its predecessor.
+fn check_trial(exe: &Path) {
+    match update::begin_trial(exe) {
+        Ok(update::Trial::Failed) => roll_back(exe, "died"),
+        Ok(update::Trial::Running) => tracing::info!(within = ?update::TRIAL, "auto-update: new binary on trial"),
+        Ok(update::Trial::None) => {}
+        Err(e) => tracing::warn!(error = %e, "auto-update: checking the trial failed"),
+    }
+}
+
+/// Puts the previous binary back and restarts into it; returns only if that fails.
+fn roll_back(exe: &Path, how: &str) {
+    tracing::error!("auto-update: the new binary {how} on trial, rolling back to the previous one");
+    if let Err(e) = update::roll_back(exe) {
+        tracing::error!(error = %e, "rolling back failed");
+        return;
+    }
+    if let Some(client) = sentry::Hub::current().client() {
+        client.flush(Some(Duration::from_secs(2)));
+    }
+    tracing::error!(error = %update::restart(exe), "restarting the previous binary failed");
 }
 
 /// A crash may be fixed in the nightly release: if there's a newer one, restart into it. Once we
@@ -117,7 +151,9 @@ async fn update_after_crash(exe: &Path) {
 }
 
 async fn update_now() -> Result<(), Fail> {
-    if update::update(&std::env::current_exe()?).await? {
+    let exe = std::env::current_exe()?;
+    update::unskip(&exe);
+    if update::update(&exe).await? {
         println!("updated to the nightly release");
     } else {
         println!("already the nightly release");
@@ -128,6 +164,14 @@ async fn update_now() -> Result<(), Fail> {
 async fn run(cli: Settings) -> Result<(), Fail> {
     // Before any update: once replaced, Linux reports the running binary as "… (deleted)".
     let exe = std::env::current_exe()?;
+    tracing::info!(version = report::version(), "starting");
+    if update::on_trial() {
+        let exe = exe.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(update::TRIAL).await;
+            update::pass_trial(&exe);
+        });
+    }
     let (terminate_tx, terminate) = watch::channel(false);
     let (updated_tx, mut updated) = watch::channel(false);
     {

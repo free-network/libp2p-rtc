@@ -67,11 +67,18 @@ pub fn init(cli: &Settings) -> Option<sentry::ClientInitGuard> {
     guard
 }
 
-/// `rtc-node@<version>`, plus the commit in CI builds, where every nightly has the same version.
+/// The crate version, plus the commit in CI builds, where every nightly has the same version.
+pub fn version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        let version = env!("CARGO_PKG_VERSION");
+        match option_env!("GITHUB_SHA") {
+            Some(sha) => format!("{version}+{}", &sha[..sha.len().min(12)]),
+            None => version.to_owned(),
+        }
+    })
+}
+
 fn release_name() -> String {
-    let version = env!("CARGO_PKG_VERSION");
-    match option_env!("GITHUB_SHA") {
-        Some(sha) => format!("rtc-node@{version}+{}", &sha[..sha.len().min(12)]),
-        None => format!("rtc-node@{version}"),
-    }
+    format!("rtc-node@{}", version())
 }

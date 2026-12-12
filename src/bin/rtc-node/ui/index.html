@@ -219,7 +219,8 @@ function renderOverview(status, relaying) {
     card('Reservations', String(status.reservations.length), status.reservations.map((r) => nameOf(admin, r)).join(', ') || 'none'),
     card('Known relays', String(status.relays.length), 'announced recently'),
     card('Traffic', `↑${formatBytes(sent)}`, `↓${formatBytes(received)} received`),
-    card('Mode', relaying ? 'Relay' : 'Node', admin.effective['onion-only'] ? 'onion-only' : (admin.effective['auto-relay'] === false ? 'auto-relay off' : 'auto-relay on')));
+    card('Mode', relaying ? 'Relay' : 'Node', admin.effective['onion-only'] ? 'onion-only' : (admin.effective['auto-relay'] === false ? 'auto-relay off' : 'auto-relay on')),
+    card('Version', admin.version.split('+')[0], admin.version.split('+')[1] ? `commit ${admin.version.split('+')[1]}` : 'built from source'));
 
   const flagged = admin.cli['is-relay'] !== undefined;
   const mode = admin.effective['is-relay'] ?? null; // unset: automatic

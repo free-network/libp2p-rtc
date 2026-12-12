@@ -64,6 +64,7 @@ pub async fn show(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<So
         ledger.accounts.keys().map(|peer| (peer.to_string(), json!(ledger.balance(peer) as f64))).collect();
     let bootstrap: Vec<String> = app.node.relay_book().relays.iter().filter(|(_, r)| r.bootstrap).map(|(id, _)| id.to_string()).collect();
     Json(json!({
+        "version": crate::report::version(),
         "configPath": app.config_path,
         "options": settings::options(),
         "balances": balances,
