@@ -145,14 +145,22 @@ so browsers dial them directly rather than all crowding onto one relay.
   protocols. They don't resume.
 - Per-message reliability options from WebRTC (`maxRetransmits`, unordered) are not offered;
   streams on QUIC don't block each other, which covers the reason those options usually exist.
-- Spore still uses the label API and has to move to its own protocols (`/spore/radio/1`, plus a
-  data channel protocol whose first message is the RTCDataChannel label).
+- Spore uses its own protocols through rtc-node: `/spore/p2p/1` for data channels and
+  `/spore/radio/1` for radio.
 
-### rtc-node (planned)
+### rtc-node
 
-A standalone node that apps drive over a WebSocket: register protocols, open channels. It
-manages reservations, credit and its relay list (`relays.json`, seeded with bootstrap relays)
-on its own. Spec: [PROTOCOL.md](PROTOCOL.md).
+A standalone node that apps drive over a WebSocket (`src/bin/rtc-node/`): register protocols,
+open channels, publish and subscribe to replicator streams. It manages reservations, credit and
+its relay list (`relays.json`, seeded with bootstrap relays) on its own. Protocol versions 1–3;
+version 3 asks the node's user before an app may use it, and keeps per-origin grants. It has an
+admin API and web UI on the same port. Spec: [PROTOCOL.md](PROTOCOL.md).
+
+Release builds update themselves from the rolling `nightly` release: hourly, by SHA-256 against
+the release's `SHA256SUMS`, restarting in place once no channel is open. The replaced binary is
+kept for a 10-minute trial; if the new one crashes, or is killed and started again, in that time,
+the old one is put back and that release skipped (`src/bin/rtc-node/update.rs`). Docker images
+come as `nightly` (self-updating) and `immutable`/`<commit>` (pinned).
 
 ### Relays and metering
 
@@ -167,16 +175,21 @@ Relay v2's defaults are sized for hole-punch coordination only (2 min, 128 KiB p
   never. Until then it refuses reservations, circuits and credit challenges, and doesn't announce
   itself. `Status::relaying` says which.
 
-That is the enforcement half of "metered". The accounting half is phase 4. "Metered" means
-**reciprocity** (bandwidth for bandwidth), not payment:
+That is the enforcement half of "metered". The accounting half is built too (`src/metering.rs`,
+protocol `/libp2p-rtc/metering/1`). "Metered" means **reciprocity** (bandwidth for bandwidth),
+not payment:
 
-- **Receipts.** Every N MiB the relayed peer signs `(relay, circuit id, cumulative bytes)` with
-  its libp2p key. The relay closes the circuit if receipts stop arriving. Cumulative counters
-  make receipts idempotent and replay-safe.
-- **Ledger.** Each node keeps a bilateral credit ledger per peer: bytes relayed for them minus
-  bytes they relayed for us. Relays serve peers in credit order, new identities get a small
-  free allowance. Bilateral only: a global score built from published receipts is open to
-  Sybil peers vouching for each other.
+- **Receipts.** Every second, a peer that sent anything through a relay signs `(relay, payer,
+  epoch, cumulative bytes)` with its libp2p key and sends it to the relay. Cumulative counters
+  make receipts idempotent and replay-safe; the epoch is random per run.
+- **Ledger.** Each node keeps a bilateral credit ledger per peer (`ledger.json` in rtc-node):
+  what the peer gave us (bytes it relayed for us, or bought with proof-of-work) minus bytes we
+  relayed for it. We relay for a peer while its balance plus the free allowance (16 MiB) is
+  positive. Bilateral only: a global score built from published receipts is open to Sybil peers
+  vouching for each other.
+- **Proof-of-work.** A peer out of credit buys more by solving a SHA-256 challenge from the relay
+  (1 byte per hash by default: CPU is cheap next to bandwidth). The hash covers the relay's and
+  the payer's peer ids, so work can't be passed on. See *Relay discovery* for when nodes pay.
 - **Cross-peer credit (later, only if needed).** If "I relayed for A, so B should relay for me"
   turns out to matter, gossip receipts and compute a peer's credit as the max-flow from us to
   them over receipt edges (BarterCast-style). Sybils can't mint credit beyond what honest peers
@@ -185,9 +198,6 @@ That is the enforcement half of "metered". The accounting half is phase 4. "Mete
   unverifiable where receipts are proof; free identities and colluding "power nodes" capture
   the global score; and it needs a DHT of score managers we don't have.
 - **Relay choice:** relays where we have credit first, then lowest RTT.
-- **Hook point.** libp2p-relay's rate limiters are a `RateLimiter` trait checked on every
-  reservation/circuit; the ledger plugs in there. Byte counting needs a wrapper around the relay
-  behaviour (circuit bytes aren't exposed), or a fork of `libp2p-relay`.
 
 ### Audio (phase 3)
 
@@ -198,7 +208,13 @@ libp2p's QUIC transport doesn't expose datagrams, so there is no unreliable path
   block each other, so file transfer can't stall audio; a lost packet still delays the audio
   stream itself (~1 RTT).
 - Later: QUIC datagram support in `libp2p-quic` (upstream patch) and a datagram channel type.
-- Radio fan-out through relays (one upload, many listeners) fits the relay model once metering exists.
+- **Replicator streams (built, `src/replicate.rs`):** radio fan-out through relays. The
+  publisher uploads once; the relay copies each frame to every subscriber, end-to-end encrypted
+  under a key only the stream's ticket carries. A subscriber that can't keep up loses its oldest
+  frames, so nobody waits for it. Relays charge publisher and subscribers from the same credit,
+  serve it by default, and cap all queues at 64 MiB in total. A stream moves to another relay
+  when its relay goes away. Spore's radio uses it, falling back to direct channels. Wire format:
+  PROTOCOL.md, *Replicator streams*; design notes: `plans/replicator.md`.
 
 ### Tor (phase 6, built, always on)
 
@@ -252,11 +268,10 @@ Browsers (wasm) have no Tor.
 1. **Core (built).** Node, direct + relayed dialling, reservations, DCUtR, AutoNAT,
    channels, relay limits. Tested on loopback and in a NixOS VM test over real cone and
    symmetric NATs (`nix/vm-test.nix`): direct, hole punch, relay fallback, relay quota.
-2. **Spore backend.** Tauri commands wrapping `Node`, a third backend behind the
-   `RTCPeerConnection` shim (`src/lib/rtc.ts`), `PeerInfo` in the directory contract gains
-   `peer_id`, addrs and relay offer. Keypair persisted in app data.
-3. **Audio** over streams as above.
-4. **Metering**: receipts, ledger, relay selection by credit and RTT.
+2. **Spore backend (built).** Spore drives an rtc-node (its own, or a local one) over protocol
+   v3, on its own protocols.
+3. **Audio (built)** over streams as above, and radio over replicator streams.
+4. **Metering (built)**: receipts, ledger, proof-of-work, relay selection by credit and RTT.
 5. **Datagrams** upstream.
 6. **Tor (built, always on)** on `arti-client`, with onion-only mode; every node, relays
    included, publishes an onion address. Open: signalling over Tor.
@@ -272,6 +287,6 @@ Browsers (wasm) have no Tor.
   around 70%), so relay supply decides whether this works.
 - A second network stack next to the Freenet node: separate port and NAT mappings, separate
   identity unless the libp2p key is bound to the spore identity in the directory contract.
-- Browsers can't join without libp2p's WebRTC/WebTransport transports, which only reach public
-  nodes; WebRTC stays the fallback for browser peers.
+- Browsers join over secure websockets only, so they depend on nodes with nodetrust
+  certificates and on relays: two browsers always talk through a relay circuit.
 - Decided: "metered" is reciprocity, not payment (no payment channels in phase 4).

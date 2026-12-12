@@ -220,7 +220,8 @@ jobs:
       - name: Build
         run: |
           nix build .#web
-          nix shell --inputs-from . nixpkgs#pandoc nixpkgs#nodejs -c site/build.sh result _site
+          nix build .#slides -o slides
+          nix shell --inputs-from . nixpkgs#pandoc nixpkgs#nodejs -c site/build.sh result _site slides
 
       - name: Upload
         uses: actions/upload-pages-artifact@v5

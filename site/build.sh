@@ -5,7 +5,9 @@
 #   sdk/           TypeDoc of @libp2p-rtc/web
 #   web/           the SDK itself (dist/, pkg/), importable from the site, and its npm tarball
 #   examples/call/ the call example; ?node=browser loads ../../web/dist/index.js
-# $1 is the built SDK package (default: result, from `nix build .#web`).
+#   slides/        the contributor deck (docs/slides), if $3 is given
+# $1 is the built SDK package (default: result, from `nix build .#web`); $3 the built deck
+# (`nix build .#slides`).
 # Needs pandoc and npm.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -25,6 +27,13 @@ chmod -R u+w "$out/web"
 
 (cd "$root/examples/call" && cp index.html *.js README.md "$out/examples/call/")
 rm -f "$out/examples/call/"playwright*.js
+
+if [ -n "${3:-}" ]; then
+  mkdir -p "$out/slides"
+  cp "$3"/design.html "$out/slides/index.html"
+  cp "$3"/design.pdf "$3"/design-*.svg "$out/slides/"
+  chmod -R u+w "$out/slides"
+fi
 
 # TypeDoc reads the TypeScript, which imports the wasm-bindgen typings from ../pkg.
 work=$(mktemp -d) && trap 'rm -rf "$work"' EXIT

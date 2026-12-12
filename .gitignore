@@ -6,3 +6,4 @@ result-*
 /examples/call/test-results
 /examples/call/playwright-report
 /_site
+/slides

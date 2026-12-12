@@ -36,6 +36,8 @@ the channel running.
   needs, and the node's user allows it once, from a popup or a redirect.
 - **[Browser SDK API](sdk/):** `@libp2p-rtc/web`. The API reference is generated from its
   TypeScript.
+- **[Contributor slides](slides/)** ([PDF](slides/design.pdf)): the protocol and the moving
+  parts, subsystem by subsystem, with diagrams.
 - **[Lag dashboard](https://libp2p-rtc-lag.mkg20001.net/):** how nodes reach each other across
   the network: round-trip and connect times by path, hole punching, and relay health. Nodes
   report anonymously, over Tor ([what is sent](protocol.html#lag-reports)).
@@ -54,7 +56,8 @@ the channel running.
 - **rtc-node:**
   - static binaries for Linux, macOS and Windows, in the
     [nightly release](https://github.com/free-network/libp2p-rtc/releases/tag/nightly);
-  - a container image, `ghcr.io/free-network/libp2p-rtc:nightly`;
+  - container images: `ghcr.io/free-network/libp2p-rtc:nightly` updates itself, `:immutable`
+    doesn't;
   - [Docker Compose examples](https://github.com/free-network/libp2p-rtc/tree/trunk/examples/docker)
     for a relay and for a plain node.
 - **Source:** [github.com/free-network/libp2p-rtc](https://github.com/free-network/libp2p-rtc).

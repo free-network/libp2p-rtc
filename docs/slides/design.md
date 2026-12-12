@@ -62,7 +62,7 @@ style: |
 
 For contributors: the protocol, the moving parts, and why they are built that way.
 
-<span class="muted">Source of truth: <a href="../../DESIGN.md">DESIGN.md</a>, <a href="../../PROTOCOL.md">PROTOCOL.md</a> and the code. This deck follows the code where they differ.</span>
+<span class="muted">Source of truth: <a href="https://github.com/free-network/libp2p-rtc/blob/trunk/DESIGN.md">DESIGN.md</a>, <a href="https://github.com/free-network/libp2p-rtc/blob/trunk/PROTOCOL.md">PROTOCOL.md</a> and the code. This deck follows the code where they differ.</span>
 
 <!--
 Each section maps to a part of DESIGN.md or PROTOCOL.md (named on the slides).
