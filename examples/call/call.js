@@ -83,6 +83,7 @@ function nameOf(peer) {
 
 async function connect() {
   const inPage = nodeUrl === 'browser';
+  $('identities').hidden = !inPage; // a local rtc-node is the identity, whatever the browser
   $('status').textContent = inPage ? 'starting the node in this page…' : `connecting to ${nodeUrl}…`;
   try {
     node = inPage ? await startInPage(params) : await RtcNode.connect(nodeUrl, {
