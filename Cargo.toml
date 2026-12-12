@@ -17,6 +17,7 @@ libp2p-stream = { path = "vendor/libp2p-stream" }
 [dependencies]
 axum = { version = "0.8.9", features = ["ws"], optional = true }
 clap = { version = "4.6.10", features = ["derive"], optional = true }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 data-encoding = "2"
 futures = "0.3"
 futures-timer = "3"

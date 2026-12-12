@@ -41,6 +41,8 @@ pub use channel::{
 };
 pub mod metering;
 pub mod probe;
+pub mod replicate;
+pub use replicate::{Frame, PublishOptions, Publication, ReplicateLimits, Subscription, Ticket};
 use metering::{Ledger, Receipt, Terms};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -104,6 +106,10 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("metering: {0}")]
     Metering(String),
+    #[error("replicate: {0}")]
+    Replicate(String),
+    #[error("invalid ticket: {0}")]
+    BadTicket(String),
     #[error("the node has shut down")]
     Shutdown,
 }
@@ -121,6 +127,10 @@ pub struct RelayLimits {
     /// What peers owe for being relayed: free allowance and proof-of-work price. Reservations and
     /// circuits from peers whose balance is used up are refused until they repay.
     pub terms: Terms,
+    /// Replicator streams (see [`replicate`]); `None` doesn't serve them. Relays from before
+    /// replication announce none.
+    #[serde(default)]
+    pub replicate: Option<ReplicateLimits>,
 }
 
 impl Default for RelayLimits {
@@ -133,6 +143,7 @@ impl Default for RelayLimits {
             max_circuits_per_peer: 4,
             max_reservations: 128,
             terms: Terms::default(),
+            replicate: Some(ReplicateLimits::default()),
         }
     }
 }
@@ -624,6 +635,10 @@ impl Node {
             None => event_rx,
         };
         // An onion-only node's timing would give it away, and it has no clearnet to move to.
+        let replicate = config.relay.as_ref().filter(|_| !onion_only).and_then(|l| Some((l.replicate.clone()?, l.terms.clone())));
+        if let Some((limits, terms)) = replicate {
+            replicate::serve(&node, limits, terms)?;
+        }
         if !onion_only {
             probe::serve(&node)?;
             if let Some(every) = config.tor_upgrade_every {

@@ -1,0 +1,207 @@
+//! Replicator streams on loopback: one publisher, a relay, several subscribers.
+
+use std::time::Duration;
+
+use libp2p_rtc::metering::Terms;
+use libp2p_rtc::{Config, Frame, Keypair, Multiaddr, Node, PublishOptions, RelayLimits, Subscription, Ticket};
+use tokio::time::timeout;
+
+const T: Duration = Duration::from_secs(20);
+
+fn config() -> Config {
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
+    let mut config = Config::new(Keypair::generate_ed25519());
+    // Tor never reaches the network in tests.
+    let dir = std::env::temp_dir().join("libp2p-rtc-tests").join(config.keypair.public().to_peer_id().to_string());
+    config.onion = libp2p_rtc::OnionConfig { offline: true, ..libp2p_rtc::OnionConfig::in_dir(dir) };
+    (config.upnp, config.mdns, config.mesh_peers, config.relay) = (false, false, 0, None);
+    config.dns = false;
+    config.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+    config
+}
+
+/// A relay that replicates, and the address (with `/p2p`) to publish on.
+async fn relay(limits: RelayLimits) -> (Node, Multiaddr) {
+    let mut relay_config = config();
+    relay_config.relay = Some(limits);
+    relay_config.relay_only_when_reachable = false;
+    let (relay, _events) = Node::start(relay_config).await.unwrap();
+    let addr = relay.listen_addrs().await.unwrap().remove(0);
+    (relay, addr)
+}
+
+/// Relay limits with credit to spare: only the metering test runs out.
+fn generous() -> RelayLimits {
+    RelayLimits { terms: Terms { free_allowance: 1 << 30, ..Terms::default() }, ..RelayLimits::default() }
+}
+
+async fn node() -> Node {
+    Node::start(config()).await.unwrap().0
+}
+
+async fn publish(node: &Node, relay: &Multiaddr) -> libp2p_rtc::Publication {
+    let options = PublishOptions { candidates: vec![relay.clone()], ..PublishOptions::default() };
+    timeout(T, node.publish(options)).await.expect("timed out").unwrap()
+}
+
+async fn subscribe(node: &Node, ticket: &Ticket) -> Subscription {
+    timeout(T, node.subscribe(ticket)).await.expect("timed out").unwrap()
+}
+
+async fn next(sub: &mut Subscription) -> Option<Frame> {
+    timeout(T, sub.next()).await.expect("timed out").map(|f| f.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_subscriber_gets_every_frame_in_order() {
+    let (_relay, relay_addr) = relay(generous()).await;
+    let publisher = node().await;
+    let mut publication = publish(&publisher, &relay_addr).await;
+    let ticket = Ticket::decode(&publication.ticket().encode()).unwrap();
+    assert_eq!(ticket.relays, vec![relay_addr.clone()]);
+
+    let listeners = [node().await, node().await, node().await];
+    let mut readers = Vec::new();
+    for listener in &listeners {
+        let mut sub = subscribe(listener, &ticket).await;
+        readers.push(tokio::spawn(async move {
+            for i in 0..100u32 {
+                assert_eq!(next(&mut sub).await, Some(Frame::Data(i.to_be_bytes().to_vec())));
+            }
+            assert_eq!(next(&mut sub).await, None, "the publisher's close ends the stream");
+        }));
+    }
+    for i in 0..100u32 {
+        publication.send(&i.to_be_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await; // live: paced, like audio frames
+    }
+    publication.close();
+    for reader in readers {
+        reader.await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_subscriber_loses_frames_and_slows_nobody() {
+    let (_relay, relay_addr) = relay(generous()).await;
+    let publisher = node().await;
+    let mut publication = publish(&publisher, &relay_addr).await;
+    let ticket = publication.ticket();
+    let (fast_node, slow_node) = (node().await, node().await);
+    let mut fast = subscribe(&fast_node, &ticket).await;
+    let mut slow = subscribe(&slow_node, &ticket).await;
+
+    // 32 MiB in 32 KiB frames: far beyond what the slow subscriber's buffers hold.
+    const FRAMES: u32 = 1024;
+    let reading = tokio::spawn(async move {
+        for i in 0..FRAMES {
+            match next(&mut fast).await {
+                Some(Frame::Data(data)) => assert_eq!(data[..4], i.to_be_bytes()),
+                other => panic!("the fast subscriber got {other:?} at {i}"),
+            }
+        }
+    });
+    let frame = |i: u32| [&i.to_be_bytes()[..], &[0u8; 32 * 1024 - 4]].concat();
+    timeout(T, async {
+        for i in 0..FRAMES {
+            publication.send(&frame(i)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await; // ~16 MB/s, paced
+        }
+    })
+    .await
+    .expect("the publisher was held back");
+    timeout(T, reading).await.expect("timed out").unwrap();
+
+    // The slow one reads now: frames, a gap where the relay dropped some, and the latest ones.
+    publication.close();
+    let (mut data, mut lost) = (0u64, 0u64);
+    while let Some(frame) = next(&mut slow).await {
+        match frame {
+            Frame::Data(_) => data += 1,
+            Frame::Gap(n) => lost += n,
+        }
+    }
+    assert!(lost > 0, "the slow subscriber lost frames");
+    assert_eq!(data + lost, u64::from(FRAMES), "every frame arrived or was counted as lost");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_ticket_opens_the_stream() {
+    let (_relay, relay_addr) = relay(generous()).await;
+    let publisher = node().await;
+    let mut publication = publish(&publisher, &relay_addr).await;
+    let listener = node().await;
+
+    let unknown = Ticket { id: [0; 16], ..publication.ticket() };
+    let error = timeout(T, listener.subscribe(&unknown)).await.expect("timed out").err().expect("no such stream");
+    assert!(error.to_string().contains("unknown"), "{error}");
+
+    let wrong_key = Ticket { key: [0; 32], ..publication.ticket() };
+    let mut sub = subscribe(&listener, &wrong_key).await;
+    publication.send(b"secret").await.unwrap();
+    let error = timeout(T, sub.next()).await.expect("timed out").unwrap().expect_err("can't decrypt");
+    assert!(error.to_string().contains("wrong key"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_publisher_takes_its_stream_back_after_a_break() {
+    let (relay, relay_addr) = relay(generous()).await;
+    let publisher = node().await;
+    let mut publication = publish(&publisher, &relay_addr).await;
+    let listener = node().await;
+    let mut sub = subscribe(&listener, &publication.ticket()).await;
+    publication.send(b"before").await.unwrap();
+    assert_eq!(next(&mut sub).await, Some(Frame::Data(b"before".to_vec())));
+
+    // The relay drops the publisher; within the grace period it creates the stream again.
+    relay.disconnect(publisher.peer_id()).await.unwrap();
+    let tickets = publication.tickets();
+    timeout(T, async {
+        loop {
+            let _ = publication.send(b"again").await;
+            match timeout(Duration::from_millis(200), sub.next()).await {
+                Ok(Some(Ok(Frame::Data(d)))) if d == b"again" => break,
+                Ok(Some(Ok(_))) | Err(_) => {}
+                other => panic!("subscription ended: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the stream never came back");
+    assert!(!tickets.has_changed().unwrap(), "same relay, same ticket");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscribers_pay_for_what_they_receive() {
+    // 256 KiB free, then proof-of-work at 4 KiB per expected hash.
+    let terms = Terms { free_allowance: 256 * 1024, pow_bytes_per_hash: 4096, ..Terms::default() };
+    let (relay, relay_addr) = relay(RelayLimits { terms, ..RelayLimits::default() }).await;
+    let publisher = node().await;
+    let mut publication = publish(&publisher, &relay_addr).await;
+    let listener = node().await;
+    let mut sub = subscribe(&listener, &publication.ticket()).await;
+
+    // 2 MiB in 16 KiB frames, slowly enough that the subscriber keeps up, paying as it goes.
+    let frame = vec![1u8; 16 * 1024];
+    let sending = tokio::spawn(async move {
+        for _ in 0..128 {
+            publication.send(&frame).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        publication.close();
+    });
+    let mut data = 0u64;
+    while let Some(frame) = next(&mut sub).await {
+        if let Frame::Data(_) = frame {
+            data += 1;
+        }
+    }
+    sending.await.unwrap();
+    // The allowance covers 16 frames; paying when credit runs low keeps the rest coming.
+    assert!(data > 32, "delivery went on past the free allowance once paid: {data} frames");
+    let ledger = relay.ledger();
+    let account = |peer| ledger.accounts.get(&peer).cloned().unwrap_or_default();
+    assert!(account(listener.peer_id()).replicated > 256 * 1024, "the relay charged the subscriber");
+    assert!(account(listener.peer_id()).pow_credit > 0, "the subscriber paid with proof-of-work");
+    assert!(account(publisher.peer_id()).replicated > 0, "and the publisher for its upload");
+}

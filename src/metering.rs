@@ -174,13 +174,16 @@ pub struct Account {
     /// Credit we bought from them with proof-of-work.
     #[serde(default)]
     pub pow_paid: u64,
+    /// Bytes we replicated for them, as a relay (see `replicate`): counted by us, no receipts.
+    #[serde(default)]
+    pub replicated: u64,
 }
 
 impl Account {
     /// Positive: they've given us more than we've given them.
     pub fn balance(&self) -> i128 {
         let given: u64 = self.relayed_for_us.values().sum::<u64>().saturating_add(self.pow_credit);
-        let taken: u64 = self.relayed_for_them.values().sum::<u64>().saturating_add(self.pow_paid);
+        let taken: u64 = self.relayed_for_them.values().sum::<u64>().saturating_add(self.pow_paid).saturating_add(self.replicated);
         i128::from(given) - i128::from(taken)
     }
 }
@@ -242,6 +245,11 @@ impl Ledger {
         }
         self.challenges.insert(nonce, (challenge.clone(), now.checked_add(terms.challenge_ttl)));
         Ok(challenge)
+    }
+
+    /// Records bytes we replicated for `peer`, as a relay.
+    pub fn record_replicated(&mut self, peer: PeerId, bytes: u64) {
+        self.accounts.entry(peer).or_default().replicated += bytes;
     }
 
     /// Records credit we bought from `relay` with proof-of-work.

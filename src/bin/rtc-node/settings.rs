@@ -202,6 +202,15 @@ pub struct Settings {
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_pow_bytes: Option<u64>,
+    /// Replicate live streams for peers: one upload in, a copy to each subscriber, metered like
+    /// circuits [default: true].
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replicate: Option<bool>,
+    /// Bytes per second all replicated streams may send to subscribers together [default: unlimited].
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replicate_rate: Option<u64>,
 
     /// Ignored: Tor is always on. Kept so existing configs and command lines still work.
     #[arg(long, num_args = 0..=1, default_missing_value = "true", hide = true)]
@@ -310,6 +319,7 @@ impl Settings {
                 max_pow_bytes: self.max_pow_bytes.unwrap_or(t.max_pow_bytes),
                 ..t
             },
+            replicate: self.replicate.unwrap_or(true).then(|| libp2p_rtc::ReplicateLimits { rate: self.replicate_rate, ..Default::default() }),
         }
     }
 
