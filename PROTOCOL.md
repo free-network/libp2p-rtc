@@ -67,6 +67,8 @@ back in any order. `hello` must be the first request; anything sent before it is
 | `register` | `protocol`, `framing?`, `purpose?` | `{}` |
 | `unregister` | `protocol` | `{}` |
 | `open` | `peer`, `protocol`, `hint?`, `framing?`, `kind?`, `purpose?` | `ch` |
+| `publish` | `relays?`, `via?` | `ch`, `ticket`: a live stream, send-only (see *Replicator streams*) |
+| `subscribe` | `ticket` | `ch`: a live stream, receive-only |
 | `close` | `ch` | `{}`: half-close, we send nothing more |
 | `reset` | `ch` | `{}`: abort both directions |
 | `status` | | the node's `Status` (connections, reservations, traffic, relays) |
@@ -104,6 +106,8 @@ reply, or after its `incoming` event for inbound channels.
 {"ev":"resumed","ch":9}               // reconnected; nothing was lost
 {"ev":"closed","ch":9,"error":null}   // finished: id is free. error: null or {code, message}
 {"ev":"hint","hint":"rtc1.…"}         // our addresses changed: publish the new hint
+{"ev":"ticket","ch":3,"ticket":"rts1.…"} // a published stream moved relays: share the new ticket
+{"ev":"gap","ch":5,"lost":3}          // a subscription lost 3 frames before the next one
 {"ev":"node","event":{"type":"connected","peer":"…","relayed":true,"addr":"…"}}
 ```
 
@@ -270,6 +274,61 @@ Pages with an opaque origin (sandboxed frames without `allow-same-origin`, some 
 with `forbidden`, whatever credential it carries.
 
 `/v1` and `/v2` are unchanged: their `--allow-origin` list and `--token`.
+
+## Replicator streams
+
+One-to-many live streams: the publisher uploads once to a relay, and the relay copies every frame
+to each subscriber. Subscribers only need to reach the relay, which browsers do over secure
+websockets. Made for live media: a subscriber that can't keep up loses frames, and nobody waits
+for it.
+
+- **`publish`** picks relays (our reserved ones first, then announced and known ones that
+  replicate) or uses `via`, relay addresses ending in `/p2p/<relay>`. `relays` (1 to 4, default
+  1) is how many carry the stream. The reply's `ticket` (`rts1.…`) is what subscribers need:
+  the stream's id, its key and the relays' addresses. Share it like a hint. Whoever has it can
+  listen.
+- **Sending:** binary frames on the channel as usual, at most 65508 bytes each, with the usual
+  credit. Credit comes back once the node has handed the frame to the relays.
+- **`close`** ends the stream: subscribers get `eof` once the frames before it are out.
+- **If a relay goes away,** the node moves the stream to another relay and sends a `ticket`
+  event; share the new ticket. If the relay comes back within 30 s, the node takes its stream
+  over again there, and subscribers see only a `gap`.
+- **`subscribe`** fails with `bad_ticket` or `replicate_failed` (e.g. `unknown`: no relay in the
+  ticket has the stream). Frames arrive as binary messages, losses as `gap` events, the end as
+  `eof` then `closed`. If the relay connection breaks, the node subscribes again on the
+  ticket's relays for a minute before the channel closes with `replicate_failed`. Sending on a
+  subscription is a protocol error.
+- **Cost:** the relay charges the publisher for what it uploads and each subscriber for what it
+  receives, from the same credit as relayed circuits. It asks for proof-of-work once credit runs
+  low, before frames are dropped; the node pays by itself.
+
+**Wire** (`/libp2p-rtc/replicate/1`), for other implementations: messages of `u8 kind`, `u32
+len` (big-endian) and `len` bytes, at most 64 KiB. Kinds:
+
+| kind | name | from | payload |
+|---|---|---|---|
+| 1 | `CREATE` | publisher | 16-byte stream id, chosen by the publisher |
+| 2 | `SUBSCRIBE` | subscriber | 16-byte stream id |
+| 3 | `OK` | relay | |
+| 4 | `ERROR` | relay | `taken`, `full`, `unknown` or `off`, then the stream closes |
+| 5 | `DATA` | publisher, relay | one frame, forwarded unchanged |
+| 6 | `END` | relay | the publisher closed its stream |
+| 7 | `PAY` | relay | credit is running out: buy some (`/libp2p-rtc/metering/1`) |
+
+- **Frames:** inside `DATA`, `u64 seq ‖ u32 epoch` (the nonce, in clear) then ChaCha20-Poly1305
+  ciphertext under the ticket's key. `seq` counts from 0 per publication, and `epoch` is
+  random per publication. A subscriber reports the gaps in `seq` as lost frames, and drops
+  frames it has seen.
+- **Ownership:** the relay ties an id to the peer that created it; another peer's `CREATE` gets
+  `taken`.
+  - **Broken stream:** if the publisher's stream breaks, its `CREATE` within 30 s takes the id
+    over again.
+  - **Clean close:** if the publisher closes its stream, subscribers get `END`.
+  - **Idle:** a stream without frames for 60 s ends.
+- **Relay limits** (announced with its relay limits as `replicate`):
+  - 256 streams, 4 per publisher, 64 subscribers per stream;
+  - a queue of 32 frames or 256 KiB per subscriber, and 64 MiB for all of them together. When a
+    queue is full, its oldest frames are dropped.
 
 ## Channel wire format
 
@@ -439,7 +498,8 @@ lists them all:
 - **Relaying for others:** `is-relay` (unset: while a public IP address is confirmed; `true`:
   always; `false`: never) plus its limits (`max-circuit-bytes`, `max-circuit-secs`,
   `max-circuits`, `max-circuits-per-peer`, `max-reservations`, `free-allowance`,
-  `pow-bytes-per-hash`, `max-pow-bytes`).
+  `pow-bytes-per-hash`, `max-pow-bytes`). `replicate` (default on) serves replicator streams
+  while relaying; `replicate-rate` caps their bytes per second to subscribers (default unlimited).
 - **Browsers:** `nodetrust` (default on, never in onion-only mode), `nodetrust-issuer`,
   `wss-listen` (default `/ip4/0.0.0.0/tcp/4443/tls/ws`). See *Secure websockets*.
 - **Tor** (always on: every node hosts an onion service and dials onion addresses as the last

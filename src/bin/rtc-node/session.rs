@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures::{AsyncReadExt, AsyncWriteExt, SinkExt, StreamExt};
-use libp2p_rtc::{Channel, ChannelState, CloseReason, Error, Node, PeerId, RawStream, TorPolicy, MAX_MESSAGE, WINDOW};
+use libp2p_rtc::{
+    Channel, ChannelState, CloseReason, Error, Frame, Node, PeerId, PublishOptions, Publication, RawStream, Subscription, Ticket, TorPolicy,
+    MAX_MESSAGE, WINDOW,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -39,6 +42,8 @@ impl From<Error> for ApiError {
             Error::NotFound(_) => "not_found",
             Error::BadHint(_) => "bad_hint",
             Error::OpenChannel(_) => "open_failed",
+            Error::BadTicket(_) => "bad_ticket",
+            Error::Replicate(_) => "replicate_failed",
             Error::Channel(reason) => return reason.clone().into(),
             Error::Shutdown => "shutdown",
             _ => "internal",
@@ -123,6 +128,10 @@ impl Onion {
 enum Opened {
     Messages(Channel),
     Raw(RawStream),
+    /// Send-only: a stream we publish through relays.
+    Publication(Publication),
+    /// Receive-only: a stream we listen to.
+    Subscription(Subscription, PeerId),
 }
 
 /// What tasks report back to the session loop.
@@ -439,6 +448,36 @@ impl Session {
                 tokio::spawn(async move {
                     let opened = open(&node, peer, hint.as_deref(), &protocol, raw, policy).await;
                     let _ = ctl.send(Ctl::Opened { id, protocol, purpose, ident, opened });
+                });
+            }
+            "publish" => {
+                let relays = match request.get("relays") {
+                    None | Some(Value::Null) => 1,
+                    Some(n) => n.as_u64().filter(|n| (1..=4).contains(n)).ok_or_else(|| api_error("bad_request", "relays must be 1 to 4"))? as usize,
+                };
+                let candidates = match request.get("via") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(addrs)) => addrs
+                        .iter()
+                        .map(|a| a.as_str().and_then(|a| a.parse().ok()))
+                        .collect::<Option<Vec<libp2p_rtc::Multiaddr>>>()
+                        .ok_or_else(|| api_error("bad_request", "via must list multiaddrs ending in /p2p/<relay>"))?,
+                    Some(_) => return Err(api_error("bad_request", "via must be an array")),
+                };
+                let node = self.node_as(request)?;
+                let ident = Self::parse_as(request)?.unwrap_or(As::Regular);
+                tokio::spawn(async move {
+                    let opened = node.publish(PublishOptions { relays, candidates }).await.map(Opened::Publication).map_err(Into::into);
+                    let _ = ctl.send(Ctl::Opened { id, protocol: libp2p_rtc::replicate::PROTOCOL.into(), purpose: None, ident, opened });
+                });
+            }
+            "subscribe" => {
+                let ticket = Ticket::decode(str_field("ticket")?)?;
+                let node = self.node_as(request)?;
+                let ident = Self::parse_as(request)?.unwrap_or(As::Regular);
+                tokio::spawn(async move {
+                    let opened = node.subscribe(&ticket).await.map(|s| Opened::Subscription(s, ticket.publisher)).map_err(Into::into);
+                    let _ = ctl.send(Ctl::Opened { id, protocol: libp2p_rtc::replicate::PROTOCOL.into(), purpose: None, ident, opened });
                 });
             }
             "close" | "reset" => {
@@ -789,7 +828,8 @@ impl Session {
     }
 
     async fn finish(&mut self, ch: u32, error: Option<ApiError>) {
-        if self.channels.remove(&ch).is_some() {
+        if let Some(entry) = self.channels.remove(&ch) {
+            entry.reader.abort();
             self.send_json(json!({ "ev": "closed", "ch": ch, "error": error })).await;
         }
     }
@@ -802,9 +842,17 @@ impl Session {
         let (peer, framing) = match &opened {
             Opened::Messages(channel) => (channel.peer(), "messages"),
             Opened::Raw(stream) => (stream.peer(), "raw"),
+            Opened::Publication(_) => (self.app.node.peer_id(), "messages"),
+            Opened::Subscription(_, publisher) => (*publisher, "messages"),
         };
         match reply_to {
-            Some(id) => self.reply(id, json!({ "ch": ch })).await,
+            Some(id) => {
+                let mut ok = json!({ "ch": ch });
+                if let Opened::Publication(publication) = &opened {
+                    ok["ticket"] = publication.ticket().encode().into();
+                }
+                self.reply(id, ok).await
+            }
             None => {
                 let mut event = json!({ "ev": "incoming", "ch": ch, "peer": peer.to_string(), "protocol": protocol, "framing": framing });
                 if self.version >= 2 {
@@ -813,6 +861,7 @@ impl Session {
                 self.send_json(event).await;
             }
         }
+        let subscription = matches!(opened, Opened::Subscription(..));
         // The window plus room for close and reset.
         let (tx, rx) = mpsc::channel(WINDOW + 2);
         let (out, ctl) = (self.out.clone(), self.ctl.clone());
@@ -828,11 +877,24 @@ impl Session {
                 tokio::spawn(write_raw(ch, write, rx, ctl.clone()));
                 (tokio::spawn(read_raw(ch, read, out, ctl)).abort_handle(), Some((false, false)))
             }
+            Opened::Publication(publication) => {
+                let tickets = publication.tickets();
+                tokio::spawn(write_publication(ch, publication, rx, ctl));
+                (tokio::spawn(announce_tickets(ch, tickets, out)).abort_handle(), None)
+            }
+            Opened::Subscription(subscription, _) => {
+                tokio::spawn(write_nothing(ch, rx, ctl.clone()));
+                (tokio::spawn(read_subscription(ch, subscription, out, ctl)).abort_handle(), None)
+            }
         };
         let tagger = self.node_of(ident).unwrap_or_else(|_| self.app.node.clone());
         let _purpose = purpose.map(|p| tagger.tag(peer, p));
-        self.channels.insert(ch, ChanEntry { tx, credit: WINDOW, reader, raw, _open: OpenChannel::new(), _purpose });
-        self.send_json(json!({ "ev": "credit", "ch": ch, "messages": WINDOW })).await;
+        // A subscription is receive-only: no credit, so sending on it is a protocol error.
+        let credit = if subscription { 0 } else { WINDOW };
+        self.channels.insert(ch, ChanEntry { tx, credit, reader, raw, _open: OpenChannel::new(), _purpose });
+        if credit > 0 {
+            self.send_json(json!({ "ev": "credit", "ch": ch, "messages": credit })).await;
+        }
     }
 
     fn teardown(&mut self) {
@@ -987,6 +1049,60 @@ async fn read_messages(
     let error = match state.borrow().clone() {
         ChannelState::Closed(Some(reason)) => Some(reason.into()),
         _ => None,
+    };
+    let _ = ctl.send(Ctl::Gone { ch, error });
+}
+
+/// Sends the client's frames into a publication; `close` (or the session ending) ends the stream.
+async fn write_publication(ch: u32, mut publication: Publication, mut rx: mpsc::Receiver<WriteCmd>, ctl: mpsc::UnboundedSender<Ctl>) {
+    let mut credit = CreditBack { ch, pending: 0, ctl: ctl.clone() };
+    let error = loop {
+        match rx.recv().await {
+            Some(WriteCmd::Data(frame)) => {
+                if let Err(e) = publication.send(&frame).await {
+                    break Some(e.into());
+                }
+                credit.one(rx.is_empty());
+            }
+            Some(WriteCmd::Close | WriteCmd::Reset) | None => break None,
+        }
+    };
+    publication.close();
+    let _ = ctl.send(Ctl::Gone { ch, error });
+}
+
+/// Tells the client when a publication moved to other relays: it shares the new ticket.
+async fn announce_tickets(ch: u32, mut tickets: tokio::sync::watch::Receiver<Ticket>, out: mpsc::Sender<Message>) {
+    while tickets.changed().await.is_ok() {
+        let ticket = tickets.borrow_and_update().encode();
+        if out.send(event(json!({ "ev": "ticket", "ch": ch, "ticket": ticket }))).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// A receive-only channel's writer: `close` or `reset` from the client ends it.
+async fn write_nothing(ch: u32, mut rx: mpsc::Receiver<WriteCmd>, ctl: mpsc::UnboundedSender<Ctl>) {
+    if rx.recv().await.is_some() {
+        let _ = ctl.send(Ctl::Gone { ch, error: None });
+    }
+}
+
+/// Frames to the client as binary messages, losses as `gap` events.
+async fn read_subscription(ch: u32, mut subscription: Subscription, out: mpsc::Sender<Message>, ctl: mpsc::UnboundedSender<Ctl>) {
+    let error = loop {
+        let message = match subscription.next().await {
+            Some(Ok(Frame::Data(data))) => frame(ch, &data),
+            Some(Ok(Frame::Gap(lost))) => event(json!({ "ev": "gap", "ch": ch, "lost": lost })),
+            Some(Err(e)) => break Some(e.into()),
+            None => {
+                let _ = out.send(event(json!({ "ev": "eof", "ch": ch }))).await;
+                break None;
+            }
+        };
+        if out.send(message).await.is_err() {
+            return;
+        }
     };
     let _ = ctl.send(Ctl::Gone { ch, error });
 }

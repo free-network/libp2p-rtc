@@ -595,3 +595,35 @@ async fn http_text(addr: SocketAddr, path: &str) -> String {
     let _ = timeout(T, stream.read_to_string(&mut response)).await;
     response
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apps_publish_a_stream_that_a_relay_copies_to_subscribers() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let listen = format!("/ip4/127.0.0.1/tcp/{port}");
+    let relay = NodeProc::start_with("replicate-relay", &["--listen", &listen, "--is-relay", "true"]);
+    let (publisher, listener) = (NodeProc::start("replicate-pub"), NodeProc::start("replicate-sub"));
+    let mut wr = Client::new(relay.ws, "").await;
+    let relay_id = wr.request(json!({ "op": "hello", "version": 1 })).await["peerId"].as_str().unwrap().to_owned();
+    let (mut wp, mut ws) = (Client::new(publisher.ws, "").await, Client::new(listener.ws, "").await);
+    wp.request(json!({ "op": "hello", "version": 1 })).await;
+    ws.request(json!({ "op": "hello", "version": 1 })).await;
+
+    let published = wp.request(json!({ "op": "publish", "via": [format!("{listen}/p2p/{relay_id}")] })).await;
+    let (ch_p, ticket) = (published["ch"].as_u64().unwrap(), published["ticket"].clone());
+    assert!(ticket.as_str().unwrap().starts_with("rts1."));
+    assert_eq!(wp.event("credit", Some(ch_p)).await["messages"], 16);
+    let bad = ws.try_request(json!({ "op": "subscribe", "ticket": "rts1.nope" })).await;
+    assert_eq!(bad["err"]["code"], "bad_ticket");
+    let ch_s = ws.request(json!({ "op": "subscribe", "ticket": ticket })).await["ch"].as_u64().unwrap();
+
+    for i in 0..5u8 {
+        wp.send(ch_p, &[i; 100]).await;
+    }
+    for i in 0..5u8 {
+        assert_eq!(ws.data(ch_s).await, vec![i; 100]);
+    }
+    wp.request(json!({ "op": "close", "ch": ch_p })).await;
+    assert_eq!(wp.event("closed", Some(ch_p)).await["error"], Value::Null);
+    ws.event("eof", Some(ch_s)).await;
+    assert_eq!(ws.event("closed", Some(ch_s)).await["error"], Value::Null);
+}

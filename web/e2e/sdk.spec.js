@@ -85,3 +85,38 @@ test('buying relay credit runs in a Web Worker and leaves the page responsive', 
   expect(await page.evaluate(() => window.workers)).toEqual([expect.stringContaining('pow-worker.js')]);
   expect(longestPause).toBeLessThan(500);
 });
+
+test('a browser publishes a live stream that a relay copies to other browsers', async ({ browser }) => {
+  const relay = process.env.RELAY_ADDR;
+  const [publisher, ...listeners] = [await tab(browser), await tab(browser), await tab(browser)];
+
+  const ticket = await publisher.evaluate(async (relay) => {
+    const node = await window.sdk.RtcNode.start({ bootstrap: [relay], storage: false, meshPeers: 0 });
+    window.stream = await node.publish({ via: [relay] });
+    return window.stream.ticket;
+  }, relay);
+  expect(ticket).toMatch(/^rts1\./);
+
+  const received = listeners.map((page) =>
+    page.evaluate(async ([relay, ticket]) => {
+      const node = await window.sdk.RtcNode.start({ bootstrap: [relay], storage: false, meshPeers: 0 });
+      const sub = await node.subscribe(ticket);
+      window.subscribed = true;
+      const frames = [];
+      sub.addEventListener('message', (e) => frames.push(new TextDecoder().decode(e.detail)));
+      await new Promise((r) => sub.addEventListener('eof', r, { once: true }));
+      return frames;
+    }, [relay, ticket])
+  );
+  for (const page of listeners) await page.waitForFunction(() => window.subscribed);
+
+  await publisher.evaluate(async () => {
+    for (let i = 0; i < 20; i++) {
+      await window.stream.write(`frame ${i}`);
+      await new Promise((r) => setTimeout(r, 20)); // paced, like audio
+    }
+    window.stream.close();
+  });
+  const expected = Array.from({ length: 20 }, (_, i) => `frame ${i}`);
+  for (const frames of await Promise.all(received)) expect(frames).toEqual(expected);
+});

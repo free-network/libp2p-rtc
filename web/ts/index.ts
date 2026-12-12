@@ -6,8 +6,14 @@
 //   await node.register('/chat/1', (channel) => channel.addEventListener('message', ...));
 //   const channel = await node.open(peerId, '/chat/1', { hint });
 //   await channel.write(bytes);
+//
+// One-to-many live streams go through a relay, which copies one upload to every subscriber:
+//
+//   const stream = await node.publish();      // share stream.ticket
+//   await stream.write(opusFrame);
+//   const sub = await node.subscribe(ticket); // 'message' and 'gap' events
 
-import init, { generateKey, WasmChannel, WasmNode } from '../pkg/libp2p_rtc_web.js';
+import init, { generateKey, WasmChannel, WasmNode, WasmPublication, WasmSubscription } from '../pkg/libp2p_rtc_web.js';
 
 const encoder = new TextEncoder();
 
@@ -137,6 +143,25 @@ export class RtcNode extends EventTarget {
       return new RtcChannel(await this.wasm.open(peer, protocol, hint), this.nextId++);
     } catch (e) {
       throw rtcError(e, 'open_failed');
+    }
+  }
+
+  /** Publishes a live stream through a relay, which copies it to every subscriber. `relays`:
+   * how many carry it (default 1); `via`: relay addresses ending in `/p2p/<id>` to use. */
+  async publish({ relays, via }: { relays?: number; via?: string[] } = {}): Promise<RtcPublication> {
+    try {
+      return new RtcPublication(await this.wasm.publish(relays, via), this.nextId++);
+    } catch (e) {
+      throw rtcError(e, 'replicate_failed');
+    }
+  }
+
+  /** Listens to the stream in `ticket` (`rts1.…`, from the publisher). */
+  async subscribe(ticket: string): Promise<RtcSubscription> {
+    try {
+      return new RtcSubscription(await this.wasm.subscribe(ticket), this.nextId++);
+    } catch (e) {
+      throw rtcError(e, /invalid ticket/.test(String(e)) ? 'bad_ticket' : 'replicate_failed');
     }
   }
 
@@ -276,6 +301,105 @@ export class RtcChannel extends EventTarget {
       if (state === 'stalled') this.dispatchEvent(new Event('stalled'));
       else if (state === 'open') this.dispatchEvent(new Event('resumed'));
       else this.finish(state === 'closed' ? null : { code: 'closed', message: state.replace(/^closed: /, '') });
+    }
+  }
+
+  private finish(error: ChannelError | null) {
+    if (this.closed) return;
+    this.closed = true;
+    this.dispatchEvent(new CustomEvent('closed', { detail: error }));
+  }
+}
+
+/**
+ * A live stream we publish. `ticket` is what subscribers need; it changes (event `ticket`,
+ * detail: the new ticket) when the stream moves to other relays. Event `closed` (detail: null
+ * or {code, message}) once it has ended.
+ */
+export class RtcPublication extends EventTarget {
+  ticket: string;
+  closed = false;
+  private writes: Promise<unknown> = Promise.resolve();
+
+  constructor(
+    private readonly wasm: WasmPublication,
+    readonly id: number
+  ) {
+    super();
+    this.ticket = wasm.ticket;
+    this.watch();
+  }
+
+  /** Sends one frame (at most 65508 bytes) to every subscriber, in order; resolves when the
+   * node has taken it. A subscriber that can't keep up loses frames instead of slowing us. */
+  write(data: Uint8Array | string): Promise<void> {
+    if (this.closed) return Promise.reject(new Error(`stream ${this.id} has ended`));
+    const sent = this.wasm.send(toBytes(data));
+    this.writes = sent.catch((e) => this.finish({ code: 'replicate_failed', message: String(e) }));
+    return sent;
+  }
+
+  /** Ends the stream once the frames already written are out. */
+  close(): void {
+    if (this.closed) return;
+    this.writes.then(() => {
+      this.wasm.close();
+      this.finish(null);
+    });
+  }
+
+  private async watch() {
+    while (!this.closed) {
+      const ticket: string | undefined = await this.wasm.ticketChanged();
+      if (ticket === undefined) return;
+      this.ticket = ticket;
+      this.dispatchEvent(new CustomEvent('ticket', { detail: ticket }));
+    }
+  }
+
+  private finish(error: ChannelError | null) {
+    if (this.closed) return;
+    this.closed = true;
+    this.dispatchEvent(new CustomEvent('closed', { detail: error }));
+  }
+}
+
+/**
+ * A live stream we listen to. Events: `message` (detail: Uint8Array), `gap` (detail: how many
+ * frames were lost before the next one), `eof` (the publisher ended it), `closed` (detail: null
+ * or {code, message}).
+ */
+export class RtcSubscription extends EventTarget {
+  closed = false;
+
+  constructor(
+    private readonly wasm: WasmSubscription,
+    readonly id: number
+  ) {
+    super();
+    this.read();
+  }
+
+  /** Stops listening. */
+  close(): void {
+    if (this.closed) return;
+    this.wasm.close();
+    this.finish(null);
+  }
+
+  private async read() {
+    try {
+      for (;;) {
+        const next: Uint8Array | number | undefined = await this.wasm.next();
+        if (this.closed) return;
+        if (next === undefined) break;
+        if (typeof next === 'number') this.dispatchEvent(new CustomEvent('gap', { detail: next }));
+        else this.dispatchEvent(new CustomEvent('message', { detail: next }));
+      }
+      this.dispatchEvent(new Event('eof'));
+      this.finish(null);
+    } catch (e) {
+      this.finish({ code: 'replicate_failed', message: e instanceof Error ? e.message : String(e) });
     }
   }
 

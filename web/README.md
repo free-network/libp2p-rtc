@@ -17,6 +17,13 @@ await channel.write('hello');
 (event `hint`), `node.status()`, `node.graph()` (an SVG), `node.buyCredit(relay, bytes)`,
 `node.close()`, and node events as `node` events.
 
+Live streams to many listeners go through a relay, which copies one upload to every subscriber
+(PROTOCOL.md, *Replicator streams*):
+- `node.publish({ relays, via })` gives an `RtcPublication`: share its `ticket` (event `ticket`
+  when it changes), send frames with `write`, end the stream with `close`.
+- `node.subscribe(ticket)` gives an `RtcSubscription`, with events `message`, `gap` (frames
+  lost), `eof` and `closed`, and `close()`.
+
 Relay credit is bought with proof-of-work, in a Web Worker (`dist/pow-worker.js`, next to
 `index.js`), so the page never stalls while it's paid. Where a worker can't start, for example
 under a Content Security Policy without `worker-src 'self'`, or with the SDK loaded from another

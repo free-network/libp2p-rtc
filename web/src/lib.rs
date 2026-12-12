@@ -6,7 +6,10 @@ use std::rc::Rc;
 
 use futures::lock::Mutex;
 use js_sys::{Function, Promise, Uint8Array};
-use libp2p_rtc::{AutoRelay, Channel, ChannelReader, ChannelState, ChannelWriter, Config, Keypair, Multiaddr, Node, PeerBook, PeerId, RelayBook};
+use libp2p_rtc::{
+    AutoRelay, Channel, ChannelReader, ChannelState, ChannelWriter, Config, Frame, Keypair, Multiaddr, Node, PeerBook, PeerId, Publication,
+    PublishOptions, RelayBook, Subscription, Ticket,
+};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
@@ -133,6 +136,29 @@ impl WasmNode {
             node.connect(peer, hint.as_deref()).await.map_err(js_err)?;
             let channel = node.open_channel(peer, &protocol).await.map_err(js_err)?;
             Ok(WasmChannel::new(channel).into())
+        })
+    }
+
+    /// Publishes a live stream through `relays` relays (1 if not given), picked by the node or
+    /// from `via` (addresses ending in `/p2p/<relay>`). Resolves to a `WasmPublication`.
+    pub fn publish(&self, relays: Option<usize>, via: Option<Vec<String>>) -> Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let candidates = via.unwrap_or_default().iter().map(|a| a.parse::<Multiaddr>()).collect::<Result<_, _>>().map_err(js_err)?;
+            let options = PublishOptions { relays: relays.unwrap_or(1), candidates };
+            let publication = node.publish(options).await.map_err(js_err)?;
+            let tickets = publication.tickets();
+            Ok(WasmPublication { publication: Rc::new(Mutex::new(Some(publication))), tickets: Rc::new(Mutex::new(tickets)) }.into())
+        })
+    }
+
+    /// Listens to the stream in `ticket` (`rts1.…`). Resolves to a `WasmSubscription`.
+    pub fn subscribe(&self, ticket: String) -> Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            let ticket = Ticket::decode(&ticket).map_err(js_err)?;
+            let subscription = node.subscribe(&ticket).await.map_err(js_err)?;
+            Ok(WasmSubscription { subscription: Rc::new(Mutex::new(Some(subscription))), stop: Rc::default() }.into())
         })
     }
 
@@ -292,5 +318,95 @@ impl WasmChannel {
             let _ = state.changed().await;
             Ok(describe(&state.borrow_and_update()).into())
         })
+    }
+}
+
+/// A stream we publish (see `WasmNode::publish`).
+#[wasm_bindgen]
+pub struct WasmPublication {
+    publication: Rc<Mutex<Option<Publication>>>,
+    tickets: Rc<Mutex<tokio::sync::watch::Receiver<Ticket>>>,
+}
+
+#[wasm_bindgen]
+impl WasmPublication {
+    /// The current ticket (`rts1.…`): what subscribers need.
+    #[wasm_bindgen(getter)]
+    pub fn ticket(&self) -> String {
+        self.tickets.try_lock().map_or_else(String::new, |t| t.borrow().encode())
+    }
+
+    /// Resolves to the new ticket once the stream moves to other relays; to `undefined` once the
+    /// stream has ended.
+    #[wasm_bindgen(js_name = ticketChanged)]
+    pub fn ticket_changed(&self) -> Promise {
+        let tickets = self.tickets.clone();
+        future_to_promise(async move {
+            let mut tickets = tickets.lock().await;
+            match tickets.changed().await {
+                Ok(()) => Ok(tickets.borrow_and_update().encode().into()),
+                Err(_) => Ok(JsValue::UNDEFINED),
+            }
+        })
+    }
+
+    /// Resolves once `frame` (at most 65508 bytes) is on its way to every subscriber.
+    pub fn send(&self, frame: Vec<u8>) -> Promise {
+        let publication = self.publication.clone();
+        future_to_promise(async move {
+            let mut publication = publication.lock().await;
+            publication.as_mut().ok_or_else(|| js_err("the stream has ended"))?.send(&frame).await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// Ends the stream for its subscribers, after the frames already sent.
+    pub fn close(&self) {
+        let publication = self.publication.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            publication.lock().await.take();
+        });
+    }
+}
+
+/// A stream we listen to (see `WasmNode::subscribe`).
+#[wasm_bindgen]
+pub struct WasmSubscription {
+    subscription: Rc<Mutex<Option<Subscription>>>,
+    /// `close` while a `next` waits: that `next` drops the subscription.
+    stop: Rc<tokio::sync::Notify>,
+}
+
+#[wasm_bindgen]
+impl WasmSubscription {
+    /// Resolves to the next frame (a `Uint8Array`), the number of frames lost before the next one
+    /// (a `number`), or `undefined` once the publisher ended the stream. Rejects if it broke.
+    pub fn next(&self) -> Promise {
+        let (subscription, stop) = (self.subscription.clone(), self.stop.clone());
+        future_to_promise(async move {
+            let mut subscription = subscription.lock().await;
+            let Some(current) = subscription.as_mut() else { return Ok(JsValue::UNDEFINED) };
+            let next = tokio::select! {
+                next = current.next() => next,
+                _ = stop.notified() => None,
+            };
+            if next.is_none() {
+                subscription.take();
+            }
+            match next {
+                Some(Ok(Frame::Data(data))) => Ok(Uint8Array::from(data.as_slice()).into()),
+                Some(Ok(Frame::Gap(lost))) => Ok((lost as f64).into()),
+                Some(Err(e)) => Err(js_err(e)),
+                None => Ok(JsValue::UNDEFINED),
+            }
+        })
+    }
+
+    /// Stops listening.
+    pub fn close(&self) {
+        match self.subscription.try_lock() {
+            Some(mut subscription) => drop(subscription.take()),
+            None => self.stop.notify_one(),
+        }
     }
 }
