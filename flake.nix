@@ -135,6 +135,22 @@
           # cargo-zigbuild's Apple targets, which link -framework SystemConfiguration etc.
           macosx-sdk = (import nixpkgs { system = "aarch64-darwin"; }).apple-sdk_26.src;
         }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+          # The contributor deck (docs/slides/design.md) as HTML + PDF, built offline by
+          # docs/slides/build.sh: `nix build .#slides`.
+          slides = pkgs.runCommand "libp2p-rtc-slides" {
+            nativeBuildInputs = [ pkgs.marp-cli pkgs.mermaid-cli ];
+            CHROME_PATH = "${pkgs.chromium}/bin/chromium";
+            CHROME_NO_SANDBOX = "1";
+            FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+          } ''
+            export HOME=$TMPDIR
+            cp -r ${./docs/slides} slides
+            chmod -R u+w slides
+            OUT_DIR=$out bash slides/build.sh
+            rm -f $out/.puppeteer.json
+          '';
+        }
       );
 
       # services.libp2p-rtc-relay (nix/relay-module.nix): the self-updating nightly build by
@@ -188,6 +204,14 @@
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
           PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
         };
+
+        # The contributor deck: `nix develop .#slides -c docs/slides/build.sh [--png]`.
+        slides = pkgs.mkShell ({
+          packages = [ pkgs.marp-cli pkgs.mermaid-cli ];
+        } // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+          # The browser Marp renders PDF/PNG with (mermaid-cli brings its own).
+          CHROME_PATH = "${pkgs.chromium}/bin/chromium";
+        });
 
         # Release cross-builds: `nix develop .#cross -c cargo zigbuild --target <triple>`
         # (see .github/workflows/build.yml).

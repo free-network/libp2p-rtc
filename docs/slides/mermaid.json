@@ -1,0 +1,9 @@
+{
+  "theme": "neutral",
+  "themeVariables": {
+    "fontFamily": "DejaVu Sans, Helvetica, Arial, sans-serif",
+    "fontSize": "16px"
+  },
+  "flowchart": { "curve": "basis", "padding": 10, "wrappingWidth": 420 },
+  "sequence": { "mirrorActors": false, "showSequenceNumbers": true, "messageMargin": 28 }
+}

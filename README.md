@@ -62,6 +62,10 @@ them to another Sentry project, and turns them on in builds from source.
 
 `rtc-demo` (`src/bin/rtc-demo.rs`) runs a tiny signalling server and echo peers for the NixOS VM test.
 
+Contributors: [`docs/slides/design.md`](docs/slides/design.md) is a slide deck (Marp + Mermaid) on
+the protocol and the moving parts. Build it with `nix develop .#slides -c docs/slides/build.sh`
+(HTML and PDF in `docs/slides/out/`) or `nix build .#slides`.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
