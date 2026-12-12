@@ -69,8 +69,15 @@ for a subscriber before reading the publisher's next frame.
 | frame size | 64 KiB |
 | idle stream, no frames | closed after 60 s |
 | publisher grace | 30 s |
+| queued bytes, all subscribers together | 64 MiB |
+| replication egress, whole relay | `--replicate-rate`, default unlimited |
 
-**Who serves it.** Relays, behind `--replicate`, which defaults to on wherever relaying is on.
+Without the 64 MiB total, the per-subscriber queues could add up to 4 GiB (256 × 64 × 256 KiB).
+When the total is reached, the relay drops the oldest frame of the longest queue.
+
+**Who serves it.** Every relay, by default; `--no-replicate` turns it off. It costs the relay no
+more than circuits do: subscribers pay for their own bytes, and only connected peers that
+completed a handshake receive anything, so it can't be used to flood a third party.
 Relays list the protocol in identify. A publisher uses the relays it already holds reservations
 on: it's connected to them and has credit there.
 
