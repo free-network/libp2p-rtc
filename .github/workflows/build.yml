@@ -161,15 +161,30 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - name: Build and push
+      # `nightly` updates its binary from the nightly release by itself.
+      - name: Build and push the self-updating image
         uses: docker/build-push-action@v7
         with:
           context: docker
           platforms: linux/amd64,linux/arm64,windows/amd64
           push: true
           provenance: false
+          tags: ${{ env.IMAGE }}:nightly
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      # `immutable` and `<commit>` run exactly the binary they were built with.
+      - name: Build and push the immutable image
+        uses: docker/build-push-action@v7
+        with:
+          context: docker
+          platforms: linux/amd64,linux/arm64,windows/amd64
+          build-args: VARIANT=-immutable
+          push: true
+          provenance: false
           tags: |
-            ${{ env.IMAGE }}:nightly
+            ${{ env.IMAGE }}:immutable
             ${{ env.IMAGE }}:${{ github.sha }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}

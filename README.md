@@ -44,9 +44,10 @@ update themselves. The NixOS module seeds the nightly into its state dir and let
 If the node stops on a fatal error or panic, it checks for a newer nightly first and restarts
 into it if there is one.
 
-The same binaries are published as container images, `ghcr.io/free-network/libp2p-rtc:nightly`
-(linux/amd64, linux/arm64, windows/amd64), which don't update themselves; see
-[`examples/docker`](examples/docker) for a node and a relay with Docker Compose.
+The same binaries are published as container images (linux/amd64, linux/arm64, windows/amd64):
+`ghcr.io/free-network/libp2p-rtc:nightly` updates itself the same way, and `:immutable` (or
+`:<commit>`) never does; see [`examples/docker`](examples/docker) for a node and a relay with
+Docker Compose.
 
 Release binaries also send crash reports to the project's Sentry: panics, rtc-node's own errors
 and warnings, and the error it exits with. They don't send the host name, and nodes in
