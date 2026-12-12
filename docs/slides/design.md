@@ -379,6 +379,7 @@ flowchart LR
 - **End-to-end encrypted:** ChaCha20-Poly1305 under a key only the ticket carries; the relay forwards ciphertext.
 - **Live media first:** a full queue drops its *oldest* frames; nobody waits for a slow listener. Gaps show up from `seq`.
 - **Failover:** a dead relay is replaced and a new ticket announced; subscribers re-subscribe across the ticket's relays for 60 s.
+- **Who listens:** relays tell the publisher each subscriber's PeerId (`JOINED` / `LEFT`).
 
 ---
 
@@ -397,6 +398,7 @@ flowchart LR
 | 5 | `DATA` | publisher, relay | `u64 seq ‖ u32 epoch` + ciphertext |
 | 6 | `END` | relay | the publisher closed its stream |
 | 7 | `PAY` | relay | credit running low: buy some |
+| 8, 9 | `JOINED`, `LEFT` | relay | to the publisher: who subscribed, left |
 
 - The id belongs to the peer that created it; its `CREATE` within **30 s** of a break takes it over again. **60 s** idle ends a stream.
 - Limits: 256 streams, 4 per publisher, 64 subscribers each; queues of 32 frames / 256 KiB per subscriber, **64 MiB in total**.
@@ -630,7 +632,7 @@ flowchart LR
 | `tests/connect.rs` | dialling, relays, hole punching on loopback, channels and resumption |
 | `tests/discovery.rs`, `tests/autorelay.rs` | records, DHT, peer exchange, mesh; RelayBook and reservations |
 | `tests/metering.rs` | receipts, credit, proof-of-work |
-| `tests/replicate.rs` | fan-out, slow subscribers, tickets, takeover, failover |
+| `tests/replicate.rs` | fan-out, slow subscribers, tickets, takeover, failover, who subscribes |
 | `tests/rtc_node.rs` | rtc-node processes over the client protocol |
 | `tests/tor.rs` | onion-only refuses leaking settings; live Tor (`--ignored`) |
 | `nix/vm-test.nix` (`nix flake check`) | real cone and symmetric NATs, relay quota, a private Tor network (chutney) |

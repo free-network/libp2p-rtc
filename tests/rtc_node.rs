@@ -606,7 +606,7 @@ async fn apps_publish_a_stream_that_a_relay_copies_to_subscribers() {
     let relay_id = wr.request(json!({ "op": "hello", "version": 1 })).await["peerId"].as_str().unwrap().to_owned();
     let (mut wp, mut ws) = (Client::new(publisher.ws, "").await, Client::new(listener.ws, "").await);
     wp.request(json!({ "op": "hello", "version": 1 })).await;
-    ws.request(json!({ "op": "hello", "version": 1 })).await;
+    let listener_id = ws.request(json!({ "op": "hello", "version": 1 })).await["peerId"].clone();
 
     let published = wp.request(json!({ "op": "publish", "via": [format!("{listen}/p2p/{relay_id}")] })).await;
     let (ch_p, ticket) = (published["ch"].as_u64().unwrap(), published["ticket"].clone());
@@ -615,6 +615,7 @@ async fn apps_publish_a_stream_that_a_relay_copies_to_subscribers() {
     let bad = ws.try_request(json!({ "op": "subscribe", "ticket": "rts1.nope" })).await;
     assert_eq!(bad["err"]["code"], "bad_ticket");
     let ch_s = ws.request(json!({ "op": "subscribe", "ticket": ticket })).await["ch"].as_u64().unwrap();
+    assert_eq!(wp.event("subscribed", Some(ch_p)).await["peer"], listener_id, "the relay says who subscribed");
 
     for i in 0..5u8 {
         wp.send(ch_p, &[i; 100]).await;

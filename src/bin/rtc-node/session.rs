@@ -1,6 +1,6 @@
 //! One WebSocket client: requests, events, and its protocols and channels (PROTOCOL.md).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -878,9 +878,9 @@ impl Session {
                 (tokio::spawn(read_raw(ch, read, out, ctl)).abort_handle(), Some((false, false)))
             }
             Opened::Publication(publication) => {
-                let tickets = publication.tickets();
+                let (tickets, subscribers) = (publication.tickets(), publication.subscribers());
                 tokio::spawn(write_publication(ch, publication, rx, ctl));
-                (tokio::spawn(announce_tickets(ch, tickets, out)).abort_handle(), None)
+                (tokio::spawn(announce_publication(ch, tickets, subscribers, out)).abort_handle(), None)
             }
             Opened::Subscription(subscription, _) => {
                 tokio::spawn(write_nothing(ch, rx, ctl.clone()));
@@ -1071,12 +1071,39 @@ async fn write_publication(ch: u32, mut publication: Publication, mut rx: mpsc::
     let _ = ctl.send(Ctl::Gone { ch, error });
 }
 
-/// Tells the client when a publication moved to other relays: it shares the new ticket.
-async fn announce_tickets(ch: u32, mut tickets: tokio::sync::watch::Receiver<Ticket>, out: mpsc::Sender<Message>) {
-    while tickets.changed().await.is_ok() {
-        let ticket = tickets.borrow_and_update().encode();
-        if out.send(event(json!({ "ev": "ticket", "ch": ch, "ticket": ticket }))).await.is_err() {
-            return;
+/// Tells the client when a publication moved to other relays (it shares the new ticket), and
+/// who subscribes and leaves.
+async fn announce_publication(
+    ch: u32,
+    mut tickets: tokio::sync::watch::Receiver<Ticket>,
+    mut subscribers: tokio::sync::watch::Receiver<HashSet<PeerId>>,
+    out: mpsc::Sender<Message>,
+) {
+    let mut known = HashSet::new();
+    loop {
+        let events = tokio::select! {
+            changed = tickets.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                vec![json!({ "ev": "ticket", "ch": ch, "ticket": tickets.borrow_and_update().encode() })]
+            }
+            changed = subscribers.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let now = subscribers.borrow_and_update().clone();
+                let joined = now.difference(&known).map(|p| json!({ "ev": "subscribed", "ch": ch, "peer": p.to_string() }));
+                let left = known.difference(&now).map(|p| json!({ "ev": "unsubscribed", "ch": ch, "peer": p.to_string() }));
+                let events = joined.chain(left).collect();
+                known = now;
+                events
+            }
+        };
+        for e in events {
+            if out.send(event(e)).await.is_err() {
+                return;
+            }
         }
     }
 }

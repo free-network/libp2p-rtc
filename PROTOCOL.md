@@ -107,6 +107,8 @@ reply, or after its `incoming` event for inbound channels.
 {"ev":"closed","ch":9,"error":null}   // finished: id is free. error: null or {code, message}
 {"ev":"hint","hint":"rtc1.…"}         // our addresses changed: publish the new hint
 {"ev":"ticket","ch":3,"ticket":"rts1.…"} // a published stream moved relays: share the new ticket
+{"ev":"subscribed","ch":3,"peer":"12D3…"}   // a peer subscribed to our published stream
+{"ev":"unsubscribed","ch":3,"peer":"12D3…"} // and stopped
 {"ev":"gap","ch":5,"lost":3}          // a subscription lost 3 frames before the next one
 {"ev":"node","event":{"type":"connected","peer":"…","relayed":true,"addr":"…"}}
 ```
@@ -290,6 +292,8 @@ for it.
 - **Sending:** binary frames on the channel as usual, at most 65508 bytes each, with the usual
   credit. Credit comes back once the node has handed the frame to the relays.
 - **`close`** ends the stream: subscribers get `eof` once the frames before it are out.
+- **Who listens:** `subscribed` and `unsubscribed` events name each subscriber's PeerId, on any
+  of the stream's relays, once per peer. A relay that predates them doesn't say.
 - **If a relay goes away,** the node moves the stream to another relay and sends a `ticket`
   event; share the new ticket. If the relay comes back within 30 s, the node takes its stream
   over again there, and subscribers see only a `gap`.
@@ -314,6 +318,8 @@ len` (big-endian) and `len` bytes, at most 64 KiB. Kinds:
 | 5 | `DATA` | publisher, relay | one frame, forwarded unchanged |
 | 6 | `END` | relay | the publisher closed its stream |
 | 7 | `PAY` | relay | credit is running out: buy some (`/libp2p-rtc/metering/1`) |
+| 8 | `JOINED` | relay | to the publisher: a subscriber's PeerId (bytes). Also, for each current subscriber, after a `CREATE` that takes the stream over again |
+| 9 | `LEFT` | relay | to the publisher: that subscription ended |
 
 - **Frames:** inside `DATA`, `u64 seq ‖ u32 epoch` (the nonce, in clear) then ChaCha20-Poly1305
   ciphertext under the ticket's key. `seq` counts from 0 per publication, and `epoch` is
