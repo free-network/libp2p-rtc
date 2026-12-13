@@ -35,6 +35,9 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// failure up to `BACKOFF_MAX`.
 const BACKOFF_FIRST: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(60 * 60);
+/// Without any connection for longer than this (offline, or not running), we count ourselves as
+/// having been offline: see [`RelayBook::online`].
+const OFFLINE_AFTER: Duration = Duration::from_secs(60);
 /// How many relays to stay connected to, to hear announcements and have reservations ready.
 const STAY_CONNECTED: usize = 3;
 const TICK: Duration = Duration::from_secs(10);
@@ -65,6 +68,9 @@ impl Default for AutoRelay {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RelayBook {
     pub relays: HashMap<PeerId, KnownRelay>,
+    /// Unix seconds when we last had a connection to anyone.
+    #[serde(default)]
+    pub online_at: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -124,6 +130,22 @@ impl RelayBook {
         if !entry.addrs.contains(addr) {
             entry.addrs.push(addr.clone());
         }
+    }
+
+    /// Called while we have a connection. Coming back from offline (or from not running), relay
+    /// failures in the gap were likely ours: end every backoff to reconnect at once, and don't
+    /// count the gap towards forgetting anyone.
+    fn online(&mut self, now: u64) {
+        let gap = now.saturating_sub(self.online_at);
+        if self.online_at > 0 && gap > OFFLINE_AFTER.as_secs() {
+            tracing::info!(offline_secs = gap, "back online; retrying every relay");
+            for r in self.relays.values_mut() {
+                (r.failures, r.failing_since) = (0, 0);
+                r.last_seen = (r.last_seen + gap).min(now);
+                r.last_reachable = (r.last_reachable + gap).min(now);
+            }
+        }
+        self.online_at = now;
     }
 
     fn forget_stale(&mut self) {
@@ -219,7 +241,11 @@ impl Manager {
         let now = now();
         let candidates = {
             let mut book = lock(&self.node.relay_book);
-            book.forget_stale();
+            // Offline, every relay looks dead: judge them only while we reach someone.
+            if !connected.is_empty() {
+                book.online(now);
+                book.forget_stale();
+            }
             let ledger = lock(&self.node.ledger);
             rank(&book, &ledger, &rtt, node.peer_id())
         };
@@ -412,6 +438,14 @@ mod tests {
         book.relays.insert(kept, KnownRelay { bootstrap: true, ..since_yesterday });
         book.forget_stale();
         assert!(!book.relays.contains_key(&gone) && book.relays.contains_key(&kept) && book.relays.contains_key(&failing));
+
+        // Back after two days offline: nobody is given up, and every relay is retried at once.
+        let mut book = RelayBook { online_at: t - 2 * day, ..RelayBook::default() };
+        book.relays.insert(gone, KnownRelay { failing_since: t - 2 * day, last_seen: t - 2 * day, ..flaky.clone() });
+        book.online(t);
+        book.forget_stale();
+        let back = &book.relays[&gone];
+        assert!(back.failures == 0 && !back.backing_off(t) && back.last_seen == t && book.online_at == t);
 
         // A success clears the record.
         flaky.succeeded(t);

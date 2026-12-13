@@ -302,6 +302,7 @@ UPnP port mappings make a NATed node directly reachable: a DHT server, and a rel
 - With `auto_relay`, the node keeps a **RelayBook** (seeded with `BOOTSTRAP_RELAYS`, persisted as `relays.json`), stays connected to 3 relays and, while it has no public address, **reserves on 2**:
   not failing → most credit left → lowest RTT.
 - Failed relays back off 30 s → 1 h, are forgotten after a day of failing (bootstrap relays never).
+- No connection to anyone = offline: nobody is forgotten. Back after > 1 min, every backoff ends and the gap doesn't count.
 
 ---
 
