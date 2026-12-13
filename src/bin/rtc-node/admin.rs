@@ -101,6 +101,8 @@ pub async fn show(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<So
         // The latest relay choices: candidates with their rank keys, picks and how they went.
         "relayDecisions": book.decisions,
         "trust": app.node.trust(),
+        // Peers the user might want to trust; the UI asks before trusting any.
+        "trustSuggestions": app.node.trust_suggestions(),
         "file": to_object(&file),
         "cli": to_object(&app.cli),
         "effective": to_object(&app.settings),

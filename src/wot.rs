@@ -189,6 +189,61 @@ pub struct TrustGraph {
     pub edges: Vec<TrustEdge>,
 }
 
+/// Channel bytes exchanged with a peer that make it worth suggesting (see [`suggestions`]).
+const SUGGEST_BYTES: u64 = 64 * 1024;
+/// Most suggestions offered at once.
+const SUGGESTIONS: usize = 10;
+
+/// A peer the user might want to trust, and why (see [`crate::Node::trust_suggestions`]). Only
+/// ever a suggestion: nothing trusts it until the user does.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TrustSuggestion {
+    pub peer: PeerId,
+    /// Peers we trust who trust it, and how much it counts for us through them already.
+    pub trusted_by: Vec<PeerId>,
+    pub weight: f64,
+    /// Bytes our apps exchanged with it on channels since the node started.
+    pub bytes: u64,
+    /// Unix seconds we last saw it, if the peer book remembers it.
+    pub last_seen: Option<u64>,
+}
+
+/// Peers worth suggesting to trust: those peers we trust trust (the second hop), and those our
+/// apps exchanged at least [`SUGGEST_BYTES`] with (relays don't count for traffic: carrying
+/// bytes isn't knowing someone). Never ourselves, nor anyone the user already trusts or
+/// distrusts. Most trusters first, then most bytes; at most [`SUGGESTIONS`].
+pub(crate) fn suggestions(
+    graph: &TrustGraph,
+    us: PeerId,
+    traffic: &HashMap<PeerId, u64>,
+    last_seen: &HashMap<PeerId, u64>,
+    relays: &std::collections::HashSet<PeerId>,
+) -> Vec<TrustSuggestion> {
+    let mut trusted_by: BTreeMap<PeerId, Vec<PeerId>> = BTreeMap::new();
+    for edge in graph.edges.iter().filter(|e| e.truster != us && graph.trusted.get(&e.truster).is_some_and(|w| *w > 0)) {
+        trusted_by.entry(edge.trusted).or_default().push(edge.truster);
+    }
+    let talked = traffic.iter().filter(|(p, bytes)| **bytes >= SUGGEST_BYTES && !relays.contains(p)).map(|(p, _)| *p);
+    let mut out: Vec<TrustSuggestion> = trusted_by
+        .keys()
+        .copied()
+        .chain(talked)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter(|p| *p != us && !graph.trusted.contains_key(p))
+        .map(|peer| TrustSuggestion {
+            peer,
+            trusted_by: trusted_by.get(&peer).cloned().unwrap_or_default(),
+            weight: graph.weights.get(&peer).copied().unwrap_or(0.0),
+            bytes: traffic.get(&peer).copied().unwrap_or(0),
+            last_seen: last_seen.get(&peer).copied(),
+        })
+        .collect();
+    out.sort_by_key(|s| (std::cmp::Reverse(s.trusted_by.len()), std::cmp::Reverse(s.bytes)));
+    out.truncate(SUGGESTIONS);
+    out
+}
+
 /// Our trust edges and what the peers we trust told us of theirs.
 #[derive(Default)]
 pub(crate) struct Wot {
@@ -418,6 +473,26 @@ mod tests {
         wot.set(distrusted_key.public().to_peer_id(), Some(0));
         wot.hear_flag(&sign_flag(&distrusted_key, relay, FlagKind::Blocked, 0.0, 0.0, vec![]));
         assert!(wot.flags_against(&relay).is_empty(), "a distrusted peer's flags don't count");
+    }
+
+    #[test]
+    fn suggests_second_hops_and_peers_we_talk_to_never_the_trusted_or_relays() {
+        let (us, friend, other) = (Keypair::generate_ed25519(), Keypair::generate_ed25519(), Keypair::generate_ed25519());
+        let (us_id, friend_id, other_id) = (us.public().to_peer_id(), friend.public().to_peer_id(), other.public().to_peer_id());
+        let (far, contact, relay, chatty_distrusted, quiet) = (PeerId::random(), PeerId::random(), PeerId::random(), PeerId::random(), PeerId::random());
+        let mut wot = Wot::new(us.clone(), BTreeMap::from([(friend_id, 100), (other_id, 60), (chatty_distrusted, 0)]));
+        for (key, id) in [(&friend, friend_id), (&other, other_id)] {
+            let theirs = Wot::new(key.clone(), BTreeMap::from([(far, 80), (us_id, 100)]));
+            wot.learn(id, &theirs.answer(us_id, &wot.edge_to(&id).unwrap()));
+        }
+        let traffic = HashMap::from([(contact, 1 << 20), (relay, 1 << 30), (chatty_distrusted, 1 << 20), (quiet, 100), (friend_id, 1 << 20)]);
+        let relays = std::collections::HashSet::from([relay]);
+        let got = suggestions(&wot.graph(), us_id, &traffic, &HashMap::from([(contact, 42)]), &relays);
+        let peers: Vec<PeerId> = got.iter().map(|s| s.peer).collect();
+        assert_eq!(peers, vec![far, contact], "two trusters first; not the relay, the distrusted, the quiet one, or a friend");
+        assert_eq!(got[0].trusted_by.len(), 2);
+        assert!(got[0].weight > 0.0 && got[0].bytes == 0);
+        assert_eq!((got[1].bytes, got[1].last_seen), (1 << 20, Some(42)));
     }
 
     #[test]

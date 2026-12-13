@@ -226,7 +226,8 @@ not payment:
   two or more relays listen to their own stream through each and blame a relay that drops frames
   another delivers. Built too: the user (never an app) trusts
   peers to judge relays: signed trust edges, counted up to 2 hops, shown only to peers that
-  prove they trust the node (`src/wot.rs`, the admin UI's web-of-trust graph). And signed flags
+  prove they trust the node (`src/wot.rs`, the admin UI's web-of-trust graph). The node only
+  suggests whom to trust (peers trusted peers trust, peers apps talk to); the user confirms. And signed flags
   about bad relays on a topic, each node counting only those from peers it trusts (a relay signing
   contradicting announcements is flagged for everyone). In the design: The user,
   never an app, can trust peers to judge relays: signed trust edges, counted up to 2 hops. Signed

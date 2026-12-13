@@ -617,7 +617,11 @@ that, the node's own pages count as same-origin, but only when loaded from an IP
   carried for us since the pick, through its circuits (counted by the connection a stream runs
   on, else for peers reachable only through it) and on streams with it, both ways
   (see *Node behaviour*, "Relay scores"), and `trust`: `trusted` (peer → weight), `weights`
-  (how much each peer within 2 hops counts, 0 to 1) and `edges` (see "Web of trust").
+  (how much each peer within 2 hops counts, 0 to 1) and `edges` (see "Web of trust"), and
+  `trustSuggestions`: up to 10 peers the user might trust, `{peer, trusted_by, weight, bytes,
+  last_seen}`: peers that peers it trusts trust, and peers apps exchanged at least 64 KiB with on
+  channels since start (not relays), never ones it already trusts or distrusts. The node never
+  trusts them on its own; the admin UI offers Trust, Distrust and Hide for each.
 - `GET /` is the admin web UI: an overview, the connection graph, peers, known relays,
   addresses and the hint, a relaying switch, and a form for every setting. It's plain HTML and
   JavaScript (`src/bin/rtc-node/ui/`) on top of the endpoints here. It asks for the admin token

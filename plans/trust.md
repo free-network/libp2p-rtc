@@ -160,6 +160,10 @@ an app". Later, shared flags could reach browsers through a trust list the user 
 
 ## Decided
 
+- No automatic trust: the node suggests peers (trusted by peers we trust, or ones apps exchange
+  real traffic with), and the user confirms each in the admin UI. Anything a rule trusts on its
+  own, Sybils can earn cheaply.
+
 - Trust edges are shown only to peers that prove they trust us (the request carries their edge).
 - Scores: (good + 1) / (good + bad + 2), 3-day half-life, demote below 0.5 and flag below 0.2
   with enough evidence, bad events weighed by kind.

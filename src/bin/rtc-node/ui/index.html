@@ -341,7 +341,10 @@ function s(tag, attrs = {}, ...children) {
 let trustShown = '';
 function renderTrust(status) {
   const trust = admin.trust || { trusted: {}, weights: {}, edges: [] };
-  const shown = JSON.stringify(trust);
+  // Suggestions to trust (GET /admin trustSuggestions), minus those hidden in this browser. Their
+  // byte counts change all the time: only who's suggested, and by whom, rebuilds the form.
+  const suggestions = (admin.trustSuggestions || []).filter((s) => !hiddenSuggestions().includes(s.peer));
+  const shown = JSON.stringify([trust, suggestions.map((s) => [s.peer, s.trusted_by])]);
   if (shown === trustShown) return; // don't rebuild the form under the user's cursor
   trustShown = shown;
   const us = status.peer_id;
@@ -400,7 +403,39 @@ function renderTrust(status) {
       }))) : h('p', { class: 'empty' }, 'Nobody yet.'),
     h('p', { class: 'muted' }, 'Trust a peer to judge relays, 1 to 100. Your weight for a peer wins over what peers you trust say of it; 0 means it counts for nothing (kept to yourself). Only you set this, here or in trust.json; apps can’t.'),
     h('div', { class: 'row' }, h('div', { style: 'flex:1' }, input), weightIn,
-      h('button', { onclick: () => input.value.trim() && setTrust(input.value.trim(), Number(weightIn.value)) }, 'Trust')));
+      h('button', { onclick: () => input.value.trim() && setTrust(input.value.trim(), Number(weightIn.value)) }, 'Trust')),
+    ...(suggestions.length ? [renderSuggestions(suggestions)] : []));
+}
+
+/** Peers the node suggests trusting, with why. Nothing is trusted until the user clicks Trust. */
+function renderSuggestions(suggestions) {
+  const why = (s) => [
+    s.trusted_by.length ? `trusted by ${s.trusted_by.map(shortId).join(', ')}` + (s.weight ? ` (counts ${s.weight.toFixed(2)} already)` : '') : null,
+    s.bytes ? `your apps exchanged ${formatBytes(s.bytes)} with it since start` : null,
+    s.last_seen ? `last seen ${new Date(s.last_seen * 1000).toLocaleString()}` : null,
+  ].filter(Boolean).join('; ');
+  return h('div', { style: 'margin-top:1rem' },
+    h('h3', {}, 'Suggestions'),
+    h('p', { class: 'muted' }, 'Peers you might know: trusted by peers you trust, or ones your apps talk to. Only trust people you’d take a warning about a relay from; the node never trusts anyone on its own.'),
+    h('table', {}, h('tbody', {}, suggestions.map((s) => {
+      const w = h('input', { type: 'number', min: 1, max: 100, value: 50, style: 'width:4.5rem' });
+      return h('tr', {},
+        h('td', { class: 'mono', title: s.peer }, shortId(s.peer)),
+        h('td', {}, why(s)),
+        h('td', {}, h('div', { class: 'row' }, w,
+          h('button', { onclick: () => setTrust(s.peer, Number(w.value)) }, 'Trust'),
+          h('button', { title: 'counts for nothing, even when peers you trust trust it', onclick: () => setTrust(s.peer, 0) }, 'Distrust'),
+          h('button', { title: 'don’t suggest it again in this browser', onclick: () => hideSuggestion(s.peer) }, 'Hide'))));
+    }))));
+}
+
+function hiddenSuggestions() {
+  try { return JSON.parse(localStorage.getItem('hiddenTrustSuggestions') || '[]'); } catch { return []; }
+}
+
+function hideSuggestion(peer) {
+  localStorage.setItem('hiddenTrustSuggestions', JSON.stringify([...hiddenSuggestions(), peer]));
+  renderTrust(admin.status);
 }
 
 async function setTrust(peer, weight) {

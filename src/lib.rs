@@ -29,7 +29,7 @@ mod rt;
 mod autorelay;
 mod discovery;
 pub use discovery::decode_hint;
-pub use wot::{Flag, FlagKind, TrustEdge, TrustGraph};
+pub use wot::{Flag, FlagKind, TrustEdge, TrustGraph, TrustSuggestion};
 pub use announce::Load;
 pub use autorelay::{AutoRelay, KnownRelay, RelayBook, RelayScore, Standing, BOOTSTRAP_RELAYS};
 mod mesh;
@@ -933,6 +933,17 @@ impl Node {
     /// gave us, and how much each peer within 2 hops counts (plans/trust.md, layer 2).
     pub fn trust(&self) -> TrustGraph {
         lock(&self.wot).graph()
+    }
+
+    /// Peers the user might want to trust, with why: those the peers it trusts trust, and those
+    /// apps exchanged real traffic with on channels. Suggestions only: nothing is trusted until
+    /// the user does so ([`Node::set_trust`]); show them to the user, never act on them in an app.
+    pub fn trust_suggestions(&self) -> Vec<wot::TrustSuggestion> {
+        let traffic: HashMap<PeerId, u64> = lock(&self.meter).traffic.iter().map(|(p, t)| (*p, t.sent + t.received)).collect();
+        let last_seen: HashMap<PeerId, u64> = lock(&self.peer_book).peers.iter().map(|(p, k)| (*p, k.last_seen)).collect();
+        let relays: HashSet<PeerId> = lock(&self.relay_book).relays.keys().copied().collect();
+        let graph = lock(&self.wot).graph();
+        wot::suggestions(&graph, self.peer_id, &traffic, &last_seen, &relays)
     }
 
     /// Trusts `peer` to judge relays with `weight` (1 to 100), distrusts it (0: it counts for
