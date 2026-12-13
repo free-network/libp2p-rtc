@@ -415,6 +415,34 @@ async fn peers_learn_that_a_node_shuts_down_or_restarts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn send_latest_drops_the_oldest_when_the_peer_is_behind() {
+    use libp2p_rtc::Frame;
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let mut a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+
+    // B doesn't read while A sends 100: never waits, and what doesn't fit is dropped oldest first.
+    for i in 0u32..100 {
+        a_ch.send_latest(&i.to_be_bytes()).unwrap();
+    }
+    a_ch.close().await.unwrap();
+    let (mut got, mut lost) = (Vec::new(), 0);
+    while let Some(frame) = timeout(T, b_ch.recv_frame()).await.unwrap().unwrap() {
+        match frame {
+            Frame::Data(m) => got.push(u32::from_be_bytes(m.try_into().unwrap())),
+            Frame::Gap(n) => lost += n,
+        }
+    }
+    assert!(lost > 0, "nothing dropped: {got:?}");
+    assert_eq!(got.len() as u64 + lost, 100, "every message arrives or is counted lost");
+    assert!(got.windows(2).all(|w| w[0] < w[1]), "in order: {got:?}");
+    assert_eq!(got.last(), Some(&99), "the newest always gets through");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reset_reaches_the_peer() {
     let (a, _a_events) = Node::start(config()).await.unwrap();
     let (b, _b_events) = Node::start(config()).await.unwrap();

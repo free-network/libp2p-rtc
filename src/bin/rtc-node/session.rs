@@ -127,8 +127,18 @@ impl Onion {
     }
 }
 
+/// How a channel's frames map to the stream (PROTOCOL.md, "Model").
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    Messages,
+    /// Messages, but sending never waits: the oldest unsent are dropped when the peer is behind.
+    Live,
+    Raw,
+}
+
 enum Opened {
-    Messages(Channel),
+    /// `true`: live framing.
+    Messages(Channel, bool),
     Raw(RawStream),
     /// Send-only: a stream we publish through relays.
     Publication(Publication),
@@ -356,9 +366,10 @@ impl Session {
             Some(Value::String(hint)) => Some(hint.clone()),
             Some(_) => return Err(api_error("bad_request", "hint must be a string")),
         };
-        let raw = match request.get("framing").and_then(Value::as_str) {
-            None | Some("messages") => false,
-            Some("raw") => true,
+        let framing = match request.get("framing").and_then(Value::as_str) {
+            None | Some("messages") => Framing::Messages,
+            Some("live") => Framing::Live,
+            Some("raw") => Framing::Raw,
             Some(other) => return Err(api_error("bad_request", format!("unknown framing {other}"))),
         };
         if self.version >= 3 && self.authorized.is_none() && op != "hello" && op != "auth" {
@@ -412,7 +423,7 @@ impl Session {
                 }
                 let mut tasks = Vec::new();
                 for (ident, node, policy) in self.nodes() {
-                    let accepted = accept(&node, ident, &protocol, purpose.clone(), raw, policy, ctl.clone());
+                    let accepted = accept(&node, ident, &protocol, purpose.clone(), framing, policy, ctl.clone());
                     match accepted {
                         Ok(task) => tasks.push(task),
                         Err(e) => {
@@ -448,7 +459,7 @@ impl Session {
                 }
                 let (ident, node, policy) = self.route(request, hint.as_deref())?;
                 tokio::spawn(async move {
-                    let opened = open(&node, peer, hint.as_deref(), &protocol, raw, policy).await;
+                    let opened = open(&node, peer, hint.as_deref(), &protocol, framing, policy).await;
                     let _ = ctl.send(Ctl::Opened { id, protocol, purpose, ident, opened });
                 });
             }
@@ -842,7 +853,7 @@ impl Session {
         let ch = self.next_ch;
         self.next_ch = self.next_ch.wrapping_add(1).max(1);
         let (peer, framing) = match &opened {
-            Opened::Messages(channel) => (channel.peer(), "messages"),
+            Opened::Messages(channel, live) => (channel.peer(), if *live { "live" } else { "messages" }),
             Opened::Raw(stream) => (stream.peer(), "raw"),
             Opened::Publication(_) => (self.app.node.peer_id(), "messages"),
             Opened::Subscription(_, publisher) => (*publisher, "messages"),
@@ -868,10 +879,10 @@ impl Session {
         let (tx, rx) = mpsc::channel(WINDOW + 2);
         let (out, ctl) = (self.out.clone(), self.ctl.clone());
         let (reader, raw) = match opened {
-            Opened::Messages(channel) => {
+            Opened::Messages(channel, live) => {
                 let state = channel.state();
                 let (reader, writer) = channel.split();
-                tokio::spawn(write_messages(ch, writer, rx, ctl.clone()));
+                tokio::spawn(write_messages(ch, writer, live, rx, ctl.clone()));
                 (tokio::spawn(read_messages(ch, reader, state, out, ctl)).abort_handle(), None)
             }
             Opened::Raw(stream) => {
@@ -912,12 +923,12 @@ impl Session {
 }
 
 /// Connects first if needed: hint, known addresses, then discovery.
-async fn open(node: &Node, peer: PeerId, hint: Option<&str>, protocol: &str, raw: bool, policy: TorPolicy) -> Result<Opened, ApiError> {
+async fn open(node: &Node, peer: PeerId, hint: Option<&str>, protocol: &str, framing: Framing, policy: TorPolicy) -> Result<Opened, ApiError> {
     node.connect_with(peer, hint, policy).await?;
-    Ok(if raw {
+    Ok(if framing == Framing::Raw {
         Opened::Raw(node.open_raw_with(peer, protocol, policy).await?)
     } else {
-        Opened::Messages(node.open_channel_with(peer, protocol, policy).await?)
+        Opened::Messages(node.open_channel_with(peer, protocol, policy).await?, framing == Framing::Live)
     })
 }
 
@@ -927,12 +938,13 @@ fn accept(
     ident: As,
     protocol: &str,
     purpose: Option<String>,
-    raw: bool,
+    framing: Framing,
     policy: TorPolicy,
     ctl: mpsc::UnboundedSender<Ctl>,
 ) -> Result<AbortHandle, ApiError> {
     let protocol_name = protocol.to_owned();
-    let task = if raw {
+    let live = framing == Framing::Live;
+    let task = if framing == Framing::Raw {
         let mut incoming = node.accept_raw_with(protocol, policy)?;
         tokio::spawn(async move {
             while let Some(stream) = incoming.next().await {
@@ -945,7 +957,7 @@ fn accept(
         tokio::spawn(async move {
             while let Some(channel) = incoming.next().await {
                 let (protocol, purpose) = (protocol_name.clone(), purpose.clone());
-                let _ = ctl.send(Ctl::Incoming { protocol, purpose, ident, opened: Opened::Messages(channel) });
+                let _ = ctl.send(Ctl::Incoming { protocol, purpose, ident, opened: Opened::Messages(channel, live) });
             }
         })
     };
@@ -980,13 +992,14 @@ impl CreditBack {
     }
 }
 
-async fn write_messages(ch: u32, mut writer: libp2p_rtc::ChannelWriter, mut rx: mpsc::Receiver<WriteCmd>, ctl: mpsc::UnboundedSender<Ctl>) {
+async fn write_messages(ch: u32, mut writer: libp2p_rtc::ChannelWriter, live: bool, mut rx: mpsc::Receiver<WriteCmd>, ctl: mpsc::UnboundedSender<Ctl>) {
     let mut credit = CreditBack { ch, pending: 0, ctl };
     while let Some(cmd) = rx.recv().await {
         match cmd {
             WriteCmd::Data(message) => {
                 // Fails only once the channel is closed or gone; its `closed` event tells the client.
-                let _ = writer.send(&message).await;
+                // Live: never waits, so credit comes straight back.
+                let _ = if live { writer.send_latest(&message) } else { writer.send(&message).await };
                 credit.one(rx.is_empty());
             }
             WriteCmd::Close => {
@@ -1009,9 +1022,14 @@ async fn read_messages(
     let mut eof = false;
     loop {
         tokio::select! {
-            message = reader.recv(), if !eof => match message {
-                Ok(Some(message)) => {
+            message = reader.recv_frame(), if !eof => match message {
+                Ok(Some(Frame::Data(message))) => {
                     if out.send(frame(ch, &message)).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(Some(Frame::Gap(lost))) => {
+                    if out.send(event(json!({ "ev": "gap", "ch": ch, "lost": lost }))).await.is_err() {
                         return;
                     }
                 }
@@ -1037,9 +1055,12 @@ async fn read_messages(
     }
     // Deliver what arrived before the channel ended.
     while !eof {
-        match reader.recv().await {
-            Ok(Some(message)) => {
+        match reader.recv_frame().await {
+            Ok(Some(Frame::Data(message))) => {
                 let _ = out.send(frame(ch, &message)).await;
+            }
+            Ok(Some(Frame::Gap(lost))) => {
+                let _ = out.send(event(json!({ "ev": "gap", "ch": ch, "lost": lost }))).await;
             }
             Ok(None) => {
                 eof = true;

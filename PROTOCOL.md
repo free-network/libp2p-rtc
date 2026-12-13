@@ -24,9 +24,13 @@ There are two layers:
   one, `open` fails with `unsupported_protocol`.
 - **Channel**: one logical, reliable, ordered, bidirectional pipe on a protocol. Its id is a `u32`
   assigned by the node and unique within the session, for inbound and outbound channels alike.
-  The `framing` setting picks one of two kinds:
+  The `framing` setting picks one of three kinds:
   - `messages` (default): messages up to 16 MiB. The channel survives connection loss, hole
     punching and relay changes (see *Resumption*). Only libp2p-rtc peers speak this framing.
+  - `live`: `messages`, except that our sends never wait, for live audio and video. While the
+    peer is behind (the window is full), they wait in a queue of at most `window` messages and
+    `windowBytes`, and the oldest are dropped to make room; the peer gets a `gap` event for
+    them. The setting is about our sends only: the peer may use either.
   - `raw`: the libp2p stream's bytes as they are, for talking to other libp2p implementations'
     protocols. It dies with its connection.
 - **Lifetime**: protocols and channels belong to their session. When the WebSocket closes, the
@@ -74,7 +78,8 @@ back in any order. `hello` must be the first request; anything sent before it is
 | `status` | | the node's `Status` (connections, reservations, traffic, relays) |
 | `graph` | | `svg`: the connection graph as a standalone SVG document |
 
-- `framing` is `"messages"` (default) or `"raw"`. On `register` it applies to inbound channels.
+- `framing` is `"messages"` (default), `"live"` or `"raw"`. On `register` it applies to inbound
+  channels.
 - `kind` is reserved. The only accepted value is `"stream"` (the default); any other value fails
   with `unsupported_kind`. Unreliable datagrams would need datagram support in `libp2p-quic`
   (0.14 turns it off) and would work only on direct QUIC connections.
@@ -109,7 +114,8 @@ reply, or after its `incoming` event for inbound channels.
 {"ev":"ticket","ch":3,"ticket":"rts1.…"} // a published stream moved relays: share the new ticket
 {"ev":"subscribed","ch":3,"peer":"12D3…"}   // a peer subscribed to our published stream
 {"ev":"unsubscribed","ch":3,"peer":"12D3…"} // and stopped
-{"ev":"gap","ch":5,"lost":3}          // a subscription lost 3 frames before the next one
+{"ev":"gap","ch":5,"lost":3}          // 3 frames were lost before the next one (a subscription,
+                                      // or a live channel's peer dropped them)
 {"ev":"node","event":{"type":"connected","peer":"…","relayed":true,"addr":"…"}}
 ```
 
@@ -119,6 +125,7 @@ have to act on them.
 
 ### Flow control
 
+- **Live channels** take every frame at once: credit comes back as soon as the node has it.
 - **Client → node: credit.** Each channel starts with `window` frames of credit (16). The node
   returns credit once a frame has entered the channel's send window, which only has room after
   the peer's app has read earlier messages: at most `window` messages and `windowBytes` (4 MiB)
@@ -355,6 +362,7 @@ The stream carries frames of the form `u8 type | u32 BE length | body`:
 | `2` ACK | `u64 BE` count of frames the receiving app has read |
 | `3` FIN | empty: the sender sends no more DATA on this channel |
 | `4` RESET | empty: abort the channel |
+| `5` SKIP | `u64 BE`: the sender dropped this many messages here (live). Counts as one frame |
 | `6` GOAWAY | `u8`: 1 if the sender's node is restarting, 0 if it's shutting down. The channel ends |
 
 - Both sides send HELLO first. The opener picks a random channel id and starts its count at 0.
@@ -370,6 +378,8 @@ The stream carries frames of the form `u8 type | u32 BE length | body`:
 - The channel ends cleanly once both sides have sent FIN and had it acknowledged, and have
   acknowledged the other's FIN. Each side then closes its half of the stream.
 - Like TCP, DATA that arrives after the app dropped its reader is answered with RESET.
+- A live sender takes queued messages into the window as acknowledgements make room, oldest
+  first, sending SKIP before the next DATA when it dropped some. A FIN waits for the queue.
 - A node that shuts down or restarts sends GOAWAY on every channel first, so its peers don't
   wait for a resumption that can't come. Older nodes don't know the frame and see a broken
   stream instead.

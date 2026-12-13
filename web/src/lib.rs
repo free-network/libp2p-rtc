@@ -251,15 +251,27 @@ impl WasmChannel {
         self.protocol.clone()
     }
 
-    /// Resolves to the next message, or `undefined` once the peer closed its side.
+    /// Resolves to the next message, a number (messages the peer dropped before the next one,
+    /// see `sendLatest`), or `undefined` once the peer closed its side.
     pub fn recv(&self) -> Promise {
         let reader = self.reader.clone();
         future_to_promise(async move {
-            match reader.lock().await.recv().await.map_err(js_err)? {
-                Some(message) => Ok(Uint8Array::from(message.as_slice()).into()),
+            match reader.lock().await.recv_frame().await.map_err(js_err)? {
+                Some(libp2p_rtc::Frame::Data(message)) => Ok(Uint8Array::from(message.as_slice()).into()),
+                Some(libp2p_rtc::Frame::Gap(lost)) => Ok((lost as f64).into()),
                 None => Ok(JsValue::UNDEFINED),
             }
         })
+    }
+
+    /// Queues `message` without waiting; when the peer is behind, the oldest unsent messages are
+    /// dropped (live data). `false` if a `send` is waiting: don't mix the two on one channel.
+    #[wasm_bindgen(js_name = sendLatest)]
+    pub fn send_latest(&self, message: &[u8]) -> Result<bool, JsValue> {
+        let Some(mut writer) = self.writer.try_lock() else { return Ok(false) };
+        let writer = writer.as_mut().ok_or_else(|| js_err("channel is closed"))?;
+        writer.send_latest(message).map_err(js_err)?;
+        Ok(true)
     }
 
     /// Queues `message` now if the peer's window has room: `false` if it hasn't (or a `send` is

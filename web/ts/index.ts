@@ -225,8 +225,8 @@ export class RtcNode extends EventTarget {
 }
 
 /**
- * One channel. Events: `message` (detail: Uint8Array), `eof`, `stalled`, `resumed`, `credit`,
- * `closed` (detail: null or {code, message}).
+ * One channel. Events: `message` (detail: Uint8Array), `gap` (detail: messages the peer dropped,
+ * see `sendLatest`), `eof`, `stalled`, `resumed`, `credit`, `closed` (detail: null or {code, message}).
  */
 export class RtcChannel extends EventTarget {
   readonly peer: string;
@@ -260,6 +260,19 @@ export class RtcChannel extends EventTarget {
     }
   }
 
+  /**
+   * Sends now, never waiting: when the peer is behind, the oldest unsent messages are dropped and
+   * the peer gets a `gap` event (live audio, video). Don't mix with `send`/`write` on one channel.
+   */
+  sendLatest(data: Uint8Array | string): boolean {
+    if (this.closed) return false;
+    try {
+      return this.wasm.sendLatest(toBytes(data));
+    } catch {
+      return false;
+    }
+  }
+
   /** Sends in order once credit allows; resolves when the node has taken it. */
   write(data: Uint8Array | string): Promise<void> {
     if (this.closed) return Promise.reject(new Error(`channel ${this.id} is closed`));
@@ -285,9 +298,10 @@ export class RtcChannel extends EventTarget {
   private async read() {
     try {
       for (;;) {
-        const message: Uint8Array | undefined = await this.wasm.recv();
+        const message: Uint8Array | number | undefined = await this.wasm.recv();
         if (message === undefined) break;
-        this.dispatchEvent(new CustomEvent('message', { detail: message }));
+        if (typeof message === 'number') this.dispatchEvent(new CustomEvent('gap', { detail: message }));
+        else this.dispatchEvent(new CustomEvent('message', { detail: message }));
       }
       this.dispatchEvent(new Event('eof'));
     } catch {

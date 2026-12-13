@@ -426,11 +426,12 @@ One libp2p stream per channel, so libp2p negotiates the protocol. Frames: `u8 ty
 | `2` ACK | `u64` frames the receiving **app has read** |
 | `3` FIN | the sender sends no more |
 | `4` RESET | abort |
+| `5` SKIP | `u64`: the sender dropped this many here (live) |
 | `6` GOAWAY | `u8` restarting: the sender's node is stopping, the channel ends now |
 
 - ACK means *read by the app*, not *arrived*: the **window: 16 frames, 4 MiB** bounds memory on both sides (a bigger message goes alone).
 - `raw` framing: the stream's bytes as they are, for other libp2p implementations. No resumption.
-- No unordered/unreliable options: QUIC streams don't block each other, which is why WebRTC needs them.
+- `live` (`send_latest`): sends never wait; when the peer is behind, the **oldest unsent** are dropped and it gets a `gap`.
 
 ---
 

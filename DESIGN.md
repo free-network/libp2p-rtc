@@ -138,7 +138,10 @@ so browsers dial them directly rather than all crowding onto one relay.
   (`open_channel(peer, protocol)`, `open_raw`). Each channel is one libp2p stream, so libp2p
   negotiates the protocol, and a peer that doesn't speak it fails the open with
   `UnsupportedProtocol`.
-- **Message channels** are reliable and ordered, with messages up to 16 MiB. They resume after
+- **Message channels** are reliable and ordered, with messages up to 16 MiB. For live data a
+  sender can use `send_latest` (rtc-node: `framing: "live"`): it never waits, and while the
+  peer is behind the oldest unsent messages are dropped, the peer learning how many (a SKIP
+  frame, `Frame::Gap`). They resume after
   the connection breaks: the old stream is replaced by a new one, which may be on a different
   connection. That covers the relayed connection closing after hole punching. A driver task per
   channel keeps unacknowledged frames, and ACKs mean "read by the app", so the window (16 messages, 4 MiB)

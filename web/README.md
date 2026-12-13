@@ -28,8 +28,9 @@ Live streams to many listeners go through a relay, which copies one upload to ev
 Relay credit is bought with proof-of-work, in a Web Worker (`dist/pow-worker.js`, next to
 `index.js`), so the page never stalls while it's paid. Where a worker can't start, for example
 under a Content Security Policy without `worker-src 'self'`, or with the SDK loaded from another
-origin, the node hashes on the page's thread in short slices and logs a warning. Channels: `send` (drops without credit), `write`, `close`, `reset`, `credit`,
-events `message`, `eof`, `stalled`, `resumed`, `credit`, `closed`.
+origin, the node hashes on the page's thread in short slices and logs a warning. Channels: `send` (drops the new message without credit), `sendLatest` (never waits: drops the
+oldest unsent while the peer is behind, for live media), `write`, `close`, `reset`, `credit`,
+events `message`, `gap` (messages the peer dropped), `eof`, `stalled`, `resumed`, `credit`, `closed`.
 
 Browsers have no Tor. The options of rtc-node's protocol v2 are accepted as far as that goes:
 `start({ regular: { tor: false } })` and `open(peer, protocol, { tor: 'never' | 'auto' })` work;
