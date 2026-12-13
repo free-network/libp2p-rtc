@@ -419,8 +419,8 @@ The node makes the reachability decisions itself:
   for 30 s, doubling per further failure up to an hour, and ranks after relays that aren't
   failing. A relay that hasn't announced or been reachable for 7 days, or has failed for a day
   without a success, is dropped; built-in relays are never dropped. Those clocks only run while
-  the node has a connection to anyone: offline, every relay looks dead. Back after more than a
-  minute without connections (offline, or not running), it ends every backoff and doesn't count
+  the node has a connection to a public address (IP, DNS name or onion; LAN peers don't count):
+  offline, every relay looks dead. Back after more than a minute without one (offline, or not running), it ends every backoff and doesn't count
   the gap.
 - **Discovery**, below.
 
@@ -541,7 +541,7 @@ websockets and reached through relay circuits. Its default bootstrap relay is th
 | `config.json` | settings (see *Configuration*), also written by the admin API |
 | `identity.key` | protobuf-encoded libp2p keypair |
 | `ledger.json` | credit balances (`Ledger`), saved on change and on shutdown |
-| `relays.json` | known relays: addrs, limits, last seen, last reachable, recent failures; when we last had any connection |
+| `relays.json` | known relays: addrs, limits, last seen, last reachable, recent failures; when we last had a connection to a public address |
 | `nodetrust/` | the nodetrust certificate (`cert.json`) and its key (`tls.key`) |
 | `peers.json` | the last 64 peers we were connected to and their addresses (`PeerBook`), to rejoin through |
 | `addrs` | with public addresses: dialable addresses, one per line (for relay operators) |

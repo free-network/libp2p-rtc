@@ -35,8 +35,8 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// failure up to `BACKOFF_MAX`.
 const BACKOFF_FIRST: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(60 * 60);
-/// Without any connection for longer than this (offline, or not running), we count ourselves as
-/// having been offline: see [`RelayBook::online`].
+/// Without a connection to the internet for longer than this (offline, or not running), we count
+/// ourselves as having been offline: see [`RelayBook::online`].
 const OFFLINE_AFTER: Duration = Duration::from_secs(60);
 /// How many relays to stay connected to, to hear announcements and have reservations ready.
 const STAY_CONNECTED: usize = 3;
@@ -68,7 +68,7 @@ impl Default for AutoRelay {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RelayBook {
     pub relays: HashMap<PeerId, KnownRelay>,
-    /// Unix seconds when we last had a connection to anyone.
+    /// Unix seconds when we last had a connection to a public address (LAN peers don't count).
     #[serde(default)]
     pub online_at: u64,
 }
@@ -132,7 +132,7 @@ impl RelayBook {
         }
     }
 
-    /// Called while we have a connection. Coming back from offline (or from not running), relay
+    /// Called while we reach the internet. Coming back from offline (or from not running), relay
     /// failures in the gap were likely ours: end every backoff to reconnect at once, and don't
     /// count the gap towards forgetting anyone.
     fn online(&mut self, now: u64) {
@@ -237,12 +237,13 @@ impl Manager {
         let reachable = node.listen_and_external_addrs().await?.1.iter().any(crate::discovery::reachable);
         let connected: HashSet<PeerId> = status.connections.iter().map(|c| c.peer).collect();
         let rtt: HashMap<PeerId, u64> = status.connections.iter().filter_map(|c| Some((c.peer, c.rtt_ms?))).collect();
+        let online = online(&status.connections);
         let reserved: HashSet<PeerId> = status.reservations.iter().copied().collect();
         let now = now();
         let candidates = {
             let mut book = lock(&self.node.relay_book);
-            // Offline, every relay looks dead: judge them only while we reach someone.
-            if !connected.is_empty() {
+            // Offline, every relay looks dead: judge them only while we reach the internet.
+            if online {
                 book.online(now);
                 book.forget_stale();
             }
@@ -318,6 +319,12 @@ impl Manager {
     }
 }
 
+/// Whether we reach the internet: a connection to a public address (IP, DNS name or onion). Peers
+/// on the LAN don't count; they stay connected when the uplink goes.
+fn online(connections: &[crate::ConnectionInfo]) -> bool {
+    connections.iter().any(|c| !matches!(c.kind, crate::ConnectionKind::Relayed { .. }) && crate::discovery::reachable(&c.addr))
+}
+
 /// Relays to use, best first: those not currently failing, then most credit left, then lowest RTT,
 /// then most recently reachable.
 fn rank(book: &RelayBook, ledger: &crate::metering::Ledger, rtt: &HashMap<PeerId, u64>, us: PeerId) -> Vec<(PeerId, KnownRelay)> {
@@ -374,6 +381,7 @@ async fn buy(node: &Node, relay: PeerId, bytes: u64) -> crate::Result<()> {
 mod tests {
     use super::*;
     use crate::metering::{Ledger, Terms};
+    use crate::ConnectionKind;
 
     #[test]
     fn ranks_by_credit_then_rtt_and_skips_us() {
@@ -446,6 +454,13 @@ mod tests {
         book.forget_stale();
         let back = &book.relays[&gone];
         assert!(back.failures == 0 && !back.backing_off(t) && back.last_seen == t && book.online_at == t);
+
+        // LAN peers alone don't make us online; a public address or an onion does.
+        let conn = |addr: &str, kind| crate::ConnectionInfo { peer: PeerId::random(), addr: addr.parse().unwrap(), kind, rtt_ms: None, purposes: vec![] };
+        let lan = [conn("/ip4/192.168.1.5/udp/4001/quic-v1", ConnectionKind::Direct), conn("/ip6/fe80::1/tcp/4001", ConnectionKind::Direct)];
+        assert!(!online(&lan));
+        assert!(online(&[conn("/ip4/65.21.82.174/udp/4001/quic-v1", ConnectionKind::Direct)]));
+        assert!(online(&[conn("/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:4001", ConnectionKind::Tor)]));
 
         // A success clears the record.
         flaky.succeeded(t);

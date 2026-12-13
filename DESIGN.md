@@ -86,8 +86,8 @@ to `reserve` on is up to them, unless they set `Config::auto_relay`. Then the no
 the ledger. With it, the node stays connected to 3 relays. While no public IPv4 or IPv6 address is
 confirmed, it reserves on the best ones: not failing, then most credit left, then lowest RTT.
 Failed relays back off exponentially (30 s to 1 h) and are forgotten after failing for a day,
-even while still announced (bootstrap relays excepted). Without any connection the node counts
-itself offline and drops nobody; back online after more than a minute, it retries every relay at
+even while still announced (bootstrap relays excepted). Without a connection to a public address (LAN peers
+don't count) the node counts itself offline and drops nobody; back online after more than a minute, it retries every relay at
 once and leaves the gap out of the clocks. Whenever it owes a connected relay
 (the relay carried more for it than it paid), it pays the whole debt off with one proof-of-work challenge (a relay lets one challenge
 exceed its per-challenge limit by as much as the payer owes), and also
