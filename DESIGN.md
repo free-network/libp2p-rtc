@@ -209,6 +209,13 @@ not payment:
   unverifiable where receipts are proof; free identities and colluding "power nodes" capture
   the global score; and it needs a DHT of score managers we don't have.
 - **Relay choice:** relays where we have credit first, then lowest RTT.
+- **Relay trust (planned, `plans/trust.md`).** Nodes score relays from their own measurements
+  (reservations and circuits that fail, proof-of-work not credited, replicator frames dropped)
+  and stop using bad ones for longer than a backoff; users can block relays by hand. The user,
+  never an app, can trust peers to judge relays: signed trust edges, counted up to 2 hops. Signed
+  flags about bad relays spread on a topic, and each node counts only those from peers it trusts,
+  so Sybils move nothing for anyone who doesn't trust them, and there's no global score to
+  capture (unlike the rejected ratings below).
 
 ### Audio (phase 3)
 
@@ -294,6 +301,8 @@ Browsers (wasm) have no Tor.
    anonymously, over Tor, to the lag collector (`collector/`), which shows network-wide figures:
    RTT and connect time by path, hole punching, relay health. Design and privacy:
    `plans/lag-watching.md`; wire format: PROTOCOL.md, *Lag reports*.
+8. **Relay trust (planned).** Local relay scores and manual blocks, then user-set trust edges,
+   then flags shared and counted by trust: `plans/trust.md`.
 
 ## Risks and open questions
 
