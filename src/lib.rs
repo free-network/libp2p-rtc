@@ -832,9 +832,13 @@ impl Node {
         rx.await.map_err(|_| Error::Shutdown)?
     }
 
-    /// Stops the node now, even while other handles or channels hold it: every connection and
-    /// listener closes, and later calls fail with [`Error::Shutdown`]. Resolves once the ports are free.
+    /// Stops the node now, even while other handles or channels hold it: every channel's peer
+    /// is told (see [`CloseReason::PeerShutdown`]), every connection and listener closes, and
+    /// later calls fail with [`Error::Shutdown`]. Resolves once the ports are free.
     pub async fn shutdown(&self) {
+        if lock(&self.resumable).going_away.borrow().is_none() {
+            self.say_goodbye(false).await;
+        }
         let (reply, rx) = oneshot::channel();
         if self.command(Command::Shutdown(reply)).await.is_ok() {
             let _ = rx.await;

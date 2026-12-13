@@ -395,6 +395,26 @@ async fn unread_bytes_are_bounded_as_well_as_messages() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn peers_learn_that_a_node_shuts_down_or_restarts() {
+    use libp2p_rtc::{CloseReason, Error};
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    for restarting in [true, false] {
+        let (a, _a_events) = Node::start(config()).await.unwrap();
+        a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+        let _a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+        let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+        if restarting {
+            a.say_goodbye(true).await;
+        }
+        a.shutdown().await;
+        // At once, not after the resume timeout.
+        let got = timeout(Duration::from_secs(5), b_ch.recv()).await.expect("told at once");
+        assert!(matches!(got, Err(Error::Channel(CloseReason::PeerShutdown { restarting: r })) if r == restarting), "{got:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reset_reaches_the_peer() {
     let (a, _a_events) = Node::start(config()).await.unwrap();
     let (b, _b_events) = Node::start(config()).await.unwrap();

@@ -159,7 +159,9 @@ version 3 asks the node's user before an app may use it, and keeps per-origin gr
 admin API and web UI on the same port. Spec: [PROTOCOL.md](PROTOCOL.md).
 
 Release builds update themselves from the rolling `nightly` release: hourly, by SHA-256 against
-the release's `SHA256SUMS`, restarting in place once no channel is open. The replaced binary is
+the release's `SHA256SUMS`, restarting in place once no channel is open. Stopping or restarting, a node first tells every
+channel's peer (GOAWAY), so the peer ends the channel at once instead of waiting a minute to
+resume it. The replaced binary is
 kept for a 10-minute trial; if the new one crashes, or is killed and started again, in that time,
 the old one is put back and that release skipped (`src/bin/rtc-node/update.rs`). Docker images
 come as `nightly` (self-updating) and `immutable`/`<commit>` (pinned).

@@ -190,7 +190,7 @@ async fn run(cli: Settings) -> Result<(), Fail> {
         if auto_update.is_none() && effective.auto_update.unwrap_or(true) {
             auto_update = Some(spawn_auto_update(exe.clone(), updated_tx.clone(), terminate_tx.clone()));
         }
-        serve(cli.clone(), effective, config_path, terminate.clone(), &mut tor).await?;
+        serve(cli.clone(), effective, config_path, terminate.clone(), updated.clone(), &mut tor).await?;
         if *updated.borrow_and_update() {
             tracing::info!("restarting the new binary");
             return Err(update::restart(&exe));
@@ -256,6 +256,7 @@ async fn serve(
     effective: Settings,
     config_path: PathBuf,
     mut terminate: watch::Receiver<bool>,
+    updated: watch::Receiver<bool>,
     tor: &mut TorCache,
 ) -> Result<(), Fail> {
     let state_dir = effective.state_dir.clone().unwrap_or_else(|| settings::state_dir(&cli));
@@ -382,12 +383,17 @@ async fn serve(
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(effective.ws_listen()).await.map_err(|e| format!("{}: {e}", effective.ws_listen()))?;
     tracing::info!(addr = %listener.local_addr()?, "WebSocket and admin API listening");
-    let stopping = async move {
-        tokio::select! {
-            _ = terminate.wait_for(|t| *t) => {}
-            _ = restart_rx.recv() => {}
+    let stopping = {
+        let node = node.clone();
+        async move {
+            let restarting = tokio::select! {
+                _ = terminate.wait_for(|t| *t) => *updated.borrow(),
+                _ = restart_rx.recv() => true,
+            };
+            // Before the sessions go, which resets their channels: peers learn whether we'll be back.
+            node.say_goodbye(restarting).await;
+            let _ = stop_tx.send(true);
         }
-        let _ = stop_tx.send(true);
     };
     axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(stopping)

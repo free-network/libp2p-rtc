@@ -256,6 +256,9 @@ pub enum CloseReason {
     /// Sending after `close`, or on a channel that ended cleanly.
     #[error("the channel is closed")]
     Closed,
+    /// The peer's node is shutting down, or restarting (it'll be back, without this channel).
+    #[error("the peer is {}", if *restarting { "restarting" } else { "shutting down" })]
+    PeerShutdown { restarting: bool },
 }
 
 /// One frame of the `messages` wire format: `u8 type | u32 BE length | body`.
@@ -266,6 +269,8 @@ enum Frame {
     Ack(u64),
     Fin,
     Reset,
+    /// The sender's node is shutting down (or restarting): the channel ends.
+    GoAway { restarting: bool },
 }
 
 impl Frame {
@@ -276,6 +281,7 @@ impl Frame {
             Frame::Ack(upto) => (2, upto.to_be_bytes().to_vec()),
             Frame::Fin => (3, Vec::new()),
             Frame::Reset => (4, Vec::new()),
+            Frame::GoAway { restarting } => (6, vec![u8::from(*restarting)]),
         };
         let mut bytes = Vec::with_capacity(5 + body.len());
         bytes.push(kind);
@@ -293,6 +299,7 @@ impl Frame {
             (2, 8) => Frame::Ack(u64_at(&body)),
             (3, 0) => Frame::Fin,
             (4, 0) => Frame::Reset,
+            (6, 1) if body[0] <= 1 => Frame::GoAway { restarting: body[0] == 1 },
             _ => return Err(bad("malformed channel frame")),
         })
     }
@@ -355,6 +362,8 @@ pub(crate) struct Resumable {
     /// Peers that lost a connection. yamux doesn't wake streams of a connection we closed
     /// ourselves (e.g. the relayed one after hole punching), so channels probe theirs.
     pub(crate) closed: broadcast::Sender<PeerId>,
+    /// Set when the node shuts down: `Some(restarting)`. Channels tell their peers and end.
+    pub(crate) going_away: watch::Sender<Option<bool>>,
 }
 
 impl Resumable {
@@ -366,11 +375,23 @@ impl Resumable {
 
 impl Default for Resumable {
     fn default() -> Self {
-        Self { channels: HashMap::new(), addrs: HashMap::new(), closed: broadcast::channel(64).0 }
+        Self { channels: HashMap::new(), addrs: HashMap::new(), closed: broadcast::channel(64).0, going_away: watch::channel(None).0 }
     }
 }
 
 impl Node {
+    /// Ends every channel, telling its peer we're shutting down or `restarting` (see
+    /// [`CloseReason::PeerShutdown`]); new ones end at once. Waits up to a second for the channels
+    /// to end. [`Node::shutdown`] does this itself; call it first to say you're restarting, or
+    /// before tearing down what holds the channels.
+    pub async fn say_goodbye(&self, restarting: bool) {
+        lock(&self.resumable).going_away.send_replace(Some(restarting));
+        let deadline = crate::rt::Instant::now() + Duration::from_secs(1);
+        while !lock(&self.resumable).channels.is_empty() && crate::rt::Instant::now() < deadline {
+            crate::rt::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Opens a reliable, ordered message channel on `protocol` to a connected peer. It survives
     /// the connection breaking, e.g. when hole punching replaces a relayed connection (see
     /// [`ChannelState::Stalled`]).
@@ -845,7 +866,10 @@ impl Driver {
     }
 
     async fn pump(&mut self, mut link: Link) -> Pumped {
-        let mut closed = lock(&self.node.resumable).closed.subscribe();
+        let (mut closed, mut going_away) = {
+            let resumable = lock(&self.node.resumable);
+            (resumable.closed.subscribe(), resumable.going_away.subscribe())
+        };
         loop {
             if self.done() {
                 // Let the peer read our last ACK, then wait for it to close its side too.
@@ -883,6 +907,10 @@ impl Driver {
                     self.ack(&mut link).await
                 }
                 () = self.consumed.notify.notified() => self.ack(&mut link).await,
+                Ok(restarting) = async { going_away.wait_for(Option::is_some).await.map(|r| r.unwrap_or_default()) } => {
+                    let _ = write_frame(&mut link.write, &Frame::GoAway { restarting }, self.peer, &self.node.meter).await;
+                    return Pumped::Ended(CloseReason::Closed);
+                }
                 peer = closed.recv() => match peer {
                     // A repeated ACK changes nothing for the peer, and fails on a dead stream.
                     Ok(peer) if peer != self.peer => Ok(()),
@@ -917,6 +945,7 @@ impl Driver {
             }
             Frame::Ack(upto) => self.drop_acked(upto),
             Frame::Reset => return Ok(Some(Pumped::Ended(CloseReason::Reset))),
+            Frame::GoAway { restarting } => return Ok(Some(Pumped::Ended(CloseReason::PeerShutdown { restarting }))),
             other => {
                 let _ = write_frame(&mut link.write, &Frame::Reset, self.peer, &self.node.meter).await;
                 return Ok(Some(Pumped::Ended(CloseReason::Protocol(format!("unexpected {other:?}")))));
@@ -963,6 +992,7 @@ impl Driver {
         self.state.send_replace(ChannelState::Stalled);
         tracing::debug!(peer = %self.peer, protocol = %self.protocol, opener = self.opener, "resuming channel");
         let deadline = crate::rt::Instant::now() + RESUME_TIMEOUT;
+        let mut going_away = lock(&self.node.resumable).going_away.subscribe();
         let mut tries = 0u32;
         loop {
             let node = self.node.clone();
@@ -980,6 +1010,8 @@ impl Driver {
             };
             tokio::select! {
                 () = crate::rt::sleep_until(deadline) => return Err(CloseReason::ResumeTimeout),
+                // No stream to say goodbye on.
+                Ok(()) = async { going_away.wait_for(Option::is_some).await.map(|_| ()) } => return Err(CloseReason::Closed),
                 Some(attach) = self.attach.recv() => return Ok(attach),
                 outcome = attempt => match outcome {
                     Ok(attach) => return Ok(attach),
@@ -1050,6 +1082,8 @@ mod tests {
             Frame::Ack(42),
             Frame::Fin,
             Frame::Reset,
+            Frame::GoAway { restarting: true },
+            Frame::GoAway { restarting: false },
         ];
         for frame in frames {
             let bytes = frame.encode();
@@ -1059,5 +1093,6 @@ mod tests {
         assert!(Frame::decode(2, vec![0; 7]).is_err(), "short ACK");
         assert!(Frame::decode(3, vec![1]).is_err(), "FIN with a body");
         assert!(Frame::decode(9, Vec::new()).is_err(), "unknown type");
+        assert!(Frame::decode(6, vec![2]).is_err(), "GOAWAY with a bad flag");
     }
 }

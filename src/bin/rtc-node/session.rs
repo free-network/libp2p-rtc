@@ -59,6 +59,8 @@ impl From<CloseReason> for ApiError {
             CloseReason::ResumeTimeout => "resume_timeout",
             CloseReason::Protocol(_) => "protocol_error",
             CloseReason::Closed => "closed",
+            CloseReason::PeerShutdown { restarting: false } => "peer_shutdown",
+            CloseReason::PeerShutdown { restarting: true } => "peer_restarting",
         };
         api_error(code, reason)
     }

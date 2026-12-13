@@ -136,6 +136,7 @@ Request errors: `bad_request`, `bad_hint`, `not_found`, `dial_failed`, `open_fai
 `unsupported_kind`, `no_credit`, `shutdown`, `internal`, and in version 2 `tor_policy`.
 
 `closed` errors: `reset`, `resume_timeout`, `protocol_error` (the peer broke the wire format),
+`peer_shutdown` and `peer_restarting` (the peer's node stopped; it said whether it'll be back),
 `io` (raw streams).
 
 The session ends with a WebSocket close frame on protocol violations (`1008`: a request before
@@ -354,6 +355,7 @@ The stream carries frames of the form `u8 type | u32 BE length | body`:
 | `2` ACK | `u64 BE` count of frames the receiving app has read |
 | `3` FIN | empty: the sender sends no more DATA on this channel |
 | `4` RESET | empty: abort the channel |
+| `6` GOAWAY | `u8`: 1 if the sender's node is restarting, 0 if it's shutting down. The channel ends |
 
 - Both sides send HELLO first. The opener picks a random channel id and starts its count at 0.
   An acceptor answers RESET if the protocol isn't accepted any more.
@@ -368,6 +370,9 @@ The stream carries frames of the form `u8 type | u32 BE length | body`:
 - The channel ends cleanly once both sides have sent FIN and had it acknowledged, and have
   acknowledged the other's FIN. Each side then closes its half of the stream.
 - Like TCP, DATA that arrives after the app dropped its reader is answered with RESET.
+- A node that shuts down or restarts sends GOAWAY on every channel first, so its peers don't
+  wait for a resumption that can't come. Older nodes don't know the frame and see a broken
+  stream instead.
 
 ### Resumption
 
