@@ -212,7 +212,9 @@ not payment:
 - **Relay trust (`plans/trust.md`).** Built: nodes score relays from their own measurements
   (reservations refused, replicate streams cut, proof-of-work not credited), demote bad ones
   and stop using very bad ones until the evidence fades; users block relays by hand (admin UI,
-  `Node::block_relay`, the web SDK's `blockRelay`). Planned: The user,
+  `Node::block_relay`, the web SDK's `blockRelay`). Built too: the user (never an app) trusts
+  peers to judge relays: signed trust edges, counted up to 2 hops, shown only to peers that
+  prove they trust the node (`src/wot.rs`, the admin UI's web-of-trust graph). Planned: The user,
   never an app, can trust peers to judge relays: signed trust edges, counted up to 2 hops. Signed
   flags about bad relays spread on a topic, and each node counts only those from peers it trusts,
   so Sybils move nothing for anyone who doesn't trust them, and there's no global score to
@@ -302,8 +304,8 @@ Browsers (wasm) have no Tor.
    anonymously, over Tor, to the lag collector (`collector/`), which shows network-wide figures:
    RTT and connect time by path, hole punching, relay health. Design and privacy:
    `plans/lag-watching.md`; wire format: PROTOCOL.md, *Lag reports*.
-8. **Relay trust.** Local relay scores and manual blocks (built), then user-set trust edges,
-   then flags shared and counted by trust (planned): `plans/trust.md`.
+8. **Relay trust.** Local relay scores and manual blocks, user-set trust edges (built), then
+   flags shared and counted by trust (planned): `plans/trust.md`.
 
 ## Risks and open questions
 

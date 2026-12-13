@@ -123,3 +123,41 @@ async fn nodes_mesh_with_peers_they_hear_of_and_remember_them() {
     .expect("peer books");
     assert!(b.peer_book().peers.contains_key(&relay.peer_id()));
 }
+
+/// The web of trust: A and D trust B, so B shows them its edges (it shows them only to peers that
+/// prove they trust it), and they weigh whom B trusts. C trusts nobody: it can't ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn trust_edges_reach_peers_that_are_trusted_back() {
+    let start = || async { Node::start(config()).await.unwrap() };
+    let ((a, _ea), (b, _eb), (c, _ec), (d, _ed)) = (start().await, start().await, start().await, start().await);
+    let b_addrs = b.listen_addrs().await.unwrap();
+    for n in [&a, &d] {
+        n.dial(b.peer_id(), b_addrs.clone()).await.unwrap();
+    }
+    b.set_trust(a.peer_id(), Some(100));
+    b.set_trust(c.peer_id(), Some(50));
+    a.set_trust(b.peer_id(), Some(80));
+    d.set_trust(b.peer_id(), Some(100));
+    timeout(T, async {
+        while !a.trust().weights.contains_key(&c.peer_id()) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("A never learned whom B trusts");
+    let graph = a.trust();
+    assert!((graph.weights[&b.peer_id()] - 0.8).abs() < 1e-9);
+    assert!((graph.weights[&c.peer_id()] - 0.8 * 0.5 * 0.5).abs() < 1e-9);
+    assert!(graph.edges.iter().any(|e| e.truster == b.peer_id() && e.trusted == c.peer_id() && e.weight == 50));
+    // D trusts B fully: whom B trusts counts for D at half B's weight.
+    timeout(T, async {
+        while !d.trust().weights.contains_key(&c.peer_id()) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("D never learned whom B trusts");
+    let d_weights = d.trust().weights;
+    assert!((d_weights[&a.peer_id()] - 0.5).abs() < 1e-9 && (d_weights[&c.peer_id()] - 0.25).abs() < 1e-9, "{d_weights:?}");
+    assert!(c.trust().weights.is_empty(), "C trusts nobody");
+}

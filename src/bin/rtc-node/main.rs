@@ -4,7 +4,7 @@
 //!   rtc-node [--state-dir DIR] [--ws-listen 127.0.0.1:7700] [--is-relay --port 4001 --external-ip IP] …
 //!
 //! Every option is also a key in `<state-dir>/config.json`; flags override the file. `rtc-node
-//! --help` lists them. The state dir holds `identity.key`, `ledger.json`, `relays.json`,
+//! --help` lists them. The state dir holds `identity.key`, `ledger.json`, `relays.json`, `trust.json`,
 //! `peers.json` (peers we were connected to), and for nodes with public addresses `addrs`: their
 //! dialable addresses, one per line.
 
@@ -272,6 +272,7 @@ async fn serve(
     *tor = Some((key, running.clone()));
     config.ledger = load_json(&state_dir.join("ledger.json"))?;
     config.peers = load_json(&state_dir.join("peers.json"))?;
+    config.trust = load_json(&state_dir.join("trust.json"))?;
     if let Some(auto_relay) = &mut config.auto_relay {
         auto_relay.book = load_json(&state_dir.join("relays.json"))?;
     }
@@ -381,6 +382,7 @@ async fn serve(
         .route("/admin/probes", get(admin::probes))
         .route("/admin/config", patch(admin::change))
         .route("/admin/relays/{id}/block", axum::routing::post(admin::block_relay).delete(admin::block_relay))
+        .route("/admin/trust/{id}", axum::routing::put(admin::set_trust).delete(admin::set_trust))
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(effective.ws_listen()).await.map_err(|e| format!("{}: {e}", effective.ws_listen()))?;
     tracing::info!(addr = %listener.local_addr()?, "WebSocket and admin API listening");
@@ -428,6 +430,10 @@ fn persist(node: &Node, state_dir: &Path) {
     let peers = node.peer_book();
     if !peers.peers.is_empty() {
         save(&state_dir.join("peers.json"), serde_json::to_vec_pretty(&peers));
+    }
+    let trust = node.trust().trusted;
+    if !trust.is_empty() || state_dir.join("trust.json").exists() {
+        save(&state_dir.join("trust.json"), serde_json::to_vec_pretty(&trust));
     }
 }
 

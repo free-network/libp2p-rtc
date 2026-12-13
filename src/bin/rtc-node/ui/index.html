@@ -45,6 +45,11 @@
   .settings .help { color: var(--muted); font-size: 11px; margin-top: 2px; }
   .empty { color: var(--muted); font-size: 12px; padding: .5rem 0; }
   form.login { max-width: 360px; display: grid; gap: .5rem; }
+  #wot svg { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 6px; }
+  #wot text { fill: #d4d4d4; font: 10px ui-monospace, monospace; }
+  #wot .edge { stroke: #34d399; }
+  #wot .edge.far { stroke: #737373; stroke-dasharray: 3 3; }
+  #wot .weight { fill: var(--muted); font-size: 9px; }
 </style>
 </head>
 <body>
@@ -171,6 +176,7 @@ function render() {
   renderGraph();
   renderPeers(status);
   renderRelays(status);
+  renderTrust(status);
   renderAddresses();
   renderApps(admin.grants || []);
   renderLag();
@@ -192,6 +198,9 @@ function buildSkeleton(app) {
         h('h2', { style: 'margin-top:1rem' }, 'Hint'), h('div', { id: 'hint' }))),
     h('section', {}, h('h2', {}, 'Peers'), h('div', { id: 'peers' })),
     h('section', {}, h('h2', {}, 'Known relays'), h('div', { id: 'relays' })),
+    h('div', { class: 'two' },
+      h('section', {}, h('h2', {}, 'Web of trust'), h('div', { id: 'wot' })),
+      h('section', {}, h('h2', {}, 'Trusted peers'), h('div', { id: 'trusted' }))),
     h('section', {}, h('h2', {}, 'Addresses'), h('div', { id: 'addresses' })),
     h('section', {}, h('h2', {}, 'Apps'), h('div', { id: 'apps' })),
     h('section', {}, h('h2', {}, 'Lag'), h('div', { id: 'lag' })),
@@ -297,6 +306,93 @@ function renderRelays(status) {
   el.replaceChildren(table,
     h('p', { class: 'muted' }, 'Score: how the relay has treated us (reservations, proof-of-work, replicated streams), 0.5 for no evidence; old evidence fades over days. Demoted relays rank last; flagged and blocked ones aren’t used.'),
     h('div', { class: 'row' }, h('div', { style: 'flex:1' }, input), h('button', { onclick: () => input.value.trim() && blockRelay(input.value.trim(), true) }, 'Block')));
+}
+
+// ---------------------------------------------------------------- web of trust
+
+const SVG = 'http://www.w3.org/2000/svg';
+function s(tag, attrs = {}, ...children) {
+  const el = document.createElementNS(SVG, tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  for (const c of children) el.append(c);
+  return el;
+}
+
+/** Whom the user trusts to judge relays (PUT/DELETE /admin/trust/{id}), and the graph as far as
+ * the node sees it: us in the middle, the peers we trust around us, whom they trust outside. */
+let trustShown = '';
+function renderTrust(status) {
+  const trust = admin.trust || { trusted: {}, weights: {}, edges: [] };
+  const shown = JSON.stringify(trust);
+  if (shown === trustShown) return; // don't rebuild the form under the user's cursor
+  trustShown = shown;
+  const us = status.peer_id;
+  const trusted = Object.keys(trust.trusted);
+  const far = Object.keys(trust.weights).filter((p) => !(p in trust.trusted));
+
+  // The graph.
+  const W = 520, H = 380, cx = W / 2, cy = H / 2;
+  const pos = new Map([[us, [cx, cy]]]);
+  const ring = (peers, r, offset) => peers.forEach((p, i) => {
+    const a = offset + (2 * Math.PI * i) / Math.max(peers.length, 1);
+    pos.set(p, [cx + r * Math.cos(a), cy + r * Math.sin(a)]);
+  });
+  ring(trusted, 95, -Math.PI / 2);
+  ring(far, 160, -Math.PI / 2 + 0.35);
+  const svg = s('svg', { viewBox: `0 0 ${W} ${H}` });
+  for (const e of trust.edges) {
+    const [a, b] = [pos.get(e.truster), pos.get(e.trusted)];
+    if (!a || !b) continue;
+    // Bent to the right of its direction, so an edge and its reverse don't overlap.
+    const [dx, dy] = [b[0] - a[0], b[1] - a[1]];
+    const len = Math.hypot(dx, dy) || 1;
+    const [mx, my] = [(a[0] + b[0]) / 2 - (dy / len) * 14, (a[1] + b[1]) / 2 + (dx / len) * 14];
+    svg.append(s('path', { class: `edge ${e.truster === us ? '' : 'far'}`, fill: 'none',
+      d: `M${a[0]},${a[1]} Q${mx},${my} ${b[0]},${b[1]}`, 'stroke-width': 0.5 + (e.weight / 100) * 2.5 },
+      s('title', {}, `${shortId(e.truster)} trusts ${shortId(e.trusted)}: ${e.weight}`)));
+    svg.append(s('text', { class: 'weight', x: mx - (dy / len) * 6, y: my + (dx / len) * 6 + 3, 'text-anchor': 'middle' }, String(e.weight)));
+  }
+  for (const [peer, [x, y]] of pos) {
+    const weight = peer === us ? 1 : (trust.weights[peer] || 0);
+    const g = s('g', {});
+    g.append(s('title', {}, peer === us ? `you (${peer})` : `${peer}\ncounts ${weight.toFixed(2)}`));
+    g.append(s('circle', { cx: x, cy: y, r: peer === us ? 11 : 5 + weight * 6,
+      fill: peer === us ? '#34d399' : `rgba(52, 211, 153, ${0.15 + weight * 0.85})`, stroke: '#065f46' }));
+    g.append(s('text', { x, y: y + (peer === us ? 24 : 18), 'text-anchor': 'middle' }, peer === us ? 'you' : shortId(peer)));
+    svg.append(g);
+  }
+  document.getElementById('wot').replaceChildren(
+    trusted.length ? svg : h('p', { class: 'empty' }, 'You trust nobody yet. Peers you trust can warn this node of bad relays.'),
+    h('p', { class: 'legend' }, 'Solid: whom you trust; dashed: whom they trust (they show it to peers that trust them). A node counts as much as the weights on the way to it, halved on the second hop; nothing beyond 2 hops counts.'));
+
+  // The list.
+  const input = h('input', { placeholder: 'PeerId to trust', class: 'mono' });
+  const weightIn = h('input', { type: 'number', min: 1, max: 100, value: 100, style: 'width:5rem' });
+  document.getElementById('trusted').replaceChildren(
+    trusted.length ? h('table', {},
+      h('thead', {}, h('tr', {}, ['Peer', 'Weight', 'Trusts', ''].map((t) => h('th', {}, t)))),
+      h('tbody', {}, trusted.map((peer) => {
+        const w = h('input', { type: 'number', min: 1, max: 100, value: trust.trusted[peer], style: 'width:4.5rem' });
+        const theirs = trust.edges.filter((e) => e.truster === peer).length;
+        return h('tr', {},
+          h('td', { class: 'mono', title: peer }, shortId(peer)),
+          h('td', {}, h('div', { class: 'row' }, w, h('button', { onclick: () => setTrust(peer, Number(w.value)) }, 'Set'))),
+          h('td', { title: 'edges it showed us' }, String(theirs)),
+          h('td', {}, h('button', { onclick: () => setTrust(peer, null) }, 'Remove')));
+      }))) : h('p', { class: 'empty' }, 'Nobody yet.'),
+    h('p', { class: 'muted' }, 'Trust a peer to judge relays, 1 to 100. Only you set this, here or in trust.json; apps can’t.'),
+    h('div', { class: 'row' }, h('div', { style: 'flex:1' }, input), weightIn,
+      h('button', { onclick: () => input.value.trim() && setTrust(input.value.trim(), Number(weightIn.value)) }, 'Trust')));
+}
+
+async function setTrust(peer, weight) {
+  try {
+    await api(weight ? 'PUT' : 'DELETE', `/admin/trust/${encodeURIComponent(peer)}`, weight ? { weight } : undefined);
+    banner('info', weight ? `Trusting ${shortId(peer)} (${weight}).` : `No longer trusting ${shortId(peer)}.`);
+    refresh();
+  } catch (e) {
+    banner('error', `Not changed: ${e.message}`);
+  }
 }
 
 async function blockRelay(id, blocked) {

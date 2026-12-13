@@ -10,6 +10,7 @@
 //!                        config file, then the node restarts with it. Flags still win.
 //!   GET/DELETE /admin/grants…  apps allowed through protocol v3 (auth.rs)
 //!   POST/DELETE /admin/relays/{id}/block  block or unblock a relay (plans/trust.md)
+//!   PUT/DELETE /admin/trust/{id}  trust a peer to judge relays (`{"weight": 1..100}`), or stop
 //!
 //! With `--admin-token`, requests need `Authorization: Bearer <admin-token>`; without, they must
 //! come from loopback.
@@ -90,6 +91,7 @@ pub async fn show(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<So
         "balances": balances,
         "bootstrapRelays": bootstrap,
         "relayBook": relay_book,
+        "trust": app.node.trust(),
         "file": to_object(&file),
         "cli": to_object(&app.cli),
         "effective": to_object(&app.settings),
@@ -199,5 +201,40 @@ pub async fn block_relay(
         crate::persist(&app.node, state_dir);
     }
     tracing::info!(%relay, blocked, "relay block changed through the admin API");
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `PUT {"weight": 1..100}` trusts the peer to judge relays, `DELETE` stops; saved to `trust.json`
+/// at once. Only here and in the file: apps can't change whom the node trusts.
+pub async fn set_trust(
+    State(app): State<Arc<App>>,
+    ConnectInfo(from): ConnectInfo<SocketAddr>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    if let Err(denied) = authorize(&app, from, &headers) {
+        return denied;
+    }
+    let Ok(peer) = id.parse::<libp2p_rtc::PeerId>() else {
+        return error(StatusCode::BAD_REQUEST, "not a PeerId");
+    };
+    if peer == app.node.peer_id() {
+        return error(StatusCode::BAD_REQUEST, "a node doesn't trust itself");
+    }
+    let weight = if method == axum::http::Method::PUT {
+        match body.as_ref().and_then(|b| b.get("weight")).and_then(Value::as_u64) {
+            Some(w @ 1..=100) => Some(w as u8),
+            _ => return error(StatusCode::BAD_REQUEST, "weight must be 1 to 100"),
+        }
+    } else {
+        None
+    };
+    app.node.set_trust(peer, weight);
+    if let Some(state_dir) = app.tor_dir.parent() {
+        crate::persist(&app.node, state_dir);
+    }
+    tracing::info!(%peer, ?weight, "trust changed through the admin API");
     StatusCode::NO_CONTENT.into_response()
 }

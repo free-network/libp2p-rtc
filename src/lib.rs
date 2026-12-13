@@ -29,8 +29,10 @@ mod rt;
 mod autorelay;
 mod discovery;
 pub use discovery::decode_hint;
+pub use wot::{TrustEdge, TrustGraph};
 pub use autorelay::{AutoRelay, KnownRelay, RelayBook, RelayScore, Standing, BOOTSTRAP_RELAYS};
 mod mesh;
+mod wot;
 mod upgrade;
 pub mod graph;
 pub use mesh::{KnownPeer, PeerBook};
@@ -181,6 +183,9 @@ pub struct Config {
     /// Peers from a previous run (see [`Node::peer_book`]); persist it to find the network again
     /// even when the bootstrap relays are down.
     pub peers: PeerBook,
+    /// Peers the node's user trusts to judge relays, and how much (1 to 100): see
+    /// [`Node::set_trust`] and plans/trust.md.
+    pub trust: std::collections::BTreeMap<PeerId, u8>,
     /// `Some` lets the node pick relays, reserve on them while it isn't publicly reachable, and
     /// pay them with proof-of-work, instead of the app calling `reserve` and `buy_credit`.
     pub auto_relay: Option<AutoRelay>,
@@ -225,6 +230,7 @@ impl Config {
             hole_punching: true,
             ledger: Ledger::default(),
             peers: PeerBook::default(),
+            trust: Default::default(),
             auto_relay: None,
             #[cfg(feature = "nodetrust")]
             nodetrust: None,
@@ -314,6 +320,8 @@ struct Behaviour {
     /// Peer exchange (see `mesh`).
     pex: request_response::cbor::Behaviour<(), mesh::Peers>,
     pex2: request_response::cbor::Behaviour<(), mesh::SignedPeers>,
+    /// Trust edges, for peers that show they trust us (see `wot`).
+    trust_exchange: request_response::cbor::Behaviour<serde_bytes::ByteBuf, Vec<serde_bytes::ByteBuf>>,
     /// Relay announcements on request (see `announce::EXCHANGE_PROTOCOL`).
     relay_exchange: request_response::cbor::Behaviour<(), Vec<serde_bytes::ByteBuf>>,
     /// Relay announcements and peer records; every node subscribes and forwards. Also speaks
@@ -350,6 +358,8 @@ enum Command {
     ForgetDialFailures { via: PeerId },
     /// Asks connected peers (not asked lately) for relay announcements; replies how many.
     AskForRelays { reply: oneshot::Sender<usize> },
+    /// Asks `peer`, which we trust, for its trust edges.
+    FetchTrust { peer: PeerId },
     /// Peers we know addresses of and aren't connected to, and our NAT ([`probe`]).
     ProbeTargets { reply: oneshot::Sender<(probe::Targets, probe::Nat)> },
     /// Our signed peer record, as a hint.
@@ -504,6 +514,7 @@ pub struct Node {
     relaying: Arc<AtomicBool>,
     peer_book: Shared<PeerBook>,
     tags: Shared<Tags>,
+    wot: Shared<wot::Wot>,
 }
 
 /// A [`Node`] that doesn't keep the node running, for background tasks.
@@ -520,6 +531,7 @@ struct WeakNode {
     relaying: Arc<AtomicBool>,
     peer_book: Shared<PeerBook>,
     tags: Shared<Tags>,
+    wot: Shared<wot::Wot>,
 }
 
 impl WeakNode {
@@ -536,6 +548,7 @@ impl WeakNode {
             relaying: self.relaying.clone(),
             peer_book: self.peer_book.clone(),
             tags: self.tags.clone(),
+            wot: self.wot.clone(),
         })
     }
 }
@@ -621,12 +634,28 @@ impl Node {
         let closed = lock(&resumable).closed.clone();
         let relay = config.relay.clone().map(|limits| (limits, config.relay_only_when_reachable));
         let peer_book: Shared<PeerBook> = Arc::new(Mutex::new(config.peers));
+        let wot: Shared<wot::Wot> = Arc::new(Mutex::new(wot::Wot::new(config.keypair.clone(), config.trust.clone())));
         let mut event_loop = EventLoop::new(swarm, command_rx, events, metering, relay, closed);
         (event_loop.peer_book, event_loop.mesh_peers) = (peer_book.clone(), config.mesh_peers);
+        event_loop.wot = wot.clone();
         event_loop.circuit_permits = permits;
         event_loop.update_relaying();
         rt::spawn(event_loop.run());
-        let node = Node { peer_id, commands, streams, ledger, meter, protocols: Arc::default(), resumable, relay_book: Arc::default(), relaying, peer_book, tags: Arc::default() };
+        let node = Node {
+            peer_id,
+            commands,
+            streams,
+            ledger,
+            meter,
+            protocols: Arc::default(),
+            resumable,
+            relay_book: Arc::default(),
+            relaying,
+            peer_book,
+            tags: Arc::default(),
+            wot,
+        };
+        rt::spawn(fetch_trust(node.downgrade()));
         #[cfg(feature = "nodetrust")]
         if let (Some(nodetrust), Some(cert)) = (config.nodetrust, cert) {
             trust::spawn(node.downgrade(), config.keypair.clone(), nodetrust, cert);
@@ -666,6 +695,7 @@ impl Node {
             relaying: self.relaying.clone(),
             peer_book: self.peer_book.clone(),
             tags: self.tags.clone(),
+            wot: self.wot.clone(),
         }
     }
 
@@ -855,6 +885,26 @@ impl Node {
         let (reply, rx) = oneshot::channel();
         self.command(Command::AskForRelays { reply }).await?;
         rx.await.map_err(|_| Error::Shutdown)
+    }
+
+    /// The web of trust as far as we see it: whom our user trusts, the edges the peers we trust
+    /// gave us, and how much each peer within 2 hops counts (plans/trust.md, layer 2).
+    pub fn trust(&self) -> TrustGraph {
+        lock(&self.wot).graph()
+    }
+
+    /// Trusts `peer` to judge relays with `weight` (1 to 100), or stops trusting it (`None` or
+    /// 0). This is the user's decision, not an app's. Fetches its edges soon after.
+    pub fn set_trust(&self, peer: PeerId, weight: Option<u8>) {
+        lock(&self.wot).set(peer, weight);
+        if weight.unwrap_or(0) > 0 {
+            let node = self.downgrade();
+            rt::spawn(async move {
+                if let Some(node) = node.upgrade() {
+                    fetch_trust_from(&node, peer).await;
+                }
+            });
+        }
     }
 
     /// Closes every connection to `peer`.
@@ -1255,6 +1305,10 @@ fn behaviour(
         ),
         pex: request_response::cbor::Behaviour::new([(mesh::PEX_PROTOCOL, ProtocolSupport::Full)], request_response::Config::default()),
         pex2: request_response::cbor::Behaviour::new([(mesh::PEX2_PROTOCOL, ProtocolSupport::Full)], request_response::Config::default()),
+        trust_exchange: request_response::cbor::Behaviour::new(
+            [(wot::EXCHANGE_PROTOCOL, ProtocolSupport::Full)],
+            request_response::Config::default(),
+        ),
         relay_exchange: request_response::cbor::Behaviour::new(
             [(announce::EXCHANGE_PROTOCOL, ProtocolSupport::Full)],
             request_response::Config::default(),
@@ -1459,6 +1513,8 @@ struct EventLoop {
     own_announcement: Option<Vec<u8>>,
     /// Peers we asked for relays, and when (see `Command::AskForRelays`).
     relays_asked: HashMap<PeerId, rt::Instant>,
+    /// The web of trust, shared with the node handles.
+    wot: Shared<wot::Wot>,
     /// Relays heard on the relay topic, by relay.
     announced: HashMap<PeerId, announce::Announcement>,
     /// Peer records heard on the peers topic or found in the DHT.
@@ -1517,6 +1573,7 @@ impl EventLoop {
             last_announced: None,
             own_announcement: None,
             relays_asked: HashMap::new(),
+            wot: Arc::default(),
             announced: HashMap::new(),
             peer_records: HashMap::new(),
             published: None,
@@ -1654,6 +1711,12 @@ impl EventLoop {
             Command::Close(id) => {
                 self.swarm.close_connection(id);
             }
+            Command::FetchTrust { peer } => {
+                let proof = lock(&self.wot).edge_to(&peer);
+                if let Some(proof) = proof {
+                    self.swarm.behaviour_mut().trust_exchange.send_request(&peer, serde_bytes::ByteBuf::from(proof));
+                }
+            }
             Command::AskForRelays { reply } => {
                 let now = rt::Instant::now();
                 self.relays_asked.retain(|_, at| now.duration_since(*at) < announce::EXCHANGE_AGAIN);
@@ -1772,6 +1835,11 @@ impl EventLoop {
                 self.connections.insert(connection_id, ConnectionInfo { peer: peer_id, addr: addr.clone(), kind, rtt_ms: None, purposes: Vec::new() });
                 self.update_route(peer_id, num_established.get());
                 if num_established.get() == 1 {
+                    // A peer we trust: ask for its trust edges now, not at the next round.
+                    let proof = lock(&self.wot).edge_to(&peer_id);
+                    if let Some(proof) = proof {
+                        self.swarm.behaviour_mut().trust_exchange.send_request(&peer_id, serde_bytes::ByteBuf::from(proof));
+                    }
                     self.emit(Event::Connected { peer: peer_id, relayed, addr });
                 }
             }
@@ -1916,6 +1984,7 @@ impl EventLoop {
             BehaviourEvent::Pex(event) => self.on_pex_event(event),
             BehaviourEvent::Pex2(event) => self.on_pex2_event(event),
             BehaviourEvent::RelayExchange(event) => self.on_relay_exchange_event(event),
+            BehaviourEvent::TrustExchange(event) => self.on_trust_exchange_event(event),
             BehaviourEvent::Gossipsub(gossipsub::Event::Message { propagation_source, message, .. }) => {
                 if message.topic == discovery::topic().hash() {
                     self.on_peer_record(&message.data);
@@ -2062,6 +2131,24 @@ impl EventLoop {
                 }
                 Err(e) => tracing::debug!(%peer, error = %e, "not dialling for the mesh"),
             }
+        }
+    }
+
+    fn on_trust_exchange_event(&mut self, event: request_response::Event<serde_bytes::ByteBuf, Vec<serde_bytes::ByteBuf>>) {
+        use request_response::{Event as RrEvent, Message};
+        match event {
+            RrEvent::Message { peer, message: Message::Request { request, channel, .. }, .. } => {
+                let answer = lock(&self.wot).answer(peer, &request).into_iter().map(serde_bytes::ByteBuf::from).collect();
+                let _ = self.swarm.behaviour_mut().trust_exchange.send_response(channel, answer);
+            }
+            RrEvent::Message { peer, message: Message::Response { response, .. }, .. } => {
+                tracing::debug!(%peer, edges = response.len(), "trust exchange");
+                let answer: Vec<Vec<u8>> = response.into_iter().map(serde_bytes::ByteBuf::into_vec).collect();
+                lock(&self.wot).learn(peer, &answer);
+            }
+            RrEvent::OutboundFailure { peer, error, .. } => tracing::debug!(%peer, %error, "trust exchange failed"),
+            RrEvent::InboundFailure { peer, error, .. } => tracing::debug!(%peer, %error, "trust exchange request failed"),
+            RrEvent::ResponseSent { .. } => {}
         }
     }
 
@@ -2479,6 +2566,30 @@ impl Node {
             return self.dial_with(peer, onion, policy).await;
         }
         Err(last.unwrap_or(Error::NotFound(peer)))
+    }
+}
+
+/// Asks every peer we trust for its trust edges, every [`wot::REFETCH`], connecting if need be.
+async fn fetch_trust(node: WeakNode) {
+    rt::sleep(Duration::from_secs(20)).await;
+    loop {
+        let Some(node) = node.upgrade() else { return };
+        let trusted = lock(&node.wot).trusted();
+        for peer in trusted {
+            fetch_trust_from(&node, peer).await;
+        }
+        drop(node);
+        rt::sleep(wot::REFETCH).await;
+    }
+}
+
+async fn fetch_trust_from(node: &Node, peer: PeerId) {
+    match rt::timeout(Duration::from_secs(20), node.connect(peer, None)).await {
+        Ok(Ok(())) => {
+            let _ = node.command(Command::FetchTrust { peer }).await;
+        }
+        Ok(Err(e)) => tracing::debug!(%peer, error = %e, "can't reach a peer we trust for its trust edges"),
+        Err(_) => tracing::debug!(%peer, "can't reach a peer we trust for its trust edges: timed out"),
     }
 }
 

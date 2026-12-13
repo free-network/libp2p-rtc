@@ -152,7 +152,8 @@ First consumer: **Spore** (its radio and data channels).
 | `src/lib.rs` | `Node`, `Config`, the swarm task and its event loop, relay limits |
 | `src/channel.rs` | message channels: framing, ACK window, resumption |
 | `src/discovery.rs`, `src/mesh.rs` | peer records (gossipsub, DHT, hints), peer exchange, the mesh |
-| `src/announce.rs`, `src/autorelay.rs` | relay announcements, the `RelayBook`, reservations |
+| `src/announce.rs`, `src/autorelay.rs` | relay announcements, the `RelayBook`, reservations, relay scores |
+| `src/wot.rs` | the web of trust: signed trust edges, weights, the trust exchange |
 | `src/metering.rs` | receipts, the credit ledger, proof-of-work |
 | `src/replicate.rs` | replicator streams: relay hub, publisher, subscriber, tickets |
 | `src/tor.rs` | the Tor transport on Arti; onion services |
@@ -199,6 +200,8 @@ The `Node` handle sends commands over a channel, so the API is plain async metho
 
 ## Wire protocols
 
+<style scoped>table { font-size: 15px; } th, td { padding: 3px 8px; }</style>
+
 Everything a node speaks besides libp2p's own:
 
 | protocol | kind | for |
@@ -207,6 +210,7 @@ Everything a node speaks besides libp2p's own:
 | `/libp2p-rtc/relays/1` | gossipsub topic | signed relay announcements |
 | `/libp2p-rtc/kad/1` | Kademlia | peer records by id (separate from IPFS's DHT) |
 | `/libp2p-rtc/pex/2` (`/1`) | request-response, CBOR | peer exchange: signed records of 16 peers from the other's book (`/1`: unsigned) |
+| `/libp2p-rtc/trust-exchange/1` | request-response, CBOR | trust edges, shown only to peers that prove they trust us |
 | `/libp2p-rtc/relay-exchange/1` | request-response, CBOR | signed relay announcements a peer has heard, on request |
 | `/libp2p-rtc/metering/1` | request-response | receipts, credit challenges and proofs |
 | `/libp2p-rtc/replicate/2` (`/1`) | stream | replicator streams (`/2`: headers) |
@@ -307,6 +311,16 @@ UPnP port mappings make a NATed node directly reachable: a DHT server, and a rel
 - **Relay scores:** good/bad events (refusals, cut streams, short-changed proof-of-work), 3-day half-life; bad relays demoted, very bad flagged; users can block.
 - No connection to a public address (LAN peers don't count) = offline: nobody is forgotten. Back after > 1 min, every backoff ends and the gap doesn't count.
 
+---
+
+<!-- _class: small -->
+
+## Relay trust (`plans/trust.md`)
+
+1. **Scores:** each node scores relays from what they did to it: reservations refused, replicate streams cut, proof-of-work short-changed (bad); accepted, credited (good). `(good+1)/(good+bad+2)`, 3-day half-life. Below 0.5 **demoted**, below 0.2 over an hour **flagged** (not used). The user can **block** (admin UI, `block_relay`, web `blockRelay`).
+2. **Web of trust:** the user, never an app, trusts peers to judge relays (`trust.json`, admin UI with a graph). Signed edges `{truster, trusted, weight}`; a peer counts `weight/100` directly, half the product on a second hop, nothing further.
+3. **Trust exchange** (`trust-exchange/1`): a node shows its edges only to a peer whose request carries that peer's own signed edge to it. Fetched on connect and every 10 min.
+4. **Next:** signed flags about bad relays, counted only from peers in the trust set.
 ---
 
 <!-- _class: divider -->
