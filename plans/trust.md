@@ -46,14 +46,19 @@ measures itself:
 - proof-of-work: hashes solved for the relay, and credit it actually granted;
 - replicator streams: frames lost (gaps) compared with frames delivered.
 
-From these, a **local score** per relay between 0 (bad) and 1 (good), recomputed as events come
-in, with old evidence decaying (a half-life of a few days), so a relay that improves recovers.
-New relays start neutral.
+From these, a **local score** per relay: (good + 1) / (good + bad + 2), so a new relay starts
+at 0.5 and a few failures can't sink it. Every event's weight halves after 3 days, so a relay
+that improves recovers. Bad events weigh by kind: proof-of-work not credited and replicator
+frames dropped (while the stream went on) count 3, a circuit or reservation failing while the
+relay was reachable counts 1, a refused reservation (could be load) counts 0.5.
 
-- Below a threshold the relay ranks after every other relay (it's still used when it's the only
-  one, like a failing relay today).
-- Far below, it's **flagged**: the node stops reserving on it and publishing through it until
-  the score recovers, bootstrap relays included.
+- **Demoted** below 0.5, with at least 10 events' weight of evidence: it ranks after every other
+  relay (it's still used when it's the only one, like a failing relay today).
+- **Flagged** below 0.2, with at least 20 events' weight spread over at least an hour (an outage
+  can't flag a relay): the node stops reserving on it and publishing through it until the score
+  recovers, bootstrap relays included, and publishes a flag (layer 3).
+- Start strict and calibrate against lag watching's relay health figures, which show what
+  normal failure rates look like.
 - The user can **block** a relay outright, or **unblock** one, by hand. A manual block never
   decays.
 
@@ -73,9 +78,10 @@ TrustEdge { truster: PeerId, trusted: PeerId, weight: 1..=100, issued: unix secs
 - **Signed envelope** like peer records (domain `libp2p-rtc-trust`, payload type
   `/libp2p-rtc/trust/1`), so anyone can check who said it.
 - **Sharing:** a node answers `/libp2p-rtc/trust-exchange/1` (request-response, CBOR) with its
-  own trust edges, so peers it's connected to can walk the graph. Edges aren't flooded: who
-  trusts whom is the user's business, shown only to peers that ask. (Open question: whether to
-  share at all, or only with peers we trust.)
+  own trust edges, but only to a peer that proves it trusts the node: the request carries the
+  asker's signed edge to the responder, which checks it. A user's graph is visible only to people
+  who chose to trust them, and the 2-hop walk still works (I can read the edges of everyone I
+  trust). Edges aren't flooded.
 - **Transitive weight:** a node trusts the peers its user trusts with their weight, and the
   peers *they* trust with the product of the two weights, scaled down (say by half). Nothing
   beyond 2 hops counts.
@@ -96,8 +102,13 @@ Flag { flagger: PeerId, relay: PeerId, kind: refuses | drops | throttles | pow |
   alongside the relay exchange. Nodes forward flags whatever their trust, so they reach the
   people who'll count them; each node decides what to count.
 - **Counting:** a node counts a flag only if the flagger is in its trust set (layer 2), with
-  that peer's transitive weight. The **shared score** of a relay is the weighted share of its
-  trusted flaggers. A relay's standing is the lower of the local and shared scores.
+  that peer's transitive weight (a direct edge at full weight is 1.0, a second hop at most 0.5).
+  - Any trusted flag **demotes** the relay.
+  - Flags adding up to at least 1.0 make the node **avoid** it: one fully trusted friend, or two
+    peers further out.
+  - The node's own experience wins: with a good local score backed by plenty of evidence
+    (above 0.8 with at least 20 events' weight), shared flags only demote, never avoid. A relay
+    can be bad on someone else's route and fine on ours.
 - **Limits:** one flag per flagger and relay (the newest wins); flags expire (a week by
   default); a node keeps flags only for relays in its `RelayBook`, to bound memory.
 - **Unflagging:** when a flagger's local score for the relay recovers, it publishes a newer flag
@@ -111,8 +122,8 @@ envelopes attached. Those flags count for everyone, trusted or not.
 
 - `src/autorelay.rs`: the local record and score next to `KnownRelay`; `rank` uses the combined
   standing; flagged relays are skipped like failing ones.
-- `src/trust.rs` (the name is taken by nodetrust today; this would be `src/wot.rs`): trust edges,
-  the transitive weights, flag storage and counting.
+- `src/wot.rs`: trust edges, the transitive weights, flag storage and counting (`src/trust.rs`
+  is nodetrust).
 - `src/lib.rs`: the trust-exchange behaviour, the flags topic, the measurement hooks (circuits
   through relays, metering grants, replicator gaps).
 - rtc-node: `trust.json`, the admin UI page (trusted peers, relays with scores, flags and
@@ -127,14 +138,18 @@ envelopes attached. Those flags count for everyone, trusted or not.
 2. **Trust edges** in rtc-node's admin UI and config, the trust exchange, transitive weights.
 3. **Shared flags** on the topic, counted by trust; the provable contradiction flag.
 
-## Open questions
+## Browsers
 
-- Should trust edges be shared with any peer that asks, or only with peers the user trusts
-  (more private, but a trusted peer's own trust then can't be walked by others)?
-- Thresholds and decay: what local score flags a relay, and how fast evidence fades. Lag
-  watching's relay health figures could calibrate them.
-- A relay that is bad for one node may be fine for others (a broken route between them). Flags
-  record what the flagger measured; should counting require flags from several trusted peers
-  before a relay is avoided, rather than demoted?
-- Browsers: the wasm node has no admin UI and no persistent user beyond localStorage. Does it
-  get layer 1 only, or trust edges set through the page's own UI?
+Layer 1 only, at first: relay scores kept in localStorage like the peer book, and an SDK call to
+block a relay for pages that show the user a button. No trust edges: in a browser the page is
+both the app and the user's only control, so letting it set trust would break "the user, never
+an app". Later, shared flags could reach browsers through a trust list the user pastes in.
+
+## Decided
+
+- Trust edges are shown only to peers that prove they trust us (the request carries their edge).
+- Scores: (good + 1) / (good + bad + 2), 3-day half-life, demote below 0.5 and flag below 0.2
+  with enough evidence, bad events weighed by kind.
+- Shared flags demote on one trusted flagger and make a node avoid a relay at a total weight of
+  1.0, unless its own experience with the relay is clearly good.
+- Browsers: layer 1 only.
