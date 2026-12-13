@@ -414,4 +414,25 @@ mod tests {
         assert!(ours.own_flag(relay, None, 0.6, 30.0, vec![]).is_some(), "cleared");
         assert!(ours.own_flag(relay, None, 0.6, 30.0, vec![]).is_none());
     }
+
+    #[test]
+    fn a_contradiction_needs_two_announcements_with_one_timestamp_and_different_limits() {
+        let (relay_key, flagger) = (Keypair::generate_ed25519(), Keypair::generate_ed25519());
+        let relay = relay_key.public().to_peer_id();
+        let addrs = vec!["/ip4/203.0.113.7/tcp/4001".parse().unwrap()];
+        let (small, big) = (crate::RelayLimits { max_circuits: 1, ..Default::default() }, crate::RelayLimits::default());
+        // Signed within the same second, most likely; try until they are.
+        let (a, b) = loop {
+            let a = crate::announce::encode(&relay_key, addrs.clone(), &small).unwrap();
+            let b = crate::announce::encode(&relay_key, addrs.clone(), &big).unwrap();
+            let seq = |x: &[u8]| crate::announce::decode_any_age(x).unwrap().1.seq;
+            if seq(&a) == seq(&b) {
+                break (a, b);
+            }
+        };
+        let same = crate::announce::encode(&relay_key, addrs.clone(), &small).unwrap();
+        assert!(verify_flag(&sign_flag(&flagger, relay, FlagKind::Contradiction, 0.0, 0.0, vec![a.clone(), b.clone()])).is_ok());
+        assert!(verify_flag(&sign_flag(&flagger, relay, FlagKind::Contradiction, 0.0, 0.0, vec![a.clone(), same])).is_err(), "same limits");
+        assert!(verify_flag(&sign_flag(&flagger, PeerId::random(), FlagKind::Contradiction, 0.0, 0.0, vec![a, b])).is_err(), "another relay's");
+    }
 }
