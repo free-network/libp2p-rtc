@@ -233,6 +233,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_secs(1);
 /// How long a finished channel waits for the peer to close its side too.
 const LINGER: Duration = Duration::from_secs(5);
+/// How long a channel waits for the peer to take its GOAWAY before the node shuts down.
+const GOODBYE: Duration = Duration::from_secs(1);
 
 /// Where a channel is: carrying messages, waiting to be resumed, or finished.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,12 +387,12 @@ impl Default for Resumable {
 
 impl Node {
     /// Ends every channel, telling its peer we're shutting down or `restarting` (see
-    /// [`CloseReason::PeerShutdown`]); new ones end at once. Waits up to a second for the channels
-    /// to end. [`Node::shutdown`] does this itself; call it first to say you're restarting, or
+    /// [`CloseReason::PeerShutdown`]); new ones end at once. Waits up to two seconds for the peers
+    /// to take it. [`Node::shutdown`] does this itself; call it first to say you're restarting, or
     /// before tearing down what holds the channels.
     pub async fn say_goodbye(&self, restarting: bool) {
         lock(&self.resumable).going_away.send_replace(Some(restarting));
-        let deadline = crate::rt::Instant::now() + Duration::from_secs(1);
+        let deadline = crate::rt::Instant::now() + GOODBYE * 2;
         while !lock(&self.resumable).channels.is_empty() && crate::rt::Instant::now() < deadline {
             crate::rt::sleep(Duration::from_millis(20)).await;
         }
@@ -994,6 +996,9 @@ impl Driver {
                 () = latest.notify.notified() => self.pull_latest(&mut link).await,
                 Ok(restarting) = async { going_away.wait_for(Option::is_some).await.map(|r| r.unwrap_or_default()) } => {
                     let _ = write_frame(&mut link.write, &Frame::GoAway { restarting }, self.peer, &self.node.meter).await;
+                    // Until the peer has it and drops its end: closing the connection right away could lose it.
+                    let _ = link.write.close().await;
+                    let _ = crate::rt::timeout(GOODBYE, async { while link.frames.recv().await.is_some() {} }).await;
                     return Pumped::Ended(CloseReason::Closed);
                 }
                 peer = closed.recv() => match peer {
@@ -1112,7 +1117,9 @@ impl Driver {
     /// has caught up.
     async fn ack(&mut self, link: &mut Link) -> std::io::Result<()> {
         let (consumed, bytes) = (self.consumed.count.load(Ordering::Relaxed), self.consumed.bytes.load(Ordering::Relaxed));
-        let half = consumed - self.acked_to_peer >= WINDOW as u64 / 2 || bytes - self.bytes_acked_to_peer >= WINDOW_BYTES as u64 / 2;
+        // After a resume, `acked_to_peer` is what we had received, which the app may not have read yet.
+        let half = consumed.saturating_sub(self.acked_to_peer) >= WINDOW as u64 / 2
+            || bytes.saturating_sub(self.bytes_acked_to_peer) >= WINDOW_BYTES as u64 / 2;
         if consumed > self.acked_to_peer && (half || consumed == self.received) {
             write_frame(&mut link.write, &Frame::Ack(consumed), self.peer, &self.node.meter).await?;
             (self.acked_to_peer, self.bytes_acked_to_peer) = (consumed, bytes);
