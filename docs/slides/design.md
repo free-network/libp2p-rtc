@@ -305,15 +305,23 @@ UPnP port mappings make a NATed node directly reachable: a DHT server, and a rel
 
 ## Relay discovery
 
-- Relays with a confirmed public address publish a **signed announcement** on `/libp2p-rtc/relays/1` every 60 s and on load changes: addresses, `RelayLimits`, credit terms, `replicate` limits, **load** (none/moderate/severe at 80/90%), optional signed **family**.
+- Relays with a confirmed public address publish a **signed announcement** on `/libp2p-rtc/relays/1` every 60 s and on load changes: addresses, `RelayLimits`, credit terms, `replicate` limits, **load**, optional signed **family**.
 - Signed timestamp, **5 min expiry**: a replayed announcement can't keep a dead relay listed.
-- With `auto_relay`, the node keeps a **RelayBook** (seeded with `BOOTSTRAP_RELAYS`, persisted as `relays.json`), stays connected to 3 relays and, while it has no public address, **reserves on 2**:
-  not failing → least loaded → most credit left → lowest RTT, **apart**: not two in one /16, /32 or family where others will do.
+- With `auto_relay`, the node keeps a **RelayBook** (seeded with `BOOTSTRAP_RELAYS`, persisted as `relays.json`), stays connected to 3 relays and, while it has no public address, **reserves on 2**.
 - Failed relays back off 30 s → 1 h (5 min while short of reservations), are forgotten after a day of failing (bootstrap relays never).
 - Short of reservations and of relays to try: **ask connected peers** for the announcements they've heard (`relay-exchange/1`).
-- The last 50 **relay choices** (candidates, rank keys, picks, how long reservations held) are in `/admin`, to judge the ranking before changing it.
-- **Relay scores:** good/bad events (refusals, cut streams, short-changed proof-of-work, **tests**: a helper dials us through the relay every ~10 min; publishers' canaries listen through each relay), 3-day half-life; bad relays demoted, very bad flagged; users can block.
 - No connection to a public address (LAN peers don't count) = offline: nobody is forgotten. Back after > 1 min, every backoff ends and the gap doesn't count.
+
+---
+
+## Choosing relays (`plans/relay-selection.md`)
+
+- **Rank:** not failing → least loaded → most credit left → lowest RTT.
+- **Apart** (after I2P): not two reservations, or two relays of a stream, in one IPv4 /16, IPv6 /32, DNS name or operator **family** where others will do. The books take at most 4 relays / 2 peers per group.
+- **Load** (after I2P's congestion caps): `moderate` past 80% of a limit, `severe` past 90%: no new reservations, and refusing then doesn't count against it.
+- **Scores:** good/bad events (refusals, cut streams, short-changed proof-of-work), 3-day half-life; bad relays demoted, very bad flagged; users can block.
+- **Tests:** every ~10 min a directly connected helper dials us through each relay we hold and sends a nonce (`relay-test/1`); two helpers must agree on a failure. Publishers' **canaries** listen through each of their relays.
+- The last 50 **choices** (candidates, rank keys, picks, how long reservations held) are in `/admin`, to judge the ranking before changing it.
 
 ---
 
