@@ -42,8 +42,11 @@ pub const MAX_FRAME: usize = 64 * 1024;
 const OVERHEAD: usize = 12 + 16;
 /// Largest frame an app may send.
 pub const MAX_PAYLOAD: usize = MAX_FRAME - OVERHEAD;
-/// Credit bought when a relay says `PAY`: what a browser may buy at once.
+/// Credit bought when a relay says `PAY`, at least (natively, what it says we owe if that's more);
+/// what a browser may buy at once.
 const PAY_BYTES: u64 = 64 * 1024 * 1024;
+/// How often a relay asks again while a peer's credit stays short.
+const PAY_AGAIN: Duration = Duration::from_secs(10);
 /// The first message has to arrive this soon, and relays to answer it.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A subscriber that reaches none of the ticket's relays for this long gives up.
@@ -396,11 +399,23 @@ impl Relay {
     }
 }
 
-/// Whether to send `PAY`: once each time credit runs low, so the peer pays before frames drop.
-fn ask_to_pay(credit: Credit, asked: &mut bool) -> bool {
-    let ask = credit != Credit::Ok && !*asked;
-    *asked = credit != Credit::Ok;
-    ask
+impl Relay {
+    /// `PAY`'s payload if it's time to ask `peer` to pay: when credit runs low, so it pays before
+    /// frames drop, and again every [`PAY_AGAIN`] while it stays short (a payment may not have
+    /// covered it, or failed). The payload is what it owes beyond what it gave, `u64` BE: paying
+    /// that refills its allowance.
+    fn ask_to_pay(&self, peer: PeerId, credit: Credit, asked: &mut Option<rt::Instant>) -> Option<Vec<u8>> {
+        if credit == Credit::Ok {
+            *asked = None;
+            return None;
+        }
+        if asked.is_some_and(|at| at.elapsed() < PAY_AGAIN) {
+            return None;
+        }
+        *asked = Some(rt::Instant::now());
+        let owed = u64::try_from(-lock(&self.ledger).balance(&peer)).unwrap_or(0);
+        Some(owed.to_be_bytes().to_vec())
+    }
 }
 
 /// Serves `/libp2p-rtc/replicate/1` and `/2` as a relay: while we relay, with `limits`, charging `ledger`.
@@ -548,7 +563,7 @@ async fn mirror(relay: &Relay, publisher: PeerId, id: Id, upstream: Vec<Multiadd
         let _ = closed_tx.send(());
     });
     let paying = Arc::new(AtomicBool::new(false));
-    let mut asked = false;
+    let mut asked = None;
     loop {
         let msg = tokio::select! {
             msg = read_msg(&mut ur) => msg,
@@ -561,8 +576,8 @@ async fn mirror(relay: &Relay, publisher: PeerId, id: Id, upstream: Vec<Multiadd
         match kind {
             DATA | HEADER => {
                 let credit = relay.charge(publisher, frame.len() + 5);
-                if ask_to_pay(credit, &mut asked) {
-                    let _ = out.send((PAY, Vec::new()));
+                if let Some(owed) = relay.ask_to_pay(publisher, credit, &mut asked) {
+                    let _ = out.send((PAY, owed));
                 }
                 if credit == Credit::Out {
                     continue;
@@ -585,10 +600,7 @@ async fn mirror(relay: &Relay, publisher: PeerId, id: Id, upstream: Vec<Multiadd
                     break; // the publisher took the stream over here, or it ended
                 }
             }
-            PAY => {
-                let (node, paying) = (relay.node.clone(), paying.clone());
-                rt::spawn(async move { pay(&node, source, &paying).await });
-            }
+            PAY => pay(&relay.node, source, &paying, &frame),
             END => break,
             _ => {}
         }
@@ -670,13 +682,13 @@ async fn take_frames(
     mut r: ReadHalf<RawStream>,
 ) -> std::io::Result<()> {
     let current = |hub: &Hub| hub.rooms.get(&id).is_some_and(|room| room.generation == generation);
-    let mut asked = false;
+    let mut asked = None;
     loop {
         match read_msg(&mut r).await {
             Ok(Some((DATA, frame))) => {
                 let credit = relay.charge(peer, frame.len() + 5);
-                if ask_to_pay(credit, &mut asked) {
-                    let _ = out.send((PAY, Vec::new()));
+                if let Some(owed) = relay.ask_to_pay(peer, credit, &mut asked) {
+                    let _ = out.send((PAY, owed));
                 }
                 if credit == Credit::Out {
                     continue;
@@ -760,11 +772,11 @@ async fn forward(
     w: &mut WriteHalf<RawStream>,
 ) -> std::io::Result<()> {
     write_msg(w, OK, &[]).await?;
-    let mut asked = false;
+    let mut asked = None;
     if let Some(header) = header {
         let credit = relay.charge(peer, header.len() + 5);
-        if ask_to_pay(credit, &mut asked) {
-            write_msg(w, PAY, &[]).await?;
+        if let Some(owed) = relay.ask_to_pay(peer, credit, &mut asked) {
+            write_msg(w, PAY, &owed).await?;
         }
         if credit != Credit::Out {
             write_msg(w, HEADER, &header).await?;
@@ -781,8 +793,8 @@ async fn forward(
         let mut batch = Vec::new();
         for (kind, frame) in frames {
             let credit = relay.charge(peer, frame.len() + 5);
-            if ask_to_pay(credit, &mut asked) {
-                push_msg(&mut batch, PAY, &[]);
+            if let Some(owed) = relay.ask_to_pay(peer, credit, &mut asked) {
+                push_msg(&mut batch, PAY, &owed);
             }
             if credit != Credit::Out {
                 push_msg(&mut batch, kind, &frame);
@@ -998,11 +1010,11 @@ impl Node {
             .map_err(|_| Error::Replicate(format!("{relay} didn't answer")))??;
         let (node, events) = (self.downgrade(), events.clone());
         let reader = rt::spawn(async move {
-            let paying = AtomicBool::new(false);
+            let paying = Arc::new(AtomicBool::new(false));
             while let Ok(Some((kind, payload))) = read_msg(&mut r).await {
                 let peer = || PeerId::from_bytes(&payload).ok();
                 match kind {
-                    PAY => pay(&node, relay, &paying).await,
+                    PAY => pay(&node, relay, &paying, &payload),
                     JOINED => {
                         if let Some(peer) = peer() {
                             let _ = events.send(LinkEvent::Joined { relay, peer });
@@ -1070,18 +1082,26 @@ async fn add_mirrors(node: &Node, id: Id, links: &mut Vec<Link>, candidates: Vec
     }
 }
 
-/// Buys credit from `relay` after it said `PAY`, once at a time.
-async fn pay(node: &WeakNode, relay: PeerId, paying: &AtomicBool) {
+/// Buys credit from `relay` after it said `PAY` (`payload`: what we owe, from relays that say), in
+/// the background so frames keep being read, and once at a time. A relay asks again while we're
+/// still short.
+fn pay(node: &WeakNode, relay: PeerId, paying: &Arc<AtomicBool>, payload: &[u8]) {
     if paying.swap(true, Ordering::Relaxed) {
         return;
     }
-    if let Some(node) = node.upgrade() {
-        match node.buy_credit(relay, PAY_BYTES).await {
-            Ok(bytes) => tracing::debug!(%relay, bytes, "paid for replication"),
-            Err(e) => tracing::warn!(%relay, error = %e, "paying for replication failed"),
+    let owed = <[u8; 8]>::try_from(payload).map_or(0, u64::from_be_bytes);
+    // Browsers hash on the page (in slices, or a worker): a big debt is paid over several asks.
+    let bytes = if cfg!(target_arch = "wasm32") { PAY_BYTES } else { owed.max(PAY_BYTES) };
+    let (node, paying) = (node.clone(), paying.clone());
+    rt::spawn(async move {
+        if let Some(node) = node.upgrade() {
+            match node.buy_credit(relay, bytes).await {
+                Ok(bytes) => tracing::debug!(%relay, bytes, "paid for replication"),
+                Err(e) => tracing::warn!(%relay, error = %e, "paying for replication failed"),
+            }
         }
-    }
-    paying.store(false, Ordering::Relaxed);
+        paying.store(false, Ordering::Relaxed);
+    });
 }
 
 struct PublishTask {
@@ -1319,7 +1339,7 @@ impl SubscribeTask {
     /// Delivers frames until the stream ends or breaks; `None` if the app stopped listening or
     /// the key is wrong.
     async fn read(&mut self, relay: PeerId, r: &mut ReadHalf<RawStream>) -> Option<Outcome> {
-        let paying = AtomicBool::new(false);
+        let paying = Arc::new(AtomicBool::new(false));
         loop {
             let (kind, payload) = match read_msg(r).await {
                 Ok(Some(msg)) => msg,
@@ -1346,7 +1366,7 @@ impl SubscribeTask {
                         return None;
                     }
                 },
-                PAY => pay(&self.node, relay, &paying).await,
+                PAY => pay(&self.node, relay, &paying, &payload),
                 END => return Some(Outcome::Ended),
                 _ => return Some(Outcome::Broken),
             }

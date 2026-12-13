@@ -377,3 +377,96 @@ async fn a_mirror_relay_copies_the_stream_from_the_one_we_upload_to() {
     publication.close();
     assert_eq!(next(&mut sub).await, None, "the end reaches the mirror's subscribers");
 }
+
+/// Spore's first tune-in: a fresh listener node with auto-relay on the stream's relay subscribes at
+/// once, and opens a channel to the broadcaster (reachable through the relay) to say it listens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_listener_keeps_hearing_the_stream() {
+    let (relay, relay_addr) = relay(generous()).await;
+    relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
+    let publisher = node().await;
+    let mut presence = publisher.accept("/test/presence/1").unwrap();
+    tokio::spawn(async move { while let Some(_ch) = presence.next().await {} });
+    let circuit = timeout(T, publisher.reserve(relay_addr.clone())).await.unwrap().unwrap();
+    let mut publication = publish(&publisher, &relay_addr).await;
+    let ticket = publication.ticket();
+    let sending = tokio::spawn(async move {
+        for i in 0u32.. {
+            if publication.send(&i.to_be_bytes()).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    let mut listener_config = config();
+    listener_config.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+    listener_config.auto_relay = Some(libp2p_rtc::AutoRelay { bootstrap: vec![relay_addr.clone()], ..Default::default() });
+    let (listener, _events) = Node::start(listener_config).await.unwrap();
+    let mut sub = subscribe(&listener, &ticket).await;
+    let hint_addrs = vec![circuit];
+    let presence = async {
+        listener.dial(publisher.peer_id(), hint_addrs).await.unwrap();
+        listener.open_channel(publisher.peer_id(), "/test/presence/1").await.unwrap()
+    };
+    let _presence = timeout(T, presence).await.unwrap();
+    // 5 s of 20 ms frames: they keep coming.
+    let started = tokio::time::Instant::now();
+    let mut frames = 0;
+    while started.elapsed() < Duration::from_secs(5) {
+        match timeout(Duration::from_secs(2), sub.next()).await {
+            Ok(Some(Ok(Frame::Data(_)))) => frames += 1,
+            Ok(Some(Ok(_))) => {}
+            Ok(other) => panic!("subscription ended after {frames} frames: {other:?}"),
+            Err(_) => panic!("silence after {frames} frames"),
+        }
+    }
+    assert!(frames > 150, "{frames} frames in 5 s");
+    sending.abort();
+}
+
+/// A listener that owes the relay more than one payment covers (Spore listeners keep their
+/// identity, and pay for what they receive) still gets the stream once it has paid.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_in_debt_pays_it_off_and_keeps_listening() {
+    let listener_config = config();
+    let listener_id = listener_config.keypair.public().to_peer_id();
+    let terms = Terms { free_allowance: 256 * 1024, pow_bytes_per_hash: 64 * 1024, ..Terms::default() };
+    let mut relay_config = config();
+    relay_config.relay = Some(RelayLimits { terms, ..RelayLimits::default() });
+    relay_config.relay_only_when_reachable = false;
+    // 200 MiB taken before: more than the 64 MiB a payment used to buy.
+    relay_config.ledger.accounts.entry(listener_id).or_default().replicated = 200 * 1024 * 1024;
+    let (relay, _events) = Node::start(relay_config).await.unwrap();
+    let relay_addr = relay.listen_addrs().await.unwrap().remove(0);
+    let publisher = node().await;
+    let mut publication = publish(&publisher, &relay_addr).await;
+    let ticket = publication.ticket();
+    let sending = tokio::spawn(async move {
+        for i in 0u32.. {
+            if publication.send(&i.to_be_bytes()).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let (listener, _events) = Node::start(listener_config).await.unwrap();
+    let mut sub = subscribe(&listener, &ticket).await;
+    // Frames start once it has paid, and then keep coming.
+    let first = timeout(T, async {
+        loop {
+            if let Some(Ok(Frame::Data(_))) = sub.next().await {
+                return;
+            }
+        }
+    });
+    first.await.expect("never heard the stream");
+    for _ in 0..100 {
+        match timeout(Duration::from_secs(2), sub.next()).await {
+            Ok(Some(Ok(_))) => {}
+            other => panic!("the stream stopped: {other:?}"),
+        }
+    }
+    sending.abort();
+    drop(relay);
+}

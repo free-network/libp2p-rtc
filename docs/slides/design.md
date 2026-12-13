@@ -401,7 +401,7 @@ flowchart LR
 | 4 | `ERROR` | relay | `taken`, `full`, `unknown`, `off` |
 | 5 | `DATA` | publisher, relay | `u64 seq ‖ u32 epoch` + ciphertext |
 | 6 | `END` | relay | the publisher closed its stream |
-| 7 | `PAY` | relay | credit running low: buy some |
+| 7 | `PAY` | relay | credit low (`u64`: owed); again every 10 s |
 | 8, 9 | `JOINED`, `LEFT` | relay | to the publisher: who subscribed, left |
 | 10 | `HEADER` | publisher, relay | `/2`: kept, sent to new subscribers first |
 | 11 | `MIRROR` | publisher | `/2`: copy stream `id` from another relay |

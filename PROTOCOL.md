@@ -321,7 +321,9 @@ for it.
   subscription is a protocol error.
 - **Cost:** the relay charges the publisher for what it uploads and each subscriber for what it
   receives, from the same credit as relayed circuits. It asks for proof-of-work once credit runs
-  low, before frames are dropped; the node pays by itself.
+  low, before frames are dropped, and again every 10 s while it stays short. The node pays by
+  itself, in the background so frames keep coming: what the relay says it owes, at least 64 MiB
+  (browsers 64 MiB at a time).
 
 **Wire** (`/libp2p-rtc/replicate/1` and `/2`), for other implementations: messages of `u8 kind`, `u32
 len` (big-endian) and `len` bytes, at most 64 KiB. Kinds:
@@ -334,7 +336,7 @@ len` (big-endian) and `len` bytes, at most 64 KiB. Kinds:
 | 4 | `ERROR` | relay | `taken`, `full`, `unknown` or `off`, then the stream closes |
 | 5 | `DATA` | publisher, relay | one frame, forwarded unchanged |
 | 6 | `END` | relay | the publisher closed its stream |
-| 7 | `PAY` | relay | credit is running out: buy some (`/libp2p-rtc/metering/1`) |
+| 7 | `PAY` | relay | credit is running out: buy some (`/libp2p-rtc/metering/1`). `u64` BE: what the peer owes beyond what it gave (empty from older relays). Sent again every 10 s while credit stays short |
 | 8 | `JOINED` | relay | to the publisher: a subscriber's PeerId (bytes). Also, for each current subscriber, after a `CREATE` that takes the stream over again |
 | 9 | `LEFT` | relay | to the publisher: that subscription ended |
 | 10 | `HEADER` | publisher, relay | (`/2` only) a sealed header: the relay keeps the latest, sends it to each new subscriber right after `OK`, and to current ones when it changes |
