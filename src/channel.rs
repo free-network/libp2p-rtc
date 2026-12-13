@@ -201,7 +201,7 @@ impl AsyncRead for RawStream {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
         let poll = Pin::new(&mut self.stream).poll_read(cx, buf);
         if let Poll::Ready(Ok(n)) = poll {
-            lock(&self.meter).record_received(self.peer, n);
+            lock(&self.meter).record_received(self.peer, self.connection, n);
         }
         poll
     }
@@ -211,7 +211,7 @@ impl AsyncWrite for RawStream {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         let poll = Pin::new(&mut self.stream).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = poll {
-            lock(&self.meter).record(self.peer, n);
+            lock(&self.meter).record(self.peer, self.connection, n);
         }
         poll
     }
@@ -327,7 +327,7 @@ async fn write_frame(write: &mut (impl AsyncWrite + Unpin), frame: &Frame, peer:
     let bytes = frame.encode();
     write.write_all(&bytes).await?;
     write.flush().await?;
-    lock(meter).record(peer, bytes.len());
+    lock(meter).record(peer, None, bytes.len());
     Ok(())
 }
 
@@ -345,7 +345,7 @@ async fn read_frame(read: &mut (impl AsyncRead + Unpin), peer: PeerId, meter: &S
     }
     let mut body = vec![0u8; len];
     read.read_exact(&mut body).await?;
-    lock(meter).record_received(peer, 5 + len);
+    lock(meter).record_received(peer, None, 5 + len);
     Frame::decode(header[0], body).map(Some)
 }
 

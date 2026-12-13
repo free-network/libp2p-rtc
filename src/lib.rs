@@ -399,18 +399,42 @@ struct Meter {
     sent: HashMap<PeerId, u64>,
     receipted: HashMap<PeerId, u64>,
     traffic: HashMap<PeerId, Traffic>,
+    /// Bytes each relay's circuits carried for us, both ways (`sent` counts ours only, for receipts).
+    carried: HashMap<PeerId, u64>,
+    /// Our relayed connections and their relays, to count a stream's bytes for the relay that
+    /// carries its connection, even when the peer is also reachable directly.
+    relayed: HashMap<ConnectionId, PeerId>,
 }
 
 impl Meter {
-    fn record(&mut self, peer: PeerId, bytes: usize) {
+    /// `bytes` sent to `peer`, on `connection` if known.
+    fn record(&mut self, peer: PeerId, connection: Option<ConnectionId>, bytes: usize) {
         self.traffic.entry(peer).or_default().sent += bytes as u64;
         if let Some(relay) = self.route.get(&peer) {
             *self.sent.entry(*relay).or_default() += bytes as u64;
         }
+        self.count_carried(peer, connection, bytes);
     }
 
-    fn record_received(&mut self, peer: PeerId, bytes: usize) {
+    fn record_received(&mut self, peer: PeerId, connection: Option<ConnectionId>, bytes: usize) {
         self.traffic.entry(peer).or_default().received += bytes as u64;
+        self.count_carried(peer, connection, bytes);
+    }
+
+    /// Counts `bytes` for the relay of `connection`, or without one known, the relay `peer` is
+    /// reachable through only.
+    fn count_carried(&mut self, peer: PeerId, connection: Option<ConnectionId>, bytes: usize) {
+        let via = connection.and_then(|c| self.relayed.get(&c)).or_else(|| self.route.get(&peer)).copied();
+        if let Some(relay) = via {
+            *self.carried.entry(relay).or_default() += bytes as u64;
+        }
+    }
+
+    /// Every byte `relay` has carried for us since we started: through its circuits, and on
+    /// streams with it (replicator uploads and subscriptions), both ways.
+    pub(crate) fn through(&self, relay: &PeerId) -> u64 {
+        let own = self.traffic.get(relay).map_or(0, |t| t.sent + t.received);
+        self.carried.get(relay).copied().unwrap_or(0) + own
     }
 }
 
@@ -1902,6 +1926,7 @@ impl EventLoop {
                 let kind = match via {
                     Some((relay, _)) => {
                         self.relayed.entry(peer_id).or_default().push((connection_id, relay));
+                        lock(&self.metering.meter).relayed.insert(connection_id, relay);
                         ConnectionKind::Relayed { relay }
                     }
                     None if is_onion(&addr) => ConnectionKind::Tor,
@@ -1921,6 +1946,7 @@ impl EventLoop {
             SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
                 let _ = self.closed.send(peer_id); // Err: no channels listening
                 self.connections.remove(&connection_id);
+                lock(&self.metering.meter).relayed.remove(&connection_id);
                 if let Some(ids) = self.relayed.get_mut(&peer_id) {
                     ids.retain(|(id, _)| *id != connection_id);
                 }

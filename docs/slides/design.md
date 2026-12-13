@@ -321,7 +321,7 @@ UPnP port mappings make a NATed node directly reachable: a DHT server, and a rel
 - **Load** (after I2P's congestion caps): `moderate` past 80% of a limit, `severe` past 90%: no new reservations, and refusing then doesn't count against it.
 - **Scores:** good/bad events (refusals, cut streams, short-changed proof-of-work), 3-day half-life; bad relays demoted, very bad flagged; users can block.
 - **Tests:** every ~10 min a directly connected helper dials us through each relay we hold and sends a nonce (`relay-test/1`); two helpers must agree on a failure. Publishers' **canaries** listen through each of their relays.
-- The last 50 **choices** (candidates, rank keys, picks, how long reservations held) are in `/admin`, to judge the ranking before changing it.
+- The last 50 **choices** (candidates, rank keys, picks, how long they held, bytes/s carried) are in `/admin`, to judge the ranking before changing it.
 
 ---
 

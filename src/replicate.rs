@@ -471,12 +471,16 @@ async fn reap(hub: Weak<Mutex<Hub>>, fill: Arc<std::sync::atomic::AtomicU8>) {
 /// Records where a stream went, among `candidates` (plans/relay-selection.md, §6).
 fn record_choice(node: &Node, candidates: &[(PeerId, Vec<Multiaddr>)], picks: Vec<(PeerId, bool)>) {
     use crate::autorelay::{Decision, Pick};
+    let picks: Vec<Pick> = {
+        let meter = lock(&node.meter);
+        picks.into_iter().map(|(relay, ok)| Pick::new(relay, Some(ok), meter.through(&relay))).collect()
+    };
     let mut book = lock(&node.relay_book);
     let decision = Decision {
         at: rt::SystemTime::now().duration_since(rt::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
         kind: "stream",
         candidates: candidates.iter().take(8).map(|(r, _)| book.ranked(*r, None, None)).collect(),
-        picks: picks.into_iter().map(|(relay, ok)| Pick { relay, ok: Some(ok), held_secs: None }).collect(),
+        picks,
     };
     book.decided(decision);
 }

@@ -132,8 +132,23 @@ pub struct Pick {
     pub relay: PeerId,
     /// Whether it worked; `None` while in flight.
     pub ok: Option<bool>,
-    /// For a reservation that worked: how long it held, once it ended.
+    /// For one that worked, once it ended: how long the reservation held, or for a stream, how
+    /// long we stayed connected to the relay.
     pub held_secs: Option<u64>,
+    /// For one that worked: the bytes the relay carried for us since it was picked (circuits
+    /// and streams with it, both ways), and their average rate, kept up to date until it ends.
+    pub bytes: Option<u64>,
+    pub bytes_per_sec: Option<u64>,
+    /// What the relay had carried for us when it was picked.
+    #[serde(skip)]
+    pub(crate) baseline: u64,
+}
+
+impl Pick {
+    /// `relay`, picked when it had carried `baseline` bytes for us (see `Meter::through`).
+    pub(crate) fn new(relay: PeerId, ok: Option<bool>, baseline: u64) -> Pick {
+        Pick { relay, ok, held_secs: None, bytes: None, bytes_per_sec: None, baseline }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -374,11 +389,19 @@ impl RelayBook {
         }
     }
 
-    /// Notes how long reservations that worked held, once they're gone from `reserved`.
-    fn ended(&mut self, reserved: &HashSet<PeerId>, now: u64) {
-        for d in self.decisions.iter_mut().filter(|d| d.kind == "reserve") {
-            for p in d.picks.iter_mut().filter(|p| p.ok == Some(true) && p.held_secs.is_none() && !reserved.contains(&p.relay)) {
-                p.held_secs = Some(now.saturating_sub(d.at));
+    /// Brings picks that worked and haven't ended up to date: the bytes each relay carried since
+    /// (`through`, as `Meter::through` counts them) and their rate; a reservation gone from
+    /// `reserved`, or a stream's relay gone from `connected`, ends with how long it lasted.
+    fn carried(&mut self, reserved: &HashSet<PeerId>, connected: &HashSet<PeerId>, through: impl Fn(&PeerId) -> u64, now: u64) {
+        for d in self.decisions.iter_mut() {
+            let live = if d.kind == "reserve" { reserved } else { connected };
+            let secs = now.saturating_sub(d.at);
+            for p in d.picks.iter_mut().filter(|p| p.ok == Some(true) && p.held_secs.is_none()) {
+                let bytes = through(&p.relay).saturating_sub(p.baseline);
+                (p.bytes, p.bytes_per_sec) = (Some(bytes), Some(bytes / secs.max(1)));
+                if !live.contains(&p.relay) {
+                    p.held_secs = Some(secs);
+                }
             }
         }
     }
@@ -611,7 +634,9 @@ impl Manager {
                 book.online(now);
                 book.forget_stale();
             }
-            book.ended(&reserved, now);
+            let meter = lock(&self.node.meter);
+            book.carried(&reserved, &connected, |r| meter.through(r), now);
+            drop(meter);
             let ledger = lock(&self.node.ledger);
             rank(&book, &ledger, &rtt, node.peer_id())
         };
@@ -633,13 +658,17 @@ impl Manager {
             }
             if !wanted.is_empty() {
                 let ledger = lock(&self.node.ledger).clone();
+                let picks: Vec<Pick> = {
+                    let meter = lock(&self.node.meter);
+                    wanted.iter().map(|(r, _)| Pick::new(*r, None, meter.through(r))).collect()
+                };
                 let mut book = lock(&self.node.relay_book);
                 let ranked = candidates.iter().filter(|(r, _)| !reserved.contains(r)).take(DECISION_CANDIDATES);
                 let decision = Decision {
                     at: now,
                     kind: "reserve",
                     candidates: ranked.map(|(r, _)| book.ranked(*r, Some(&ledger), rtt.get(r).copied())).collect(),
-                    picks: wanted.iter().map(|(r, _)| Pick { relay: *r, ok: None, held_secs: None }).collect(),
+                    picks,
                 };
                 book.decided(decision);
             }
@@ -912,17 +941,24 @@ mod tests {
     fn decisions_record_how_picks_went_and_how_long_reservations_held() {
         let mut book = RelayBook::default();
         let (a, b) = (PeerId::random(), PeerId::random());
-        let pick = |relay| Pick { relay, ok: None, held_secs: None };
-        book.decided(Decision { at: 100, kind: "reserve", candidates: vec![book.ranked(a, None, Some(5))], picks: vec![pick(a), pick(b)] });
+        book.decided(Decision { at: 100, kind: "reserve", candidates: vec![book.ranked(a, None, Some(5))], picks: vec![Pick::new(a, None, 1000), Pick::new(b, None, 0)] });
+        book.decided(Decision { at: 100, kind: "stream", candidates: vec![], picks: vec![Pick::new(b, Some(true), 0)] });
         book.went("reserve", &a, true);
         book.went("reserve", &b, false);
-        book.went("stream", &a, false); // no stream choice waiting: nothing
-        book.ended(&HashSet::from([a]), 150);
-        assert_eq!(book.decisions[0].picks[0].held_secs, None, "still held");
-        book.ended(&HashSet::new(), 400);
+        book.went("stream", &a, false); // no stream choice waiting for a: nothing
+        let (none, both) = (HashSet::new(), HashSet::from([a, b]));
+        book.carried(&HashSet::from([a]), &both, |r| if *r == a { 6000 } else { 500 }, 150);
         let picks = &book.decisions[0].picks;
-        assert_eq!((picks[0].ok, picks[0].held_secs), (Some(true), Some(300)));
-        assert_eq!((picks[1].ok, picks[1].held_secs), (Some(false), None));
+        assert_eq!((picks[0].held_secs, picks[0].bytes, picks[0].bytes_per_sec), (None, Some(5000), Some(100)), "still held, 5000 bytes in 50 s");
+        book.carried(&none, &both, |r| if *r == a { 31_000 } else { 900 }, 400);
+        let picks = &book.decisions[0].picks;
+        assert_eq!((picks[0].ok, picks[0].held_secs, picks[0].bytes_per_sec), (Some(true), Some(300), Some(100)));
+        assert_eq!((picks[1].ok, picks[1].held_secs, picks[1].bytes), (Some(false), None, None), "failed: nothing to measure");
+        assert_eq!((book.decisions[1].picks[0].held_secs, book.decisions[1].picks[0].bytes), (None, Some(900)), "the stream's relay is still connected");
+        book.carried(&none, &none, |_| 2000, 500);
+        assert_eq!(book.decisions[1].picks[0].held_secs, Some(400));
+        book.carried(&none, &none, |_| 9999, 600);
+        assert_eq!(book.decisions[1].picks[0].bytes, Some(2000), "ended: no longer counted");
         assert_eq!(book.decisions[0].candidates[0].rtt_ms, Some(5));
         for _ in 0..DECISIONS {
             book.decided(Decision { at: 500, kind: "stream", candidates: vec![], picks: vec![] });

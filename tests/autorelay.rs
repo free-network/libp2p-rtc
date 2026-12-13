@@ -235,6 +235,19 @@ async fn a_helper_tests_our_reservation_and_the_relay_scores_for_it() {
     })
     .await
     .expect("the reservation was never tested");
+    // The helper's 64 KiB came through the relay: the reservation's pick counts them.
+    timeout(T, async {
+        loop {
+            let book = a.relay_book();
+            let picks = book.decisions.iter().filter(|d| d.kind == "reserve").flat_map(|d| d.picks.iter());
+            if picks.filter(|p| p.relay == relay.peer_id()).any(|p| p.bytes.unwrap_or(0) >= 64 * 1024 && p.bytes_per_sec.is_some()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the reservation's pick never counted the bytes through the relay");
 }
 
 fn b_good(node: &Node, relay: libp2p_rtc::PeerId) -> f64 {

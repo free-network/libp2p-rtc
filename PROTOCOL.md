@@ -612,7 +612,10 @@ that, the node's own pages count as same-origin, but only when loaded from an IP
   and `family` (from its announcement); `relayDecisions`: the latest 50 relay choices, each
   `{at, kind, candidates, picks}`: `kind` `reserve` or `stream`, `candidates` the best 8 in the
   order tried with their rank keys (`relay`, `behind`, `load`, `credit`, `rtt_ms`, `groups`),
-  `picks` the relays tried with `ok` and, for a reservation that ended, `held_secs`
+  `picks` the relays tried with `ok`, `held_secs` once one that worked ended (the reservation, or
+  for a stream our connection to the relay), and `bytes` and `bytes_per_sec`: what the relay
+  carried for us since the pick, through its circuits (counted by the connection a stream runs
+  on, else for peers reachable only through it) and on streams with it, both ways
   (see *Node behaviour*, "Relay scores"), and `trust`: `trusted` (peer → weight), `weights`
   (how much each peer within 2 hops counts, 0 to 1) and `edges` (see "Web of trust").
 - `GET /` is the admin web UI: an overview, the connection graph, peers, known relays,

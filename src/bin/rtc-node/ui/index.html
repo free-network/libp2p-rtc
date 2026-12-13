@@ -308,7 +308,8 @@ function renderRelays(status) {
   const input = h('input', { placeholder: 'PeerId of a relay to block', class: 'mono' });
   // The latest relay choices (GET /admin relayDecisions): what the node picked from, and how it went.
   const decisions = [...(admin.relayDecisions || [])].reverse().slice(0, 10);
-  const went = (p) => p.ok === null ? 'trying' : !p.ok ? 'failed' : p.held_secs !== null ? `held ${Math.round(p.held_secs / 60)} min` : 'ok';
+  const rate = (p) => p.bytes_per_sec !== null ? `, ${formatBytes(p.bytes_per_sec)}/s` : '';
+  const went = (p) => p.ok === null ? 'trying' : !p.ok ? 'failed' : `${p.held_secs !== null ? `held ${Math.round(p.held_secs / 60)} min` : 'ok'}${rate(p)}`;
   const choices = decisions.length === 0 ? null : h('details', {},
     h('summary', {}, `Recent relay choices (${decisions.length})`),
     h('table', {},

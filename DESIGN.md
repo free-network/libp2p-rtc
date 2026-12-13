@@ -94,8 +94,8 @@ with its own (plans/relay-selection.md).
 Knowing too few relays to hold its reservations, it asks connected peers for the announcements
 they've heard (`/libp2p-rtc/relay-exchange/1`, checked like those on the topic) instead of
 waiting for the next round, and retries failing relays within 5 min.
-The node keeps its latest 50 relay choices (candidates with their rank keys, picks, and how
-long reservations held) for the admin API, to judge the ranking before changing it, as
+The node keeps its latest 50 relay choices (candidates with their rank keys, picks, how long
+reservations held, and the bytes and bytes/s each relay carried for us since) for the admin API, to judge the ranking before changing it, as
 freenet-core records its routing decisions. Failed relays back off exponentially (30 s to 1 h) and are forgotten after failing for a day,
 even while still announced (bootstrap relays excepted). Without a connection to a public address (LAN peers
 don't count) the node counts itself offline and drops nobody; back online after more than a minute, it retries every relay at

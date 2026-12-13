@@ -224,8 +224,8 @@ streams move.
 
 ## Order
 
-Status: §5, §1–3, §4 and §6 step 1 built (decisions record reservation outcomes and how long
-they held; bytes/s per relay isn't recorded yet). §6 steps 2–4 wait for that data.
+Status: §5, §1–3, §4 and §6 step 1 built (decisions record outcomes, how long picks held, and
+the bytes and bytes/s each relay carried for us since). §6 steps 2–4 wait for that data.
 
 1. §5: small, local, a bug fix.
 2. §1 and §2–3 together: one change to the announcement (`family`, `load`) and the books.
