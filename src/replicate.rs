@@ -11,8 +11,10 @@
 //! publishers that predate them ignore them.
 //!
 //! `/libp2p-rtc/replicate/2` is the same plus `HEADER`: a frame the relay keeps and sends each new
-//! subscriber first. Relays serve both; peers try `/2` first, and relays send `HEADER` only to
-//! `/2` subscribers.
+//! subscriber first (and current ones when it changes), and `MIRROR id relay-addrs`: the publisher asks a relay to subscribe to its
+//! stream on another relay and copy it, so a stream reaches more subscribers than one relay
+//! takes. Relays serve both; peers try `/2` first, and relays send `HEADER` only to `/2`
+//! subscribers.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -62,10 +64,15 @@ const JOINED: u8 = 8;
 /// Relay to publisher: a subscription of this PeerId ended.
 const LEFT: u8 = 9;
 /// (`/2`) Publisher to relay: a sealed frame to keep and send each new subscriber first. Relay
-/// to subscriber: that frame, right after `OK`.
+/// to subscriber: that frame, right after `OK`, and again whenever the publisher changes it.
 const HEADER: u8 = 10;
 /// Headers are sealed with this bit set in `seq`, so their nonces never meet a frame's.
 const HEADER_SEQ: u64 = 1 << 63;
+/// (`/2`) Publisher to relay, first message: `id ‖ (u16 len ‖ multiaddr)…`, the stream and the
+/// relay to copy it from. The relay subscribes there and answers `OK`, or `ERROR upstream`.
+const MIRROR: u8 = 11;
+/// Most mirrors a publication asks for.
+pub const MAX_MIRRORS: usize = 8;
 
 type Id = [u8; 16];
 
@@ -254,13 +261,16 @@ fn with_p2p(addr: &Multiaddr, peer: PeerId) -> Multiaddr {
 /// One subscriber's frames, waiting to be written.
 struct Queue {
     peer: PeerId,
+    /// It speaks `/2`: it gets `HEADER`s.
+    v2: bool,
     state: Mutex<QueueState>,
     notify: Notify,
 }
 
 #[derive(Default)]
 struct QueueState {
-    frames: VecDeque<Arc<[u8]>>,
+    /// `DATA` or `HEADER`, and the sealed frame.
+    frames: VecDeque<(u8, Arc<[u8]>)>,
     bytes: usize,
     ended: bool,
 }
@@ -298,12 +308,21 @@ impl Hub {
         }
     }
 
-    /// Queues `frame` for every subscriber of `id`, dropping old frames where queues are full.
-    fn push(&mut self, id: &Id, frame: Arc<[u8]>) {
+    /// Keeps `header` for new subscribers of `id`, and queues it for the current ones that speak `/2`.
+    fn set_header(&mut self, id: &Id, header: Arc<[u8]>) {
+        if let Some(room) = self.rooms.get_mut(id) {
+            room.header = Some(header.clone());
+            self.push(id, HEADER, header);
+        }
+    }
+
+    /// Queues `frame` (`DATA` or `HEADER`) for every subscriber of `id`, dropping old frames where
+    /// queues are full.
+    fn push(&mut self, id: &Id, kind: u8, frame: Arc<[u8]>) {
         let Some(room) = self.rooms.get_mut(id) else { return };
         room.last_frame = rt::Instant::now();
         let limits = &self.limits;
-        for queue in &room.subscribers {
+        for queue in room.subscribers.iter().filter(|q| kind == DATA || q.v2) {
             if let Some(rate) = limits.rate {
                 let (tokens, at) = &mut self.bucket;
                 let now = rt::Instant::now();
@@ -315,14 +334,14 @@ impl Hub {
                 *tokens -= frame.len() as f64;
             }
             let mut state = lock_queue(queue);
-            state.frames.push_back(frame.clone());
+            state.frames.push_back((kind, frame.clone()));
             state.bytes += frame.len();
             let mut queued = self.queued.fetch_add(frame.len(), Ordering::Relaxed) + frame.len();
             // ponytail: over the relay-wide cap, the queue being pushed to drops, not the longest one.
             while state.frames.len() > 1
                 && (state.frames.len() > limits.queue_frames || state.bytes > limits.queue_bytes || queued > limits.max_queued)
             {
-                let old = state.frames.pop_front().expect("more than one");
+                let (_, old) = state.frames.pop_front().expect("more than one");
                 state.bytes -= old.len();
                 queued = self.queued.fetch_sub(old.len(), Ordering::Relaxed) - old.len();
             }
@@ -343,6 +362,8 @@ fn lock_hub(hub: &Mutex<Hub>) -> std::sync::MutexGuard<'_, Hub> {
 /// What the relay's handlers share: the rooms, and the ledger to charge.
 #[derive(Clone)]
 struct Relay {
+    /// To subscribe upstream for `MIRROR`.
+    node: WeakNode,
     hub: Arc<Mutex<Hub>>,
     ledger: Shared<Ledger>,
     terms: Terms,
@@ -387,7 +408,7 @@ pub(crate) fn serve(node: &Node, limits: ReplicateLimits, terms: Terms) -> Resul
     let mut incoming = node.accept_raw(PROTOCOL)?;
     let mut incoming_2 = node.accept_raw(PROTOCOL_2)?;
     let hub = Arc::new(Mutex::new(Hub { limits, rooms: HashMap::new(), queued: Arc::default(), bucket: (0.0, rt::Instant::now()) }));
-    let relay = Relay { hub: hub.clone(), ledger: node.ledger.clone(), terms, relaying: node.relaying.clone() };
+    let relay = Relay { node: node.downgrade(), hub: hub.clone(), ledger: node.ledger.clone(), terms, relaying: node.relaying.clone() };
     rt::spawn(reap(Arc::downgrade(&hub)));
     let relay_2 = relay.clone();
     rt::spawn(async move {
@@ -428,7 +449,12 @@ async fn handle(relay: Relay, stream: RawStream, v2: bool) {
     let peer = stream.peer();
     let (mut r, mut w) = stream.split();
     let Ok(Ok(Some((kind, payload)))) = rt::timeout(HANDSHAKE_TIMEOUT, read_msg(&mut r)).await else { return };
-    let Ok(id) = Id::try_from(payload.as_slice()) else { return };
+    let (id, rest) = match (kind, payload.len()) {
+        (MIRROR, 16..) if v2 => payload.split_at(16),
+        (CREATE | SUBSCRIBE, 16) => (payload.as_slice(), &[][..]),
+        _ => return,
+    };
+    let id = Id::try_from(id).expect("16 bytes");
     if !relay.relaying.load(Ordering::Relaxed) {
         let _ = write_msg(&mut w, ERROR, b"off").await;
         return;
@@ -436,11 +462,146 @@ async fn handle(relay: Relay, stream: RawStream, v2: bool) {
     let result = match kind {
         CREATE => publish(&relay, peer, id, r, w).await,
         SUBSCRIBE => subscribe(&relay, peer, id, v2, r, w).await,
-        _ => return,
+        _ => match decode_addrs(rest) {
+            Some(upstream) => mirror(&relay, peer, id, upstream, r, w).await,
+            None => write_msg(&mut w, ERROR, b"bad addresses").await,
+        },
     };
     if let Err(e) = result {
         tracing::debug!(%peer, error = %e, "replicate stream ended");
     }
+}
+
+/// `MIRROR`'s addresses: `(u16 len ‖ multiaddr bytes)…`.
+fn encode_addrs(addrs: &[Multiaddr]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for addr in addrs {
+        out.extend_from_slice(&(addr.as_ref().len() as u16).to_be_bytes());
+        out.extend_from_slice(addr.as_ref());
+    }
+    out
+}
+
+fn decode_addrs(mut bytes: &[u8]) -> Option<Vec<Multiaddr>> {
+    let mut addrs = Vec::new();
+    while !bytes.is_empty() {
+        let len = usize::from(u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?));
+        addrs.push(Multiaddr::try_from(bytes.get(2..2 + len)?.to_vec()).ok()?);
+        bytes = &bytes[2 + len..];
+    }
+    (!addrs.is_empty()).then_some(addrs)
+}
+
+/// Copies stream `id` from the relay at `upstream` into a room of ours, for `publisher`, who pays
+/// for it like an upload and hears who subscribes here. We pay the upstream relay as its
+/// subscriber. Ends when the upstream stream ends or breaks, or the publisher closes its stream.
+async fn mirror(relay: &Relay, publisher: PeerId, id: Id, upstream: Vec<Multiaddr>, mut r: ReadHalf<RawStream>, mut w: WriteHalf<RawStream>) -> std::io::Result<()> {
+    let Some(node) = relay.node.upgrade() else { return Ok(()) };
+    let Some((source, addrs)) = relays_of(&upstream).into_iter().next().filter(|(source, _)| *source != node.peer_id()) else {
+        return write_msg(&mut w, ERROR, b"bad addresses").await;
+    };
+    let (out, mut out_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
+    let refused = {
+        let mut hub = lock_hub(&relay.hub);
+        let (max_streams, per_publisher) = (hub.limits.max_streams, hub.limits.max_streams_per_publisher);
+        let theirs = hub.rooms.values().filter(|room| room.publisher == publisher).count();
+        if hub.rooms.contains_key(&id) {
+            Some("taken")
+        } else if hub.rooms.len() >= max_streams || theirs >= per_publisher {
+            Some("full")
+        } else {
+            let room = Room { publisher, generation: 0, last_frame: rt::Instant::now(), gone: None, subscribers: Vec::new(), to_publisher: out.clone(), header: None };
+            hub.rooms.insert(id, room);
+            None
+        }
+    };
+    if let Some(why) = refused {
+        return write_msg(&mut w, ERROR, why.as_bytes()).await;
+    }
+    let current = |hub: &Hub| hub.rooms.get(&id).is_some_and(|room| room.generation == 0 && room.publisher == publisher);
+    let (mut ur, mut uw) = match rt::timeout(HANDSHAKE_TIMEOUT * 2, node.open_on(source, &addrs, SUBSCRIBE, &id)).await {
+        Ok(Ok((ur, uw, _))) => (ur, uw),
+        outcome => {
+            let error = outcome.map_or_else(|_| "timed out".to_owned(), |o| o.err().map(|e| e.to_string()).unwrap_or_default());
+            tracing::debug!(%source, %error, "couldn't mirror a stream from its relay");
+            {
+                let mut hub = lock_hub(&relay.hub);
+                if current(&hub) {
+                    hub.rooms.remove(&id);
+                }
+            }
+            return write_msg(&mut w, ERROR, b"upstream").await;
+        }
+    };
+    let _ = out.send((OK, Vec::new()));
+    let writer = rt::spawn(async move {
+        while let Some((kind, payload)) = out_rx.recv().await {
+            if write_msg(&mut w, kind, &payload).await.is_err() {
+                break;
+            }
+        }
+    });
+    // The publisher sends nothing more: its stream ending ends the mirror.
+    let (closed_tx, mut closed) = tokio::sync::oneshot::channel::<()>();
+    let watcher = rt::spawn(async move {
+        while let Ok(Some(_)) = read_msg(&mut r).await {}
+        let _ = closed_tx.send(());
+    });
+    let paying = Arc::new(AtomicBool::new(false));
+    let mut asked = false;
+    loop {
+        let msg = tokio::select! {
+            msg = read_msg(&mut ur) => msg,
+            _ = &mut closed => break,
+        };
+        let (kind, frame) = match msg {
+            Ok(Some(msg)) => msg,
+            _ => break, // upstream ended or broke
+        };
+        match kind {
+            DATA | HEADER => {
+                let credit = relay.charge(publisher, frame.len() + 5);
+                if ask_to_pay(credit, &mut asked) {
+                    let _ = out.send((PAY, Vec::new()));
+                }
+                if credit == Credit::Out {
+                    continue;
+                }
+                let taken_over = {
+                    let mut hub = lock_hub(&relay.hub);
+                    match (current(&hub), kind) {
+                        (false, _) => true,
+                        (true, DATA) => {
+                            hub.push(&id, DATA, frame.into());
+                            false
+                        }
+                        (true, _) => {
+                            hub.set_header(&id, frame.into());
+                            false
+                        }
+                    }
+                };
+                if taken_over {
+                    break; // the publisher took the stream over here, or it ended
+                }
+            }
+            PAY => {
+                let (node, paying) = (relay.node.clone(), paying.clone());
+                rt::spawn(async move { pay(&node, source, &paying).await });
+            }
+            END => break,
+            _ => {}
+        }
+    }
+    {
+        let mut hub = lock_hub(&relay.hub);
+        if current(&hub) {
+            hub.end(&id);
+        }
+    }
+    watcher.abort();
+    writer.abort();
+    uw.close().await
 }
 
 async fn publish(relay: &Relay, peer: PeerId, id: Id, r: ReadHalf<RawStream>, mut w: WriteHalf<RawStream>) -> std::io::Result<()> {
@@ -524,7 +685,7 @@ async fn take_frames(
                 if !current(&hub) {
                     return Ok(()); // taken over by a newer stream of the publisher's, or ended
                 }
-                hub.push(&id, frame.into());
+                hub.push(&id, DATA, frame.into());
             }
             Ok(Some((HEADER, frame))) => {
                 if relay.charge(peer, frame.len() + 5) == Credit::Out {
@@ -534,7 +695,7 @@ async fn take_frames(
                 if !current(&hub) {
                     return Ok(());
                 }
-                hub.rooms.get_mut(&id).expect("current").header = Some(frame.into());
+                hub.set_header(&id, frame.into());
             }
             // Newer kinds we don't know: ignored, so publishers can add them.
             Ok(Some(_)) => {}
@@ -559,7 +720,7 @@ async fn take_frames(
 }
 
 async fn subscribe(relay: &Relay, peer: PeerId, id: Id, v2: bool, mut r: ReadHalf<RawStream>, mut w: WriteHalf<RawStream>) -> std::io::Result<()> {
-    let queue = Arc::new(Queue { peer, state: Mutex::default(), notify: Notify::new() });
+    let queue = Arc::new(Queue { peer, v2, state: Mutex::default(), notify: Notify::new() });
     let queued = {
         let mut hub = lock_hub(&relay.hub);
         let max = hub.limits.max_subscribers;
@@ -618,13 +779,13 @@ async fn forward(
         };
         // The whole backlog in one write: flushing each frame can't keep up with a burst.
         let mut batch = Vec::new();
-        for frame in frames {
+        for (kind, frame) in frames {
             let credit = relay.charge(peer, frame.len() + 5);
             if ask_to_pay(credit, &mut asked) {
                 push_msg(&mut batch, PAY, &[]);
             }
             if credit != Credit::Out {
-                push_msg(&mut batch, DATA, &frame);
+                push_msg(&mut batch, kind, &frame);
             }
         }
         if !batch.is_empty() {
@@ -654,11 +815,15 @@ pub struct PublishOptions {
     /// Relays to use, in order, each with addresses ending in `/p2p/<relay id>`. Empty: our
     /// reserved relays first, then announced and known ones.
     pub candidates: Vec<Multiaddr>,
+    /// How many more relays (at most [`MAX_MIRRORS`]) copy the stream from the ones we upload
+    /// to, for more subscribers than those take. They're in the ticket too; we upload once per
+    /// relay in `relays` either way.
+    pub mirrors: usize,
 }
 
 impl Default for PublishOptions {
     fn default() -> Self {
-        Self { relays: 1, candidates: Vec::new() }
+        Self { relays: 1, candidates: Vec::new(), mirrors: 0 }
     }
 }
 
@@ -708,9 +873,8 @@ impl Publication {
     }
 
     /// Sets the header, at most [`MAX_PAYLOAD`] bytes: relays keep the latest and send it to each
-    /// new subscriber before any frame (codec setup, the latest keyframe). It doesn't go to
-    /// current subscribers: send it as a frame too if they need it. Relays that only speak
-    /// `/replicate/1` don't keep it.
+    /// new subscriber before any frame (codec setup, the latest keyframe), and to the current
+    /// ones as it changes. Relays that only speak `/replicate/1` don't keep it.
     pub async fn set_header(&mut self, header: &[u8]) -> Result<()> {
         if header.len() > MAX_PAYLOAD {
             return Err(Error::Replicate(format!("header of {} bytes; at most {MAX_PAYLOAD}", header.len())));
@@ -739,6 +903,8 @@ struct Link {
     reader: rt::JoinHandle,
     /// It speaks `/replicate/2`.
     v2: bool,
+    /// It copies the stream from another of our relays (`MIRROR`): we send it nothing.
+    mirror: bool,
 }
 
 impl Node {
@@ -747,12 +913,13 @@ impl Node {
     pub async fn publish(&self, options: PublishOptions) -> Result<Publication> {
         let (id, key, epoch) = (random::<16>(), random::<32>(), u32::from_be_bytes(random()));
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let mut links = Vec::new();
-        for (relay, addrs) in self.replicators(&options).await? {
+        let mut links: Vec<Link> = Vec::new();
+        let candidates = self.replicators(&options).await?;
+        for (relay, addrs) in candidates.iter().cloned() {
             if links.len() >= options.relays.max(1) {
                 break;
             }
-            match self.attach(id, relay, addrs, &events_tx).await {
+            match self.attach(id, relay, addrs, None, &events_tx).await {
                 Ok(link) => links.push(link),
                 Err(e) => tracing::debug!(%relay, error = %e, "relay didn't take the stream"),
             }
@@ -760,6 +927,7 @@ impl Node {
         if links.is_empty() {
             return Err(Error::Replicate("no relay took the stream".into()));
         }
+        add_mirrors(self, id, &mut links, candidates, options.mirrors, &events_tx).await;
         let ticket = Ticket { publisher: self.peer_id, id, key, relays: links.iter().flat_map(|l| l.addrs.clone()).collect() };
         let (ticket_tx, ticket_rx) = watch::channel(ticket);
         let (tx, rx) = mpsc::channel(crate::WINDOW);
@@ -818,9 +986,14 @@ impl Node {
         Ok(out)
     }
 
-    /// Opens our stream `id` on `relay`; its reader reports subscribers and a break on `events`.
-    async fn attach(&self, id: Id, relay: PeerId, addrs: Vec<Multiaddr>, events: &mpsc::UnboundedSender<LinkEvent>) -> Result<Link> {
-        let (mut r, w, v2) = rt::timeout(HANDSHAKE_TIMEOUT * 2, self.open_on(relay, &addrs, CREATE, id))
+    /// Opens our stream `id` on `relay`, or with `mirror` asks it to copy the stream from the relay
+    /// at those addresses; its reader reports subscribers and a break on `events`.
+    async fn attach(&self, id: Id, relay: PeerId, addrs: Vec<Multiaddr>, mirror: Option<&[Multiaddr]>, events: &mpsc::UnboundedSender<LinkEvent>) -> Result<Link> {
+        let (kind, payload) = match mirror {
+            Some(source) => (MIRROR, [&id[..], &encode_addrs(source)].concat()),
+            None => (CREATE, id.to_vec()),
+        };
+        let (mut r, w, v2) = rt::timeout(HANDSHAKE_TIMEOUT * 2, self.open_on(relay, &addrs, kind, &payload))
             .await
             .map_err(|_| Error::Replicate(format!("{relay} didn't answer")))??;
         let (node, events) = (self.downgrade(), events.clone());
@@ -845,12 +1018,12 @@ impl Node {
             }
             let _ = events.send(LinkEvent::Broken(relay));
         });
-        Ok(Link { relay, addrs, w, reader, v2 })
+        Ok(Link { relay, addrs, w, reader, v2, mirror: mirror.is_some() })
     }
 
-    /// Connects to `relay`, opens a replicate stream (`/2` if it speaks it) and sends `kind id`;
-    /// `ERROR` is an error. `true` with `/2`.
-    async fn open_on(&self, relay: PeerId, addrs: &[Multiaddr], kind: u8, id: Id) -> Result<(ReadHalf<RawStream>, WriteHalf<RawStream>, bool)> {
+    /// Connects to `relay`, opens a replicate stream (`/2` if it speaks it) and sends `kind
+    /// payload`; `ERROR` is an error. `true` with `/2`.
+    async fn open_on(&self, relay: PeerId, addrs: &[Multiaddr], kind: u8, payload: &[u8]) -> Result<(ReadHalf<RawStream>, WriteHalf<RawStream>, bool)> {
         self.dial(relay, addrs.to_vec()).await?;
         let (stream, v2) = match self.open_raw(relay, PROTOCOL_2).await {
             Ok(stream) => (stream, true),
@@ -858,11 +1031,41 @@ impl Node {
             Err(e) => return Err(e),
         };
         let (mut r, mut w) = stream.split();
-        write_msg(&mut w, kind, &id).await?;
+        if kind == MIRROR && !v2 {
+            return Err(Error::Replicate(format!("{relay} doesn't speak {PROTOCOL_2}")));
+        }
+        write_msg(&mut w, kind, payload).await?;
         match read_msg(&mut r).await? {
             Some((OK, _)) => Ok((r, w, v2)),
             Some((ERROR, why)) => Err(Error::Replicate(format!("{relay}: {}", String::from_utf8_lossy(&why)))),
             _ => Err(Error::Replicate(format!("{relay} closed the stream"))),
+        }
+    }
+}
+
+/// Adds mirrors until there are `wanted`: relays among `candidates` not in `links` yet, each
+/// copying from one of the relays we upload to, in turn.
+async fn add_mirrors(node: &Node, id: Id, links: &mut Vec<Link>, candidates: Vec<(PeerId, Vec<Multiaddr>)>, wanted: usize, events: &mpsc::UnboundedSender<LinkEvent>) {
+    let wanted = wanted.min(MAX_MIRRORS);
+    let sources: Vec<Vec<Multiaddr>> = links.iter().filter(|l| !l.mirror).map(|l| l.addrs.clone()).collect();
+    if sources.is_empty() {
+        return;
+    }
+    for (relay, addrs) in candidates {
+        let have = links.iter().filter(|l| l.mirror).count();
+        if have >= wanted {
+            break;
+        }
+        if links.iter().any(|l| l.relay == relay) {
+            continue;
+        }
+        let source = &sources[have % sources.len()];
+        match node.attach(id, relay, addrs, Some(source), events).await {
+            Ok(link) => {
+                tracing::info!(%relay, "relay mirrors our stream");
+                links.push(link);
+            }
+            Err(e) => tracing::debug!(%relay, error = %e, "relay didn't mirror the stream"),
         }
     }
 }
@@ -909,7 +1112,7 @@ impl PublishTask {
                         None => break,
                     };
                     let mut broken = Vec::new();
-                    for link in self.links.iter_mut().filter(|l| kind == DATA || l.v2) {
+                    for link in self.links.iter_mut().filter(|l| !l.mirror && (kind == DATA || l.v2)) {
                         if write_msg(&mut link.w, kind, &frame).await.is_err() {
                             broken.push(link.relay);
                         }
@@ -920,6 +1123,8 @@ impl PublishTask {
                 }
                 Some(event) = self.events_rx.recv() => match event {
                     LinkEvent::Broken(relay) => self.drop_link(relay),
+                    // Our mirrors subscribe to our relays: they aren't listeners.
+                    LinkEvent::Joined { peer, .. } | LinkEvent::Left { peer, .. } if self.links.iter().any(|l| l.relay == peer) => {}
                     LinkEvent::Joined { relay, peer } => {
                         *self.subscriptions.entry((relay, peer)).or_default() += 1;
                         self.update_subscribers();
@@ -935,7 +1140,9 @@ impl PublishTask {
                     }
                 },
             }
-            if self.links.len() < self.options.relays.max(1) && last_attempt.is_none_or(|at| at.elapsed() > RETRY * 5) {
+            let (uploads, mirrors) = self.links.iter().fold((0, 0), |(u, m), l| if l.mirror { (u, m + 1) } else { (u + 1, m) });
+            let short = uploads < self.options.relays.max(1) || mirrors < self.options.mirrors.min(MAX_MIRRORS);
+            if short && last_attempt.is_none_or(|at| at.elapsed() > RETRY * 5) {
                 last_attempt = Some(rt::Instant::now());
                 self.replace().await;
             }
@@ -975,14 +1182,15 @@ impl PublishTask {
         if let Ok(more) = node.replicators(&self.options).await {
             candidates.extend(more.into_iter().filter(|(r, _)| !before.contains(r)));
         }
+        let all = candidates.clone();
         for (relay, addrs) in candidates {
-            if self.links.len() >= self.options.relays.max(1) {
+            if self.links.iter().filter(|l| !l.mirror).count() >= self.options.relays.max(1) {
                 break;
             }
             if self.links.iter().any(|l| l.relay == relay) {
                 continue;
             }
-            match node.attach(self.id, relay, addrs, &self.events_tx).await {
+            match node.attach(self.id, relay, addrs, None, &self.events_tx).await {
                 Ok(mut link) => {
                     tracing::info!(%relay, "relay carries our stream");
                     if let Some(header) = self.header.as_ref().filter(|_| link.v2)
@@ -996,6 +1204,9 @@ impl PublishTask {
                 Err(e) => tracing::debug!(%relay, error = %e, "relay didn't take the stream"),
             }
         }
+        let mut links = std::mem::take(&mut self.links);
+        add_mirrors(&node, self.id, &mut links, all, self.options.mirrors, &self.events_tx).await;
+        self.links = links;
         let now: Vec<PeerId> = self.links.iter().map(|l| l.relay).collect();
         if !self.links.is_empty() && now != before {
             let relays = self.links.iter().flat_map(|l| l.addrs.clone()).collect();
@@ -1049,7 +1260,7 @@ impl Node {
         for i in 0..relays.len() {
             let at = (start + i) % relays.len();
             let (relay, addrs) = &relays[at];
-            match rt::timeout(HANDSHAKE_TIMEOUT * 2, self.open_on(*relay, addrs, SUBSCRIBE, id)).await {
+            match rt::timeout(HANDSHAKE_TIMEOUT * 2, self.open_on(*relay, addrs, SUBSCRIBE, &id)).await {
                 Ok(Ok((r, w, _))) => return Ok((at, r, w)),
                 Ok(Err(e)) => last = e,
                 Err(_) => last = Error::Replicate(format!("{relay} didn't answer")),
@@ -1177,7 +1388,7 @@ mod tests {
     fn full_queues_drop_their_oldest_frames() {
         let limits = ReplicateLimits { queue_frames: 3, max_queued: 1000, ..ReplicateLimits::default() };
         let mut hub = Hub { limits, rooms: HashMap::new(), queued: Arc::default(), bucket: (0.0, rt::Instant::now()) };
-        let queue = Arc::new(Queue { peer: PeerId::random(), state: Mutex::default(), notify: Notify::new() });
+        let queue = Arc::new(Queue { peer: PeerId::random(), v2: true, state: Mutex::default(), notify: Notify::new() });
         let id = [1; 16];
         let room = Room {
             publisher: PeerId::random(),
@@ -1190,13 +1401,13 @@ mod tests {
         };
         hub.rooms.insert(id, room);
         for i in 0..5u8 {
-            hub.push(&id, vec![i; 100].into());
+            hub.push(&id, DATA, vec![i; 100].into());
         }
-        let firsts: Vec<u8> = lock_queue(&queue).frames.iter().map(|f| f[0]).collect();
+        let firsts: Vec<u8> = lock_queue(&queue).frames.iter().map(|(_, f)| f[0]).collect();
         assert_eq!(firsts, vec![2, 3, 4], "the oldest went");
         assert_eq!(hub.queued.load(Ordering::Relaxed), 300);
         // The relay-wide cap: 1000 bytes, so a 950-byte frame leaves only itself.
-        hub.push(&id, vec![9; 950].into());
+        hub.push(&id, DATA, vec![9; 950].into());
         assert_eq!(lock_queue(&queue).frames.len(), 1);
         assert_eq!(hub.queued.load(Ordering::Relaxed), 950);
         hub.end(&id);

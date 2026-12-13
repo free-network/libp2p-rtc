@@ -147,10 +147,11 @@ export class RtcNode extends EventTarget {
   }
 
   /** Publishes a live stream through a relay, which copies it to every subscriber. `relays`:
-   * how many carry it (default 1); `via`: relay addresses ending in `/p2p/<id>` to use. */
-  async publish({ relays, via }: { relays?: number; via?: string[] } = {}): Promise<RtcPublication> {
+   * how many we upload to (default 1); `via`: relay addresses ending in `/p2p/<id>` to use;
+   * `mirrors`: how many more relays copy it from those (up to 8), for more subscribers. */
+  async publish({ relays, via, mirrors }: { relays?: number; via?: string[]; mirrors?: number } = {}): Promise<RtcPublication> {
     try {
-      return new RtcPublication(await this.wasm.publish(relays, via), this.nextId++);
+      return new RtcPublication(await this.wasm.publish(relays, via, mirrors), this.nextId++);
     } catch (e) {
       throw rtcError(e, 'replicate_failed');
     }
@@ -358,7 +359,7 @@ export class RtcPublication extends EventTarget {
   }
 
   /** Sets the header (at most 65508 bytes): relays send it to each new subscriber before any
-   * frame (codec setup, the latest keyframe). Current subscribers don't get it: write it too. */
+   * frame (codec setup, the latest keyframe), and current ones when it changes. */
   setHeader(data: Uint8Array | string): Promise<void> {
     if (this.closed) return Promise.reject(new Error(`stream ${this.id} has ended`));
     const sent = this.wasm.setHeader(toBytes(data));

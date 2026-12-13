@@ -480,10 +480,18 @@ impl Session {
                         .ok_or_else(|| api_error("bad_request", "via must list multiaddrs ending in /p2p/<relay>"))?,
                     Some(_) => return Err(api_error("bad_request", "via must be an array")),
                 };
+                let mirrors = match request.get("mirrors") {
+                    None | Some(Value::Null) => 0,
+                    Some(n) => n
+                        .as_u64()
+                        .filter(|n| *n <= libp2p_rtc::replicate::MAX_MIRRORS as u64)
+                        .ok_or_else(|| api_error("bad_request", format!("mirrors must be 0 to {}", libp2p_rtc::replicate::MAX_MIRRORS)))?
+                        as usize,
+                };
                 let node = self.node_as(request)?;
                 let ident = Self::parse_as(request)?.unwrap_or(As::Regular);
                 tokio::spawn(async move {
-                    let opened = node.publish(PublishOptions { relays, candidates }).await.map(Opened::Publication).map_err(Into::into);
+                    let opened = node.publish(PublishOptions { relays, candidates, mirrors }).await.map(Opened::Publication).map_err(Into::into);
                     let _ = ctl.send(Ctl::Opened { id, protocol: libp2p_rtc::replicate::PROTOCOL.into(), purpose: None, ident, opened });
                 });
             }

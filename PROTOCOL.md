@@ -71,7 +71,7 @@ back in any order. `hello` must be the first request; anything sent before it is
 | `register` | `protocol`, `framing?`, `purpose?` | `{}` |
 | `unregister` | `protocol` | `{}` |
 | `open` | `peer`, `protocol`, `hint?`, `framing?`, `kind?`, `purpose?` | `ch` |
-| `publish` | `relays?`, `via?` | `ch`, `ticket`: a live stream, send-only (see *Replicator streams*) |
+| `publish` | `relays?`, `via?`, `mirrors?` | `ch`, `ticket`: a live stream, send-only (see *Replicator streams*) |
 | `subscribe` | `ticket` | `ch`: a live stream, receive-only |
 | `set_header` | `ch`, `header` (base64) | `{}`: the publication's header (see *Replicator streams*) |
 | `close` | `ch` | `{}`: half-close, we send nothing more |
@@ -297,7 +297,9 @@ for it.
 
 - **`publish`** picks relays (our reserved ones first, then announced and known ones that
   replicate) or uses `via`, relay addresses ending in `/p2p/<relay>`. `relays` (1 to 4, default
-  1) is how many carry the stream. The reply's `ticket` (`rts1.…`) is what subscribers need:
+  1) is how many we upload to. `mirrors` (0 to 8, default 0) is how many more relays copy the
+  stream from those, relay to relay, for more listeners than one relay takes (64 each); they
+  need `/replicate/2`. All of them are in the ticket. The reply's `ticket` (`rts1.…`) is what subscribers need:
   the stream's id, its key and the relays' addresses. Share it like a hint. Whoever has it can
   listen.
 - **Sending:** binary frames on the channel as usual, at most 65508 bytes each, with the usual
@@ -305,8 +307,7 @@ for it.
 - **`close`** ends the stream: subscribers get `eof` once the frames before it are out.
 - **`set_header`** (at most 65508 bytes, after the frames sent before it): relays keep the latest
   header and send it to each new subscriber before any frame, for codec setup or the latest
-  keyframe. Current subscribers don't get it; send it as a frame too if they need it.
-  Subscribers see a `header` event, then the header as a binary frame: first, and again after
+  keyframe, and to current subscribers when it changes. Subscribers see a `header` event, then the header as a binary frame: first, and again after
   moving to another relay. Relays that only speak `/replicate/1` don't keep it.
 - **Who listens:** `subscribed` and `unsubscribed` events name each subscriber's PeerId, on any
   of the stream's relays, once per peer. A relay that predates them doesn't say.
@@ -336,11 +337,17 @@ len` (big-endian) and `len` bytes, at most 64 KiB. Kinds:
 | 7 | `PAY` | relay | credit is running out: buy some (`/libp2p-rtc/metering/1`) |
 | 8 | `JOINED` | relay | to the publisher: a subscriber's PeerId (bytes). Also, for each current subscriber, after a `CREATE` that takes the stream over again |
 | 9 | `LEFT` | relay | to the publisher: that subscription ended |
-| 10 | `HEADER` | publisher, relay | (`/2` only) a sealed header: the relay keeps the latest and sends it to each new subscriber right after `OK` |
+| 10 | `HEADER` | publisher, relay | (`/2` only) a sealed header: the relay keeps the latest, sends it to each new subscriber right after `OK`, and to current ones when it changes |
+| 11 | `MIRROR` | publisher | (`/2` only, first message) `id ‖ (u16 len ‖ multiaddr)…`: subscribe to stream `id` on the relay at those addresses and copy it. `OK`, or `ERROR` `taken`, `full` or `upstream` |
 
 - **Versions:** relays serve `/1` and `/2`; publishers and subscribers try `/2` first. `/2` adds
-  `HEADER`, which relays send only to `/2` subscribers. Relays ignore kinds they don't know from
-  a publisher.
+  `HEADER`, which relays send only to `/2` subscribers, and `MIRROR`. Relays ignore kinds they
+  don't know from a publisher.
+- **Mirrors:** the relay asked to `MIRROR` subscribes upstream like anyone, pays the upstream
+  relay for what it receives, and charges the publisher for it like an upload. Its room belongs
+  to the publisher, who gets `JOINED`, `LEFT` and `PAY` on the `MIRROR` stream and sends nothing
+  more on it. The mirror ends when the upstream stream ends or breaks, or the publisher closes
+  its `MIRROR` stream; a `CREATE` of the publisher's for the same id takes the room over.
 - **Frames:** inside `DATA`, `u64 seq ‖ u32 epoch` (the nonce, in clear) then ChaCha20-Poly1305
   ciphertext under the ticket's key. Headers are sealed the same way with the top bit of `seq`
   set, counting their own sequence. `seq` counts from 0 per publication, and `epoch` is

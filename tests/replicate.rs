@@ -211,7 +211,7 @@ async fn subscribers_pay_for_what_they_receive() {
 async fn a_stream_moves_to_another_relay_when_its_relay_goes_away() {
     let ((a, a_addr), (_b, b_addr)) = (relay(generous()).await, relay(generous()).await);
     let publisher = node().await;
-    let options = PublishOptions { relays: 1, candidates: vec![a_addr.clone(), b_addr.clone()] };
+    let options = PublishOptions { relays: 1, candidates: vec![a_addr.clone(), b_addr.clone()], ..PublishOptions::default() };
     let mut publication = timeout(T, publisher.publish(options)).await.expect("timed out").unwrap();
     assert_eq!(publication.ticket().relays, vec![a_addr]);
     let mut tickets = publication.tickets();
@@ -240,7 +240,7 @@ async fn a_stream_moves_to_another_relay_when_its_relay_goes_away() {
 async fn subscribers_switch_relays_by_themselves_when_the_stream_has_two() {
     let ((a, a_addr), (b, b_addr)) = (relay(generous()).await, relay(generous()).await);
     let publisher = node().await;
-    let options = PublishOptions { relays: 2, candidates: vec![a_addr.clone(), b_addr.clone()] };
+    let options = PublishOptions { relays: 2, candidates: vec![a_addr.clone(), b_addr.clone()], ..PublishOptions::default() };
     let mut publication = timeout(T, publisher.publish(options)).await.expect("timed out").unwrap();
     let ticket = publication.ticket();
     assert_eq!(ticket.relays, vec![a_addr, b_addr]);
@@ -322,14 +322,58 @@ async fn new_subscribers_get_the_header_first() {
 
     let early = node().await;
     let mut sub = subscribe(&early, &ticket).await;
-    assert_eq!(next(&mut sub).await, Some(Frame::Header(b"codec v1".to_vec())));
-    // A newer header replaces it for those who come later; current subscribers don't get it.
+    // A newer header reaches current subscribers, and replaces it for those who come later.
     publication.set_header(b"codec v2").await.unwrap();
     publication.send(b"frame 1").await.unwrap();
-    assert_eq!(next(&mut sub).await, Some(Frame::Data(b"frame 1".to_vec())));
+    let mut seen = Vec::new();
+    loop {
+        match next(&mut sub).await.expect("ended early") {
+            Frame::Data(d) if d == b"frame 1" => break,
+            // Sending returns before the relay has it: frame 0 may come after the subscription.
+            Frame::Data(d) if d == b"frame 0" => {}
+            other => seen.push(other),
+        }
+    }
+    assert_eq!(seen, vec![Frame::Header(b"codec v1".to_vec()), Frame::Header(b"codec v2".to_vec())]);
     let late = node().await;
     let mut late_sub = subscribe(&late, &ticket).await;
     assert_eq!(next(&mut late_sub).await, Some(Frame::Header(b"codec v2".to_vec())));
     publication.send(b"frame 2").await.unwrap();
     assert_eq!(next(&mut late_sub).await, Some(Frame::Data(b"frame 2".to_vec())));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mirror_relay_copies_the_stream_from_the_one_we_upload_to() {
+    let ((a, a_addr), (b, b_addr)) = (relay(generous()).await, relay(generous()).await);
+    let publisher = node().await;
+    let options = PublishOptions { relays: 1, candidates: vec![a_addr.clone(), b_addr.clone()], mirrors: 1 };
+    let mut publication = timeout(T, publisher.publish(options)).await.expect("timed out").unwrap();
+    let ticket = publication.ticket();
+    assert_eq!(ticket.relays, vec![a_addr.clone(), b_addr.clone()], "the mirror is in the ticket");
+    publication.set_header(b"setup").await.unwrap();
+
+    // Listen on the mirror only: everything there came through A.
+    let listener = node().await;
+    let on_b = Ticket { relays: vec![b_addr], ..ticket.clone() };
+    let mut sub = subscribe(&listener, &on_b).await;
+    let mut subscribers = publication.subscribers();
+    timeout(T, subscribers.wait_for(|s| s.contains(&listener.peer_id()))).await.expect("the publisher hears of it").unwrap();
+    assert!(!publication.subscribers().borrow().contains(&b.peer_id()), "the mirror isn't a listener");
+    for i in 0..20u32 {
+        publication.send(&i.to_be_bytes()).await.unwrap();
+    }
+    // The header reached the mirror (it was set after the mirror subscribed) and so the listener.
+    assert_eq!(next(&mut sub).await, Some(Frame::Header(b"setup".to_vec())));
+    let mut got = Vec::new();
+    while got.len() < 20 {
+        match next(&mut sub).await.expect("ended early") {
+            Frame::Data(d) => got.push(u32::from_be_bytes(d.try_into().unwrap())),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(got, (0..20).collect::<Vec<_>>());
+    drop(a);
+
+    publication.close();
+    assert_eq!(next(&mut sub).await, None, "the end reaches the mirror's subscribers");
 }

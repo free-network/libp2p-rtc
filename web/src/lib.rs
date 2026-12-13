@@ -141,12 +141,13 @@ impl WasmNode {
     }
 
     /// Publishes a live stream through `relays` relays (1 if not given), picked by the node or
-    /// from `via` (addresses ending in `/p2p/<relay>`). Resolves to a `WasmPublication`.
-    pub fn publish(&self, relays: Option<usize>, via: Option<Vec<String>>) -> Promise {
+    /// from `via` (addresses ending in `/p2p/<relay>`), plus `mirrors` relays that copy it from
+    /// those. Resolves to a `WasmPublication`.
+    pub fn publish(&self, relays: Option<usize>, via: Option<Vec<String>>, mirrors: Option<usize>) -> Promise {
         let node = self.node.clone();
         future_to_promise(async move {
             let candidates = via.unwrap_or_default().iter().map(|a| a.parse::<Multiaddr>()).collect::<Result<_, _>>().map_err(js_err)?;
-            let options = PublishOptions { relays: relays.unwrap_or(1), candidates };
+            let options = PublishOptions { relays: relays.unwrap_or(1), candidates, mirrors: mirrors.unwrap_or(0) };
             let publication = node.publish(options).await.map_err(js_err)?;
             let (tickets, subscribers) = (publication.tickets(), publication.subscribers());
             Ok(WasmPublication {
@@ -401,7 +402,7 @@ impl WasmPublication {
     }
 
     /// Resolves once the header (at most 65508 bytes) is on its way to the relays, which send it
-    /// to each new subscriber first.
+    /// to each new subscriber first, and to current ones as it changes.
     #[wasm_bindgen(js_name = setHeader)]
     pub fn set_header(&self, header: Vec<u8>) -> Promise {
         let publication = self.publication.clone();
