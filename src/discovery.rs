@@ -46,6 +46,9 @@ pub(crate) struct PeerRecord {
     pub seq: u64,
     /// Each ending in `/p2p/<peer>`; relay circuits and onion addresses included.
     pub addrs: Vec<Multiaddr>,
+    /// The signed envelope it came in, to pass on (peer exchange).
+    #[serde(skip)]
+    pub signed: Vec<u8>,
 }
 
 fn now_ms() -> u64 {
@@ -79,7 +82,7 @@ pub(crate) fn sign_hint(key: &Keypair, addrs: &[Multiaddr]) -> Vec<u8> {
 }
 
 fn seal(key: &Keypair, addrs: Vec<Multiaddr>) -> Vec<u8> {
-    let record = PeerRecord { seq: now_ms(), addrs };
+    let record = PeerRecord { seq: now_ms(), addrs, signed: Vec::new() };
     let payload = serde_json::to_vec(&record).expect("peer record serializes");
     SignedEnvelope::new(key, DOMAIN.into(), PAYLOAD_TYPE.to_vec(), payload)
         .expect("ed25519/secp256k1/ecdsa keys can sign")
@@ -94,6 +97,7 @@ pub(crate) fn verify(bytes: &[u8]) -> std::result::Result<(PeerId, PeerRecord), 
     let peer = key.to_peer_id();
     let mut record: PeerRecord = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
     record.addrs = record.addrs.into_iter().filter_map(|a| with_id(a, peer)).collect();
+    record.signed = bytes.to_vec();
     Ok((peer, record))
 }
 

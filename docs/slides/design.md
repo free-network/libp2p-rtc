@@ -206,7 +206,7 @@ Everything a node speaks besides libp2p's own:
 | `/libp2p-rtc/peers/1` | gossipsub topic | signed peer records |
 | `/libp2p-rtc/relays/1` | gossipsub topic | signed relay announcements |
 | `/libp2p-rtc/kad/1` | Kademlia | peer records by id (separate from IPFS's DHT) |
-| `/libp2p-rtc/pex/1` | request-response, CBOR | peer exchange: 16 peers from the other's book |
+| `/libp2p-rtc/pex/2` (`/1`) | request-response, CBOR | peer exchange: signed records of 16 peers from the other's book (`/1`: unsigned) |
 | `/libp2p-rtc/metering/1` | request-response | receipts, credit challenges and proofs |
 | `/libp2p-rtc/replicate/1` | stream | replicator streams |
 | `/libp2p-rtc/probe/1` | raw stream | lag probes |

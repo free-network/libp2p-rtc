@@ -3603,6 +3603,7 @@ dependencies = [
  "self-replace",
  "sentry",
  "serde",
+ "serde_bytes",
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",

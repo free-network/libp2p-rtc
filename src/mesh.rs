@@ -35,9 +35,15 @@ const ADDRS_PER_PEER: usize = 8;
 /// hints, not proof: dials are authenticated against the peer id, so a wrong address costs one
 /// failed dial.
 pub(crate) const PEX_PROTOCOL: StreamProtocol = StreamProtocol::new("/libp2p-rtc/pex/1");
+/// Peer exchange with signed answers: each peer is its own signed peer record (see `discovery`),
+/// so nobody can fill a peer book with addresses a peer never claimed. Nodes ask with it when
+/// the other side speaks it, and answer both.
+pub(crate) const PEX2_PROTOCOL: StreamProtocol = StreamProtocol::new("/libp2p-rtc/pex/2");
 /// Peers per answer.
 pub(crate) const PEX_PEERS: usize = 16;
 pub(crate) type Peers = Vec<(PeerId, Vec<Multiaddr>)>;
+/// A `/pex/2` answer: signed peer record envelopes.
+pub(crate) type SignedPeers = Vec<serde_bytes::ByteBuf>;
 
 /// Peers we were connected to, and where. Persist it ([`crate::Node::peer_book`]) and pass it back
 /// in [`crate::Config::peers`].
@@ -83,6 +89,20 @@ impl PeerBook {
             .map(|(p, k)| (*p, k.addrs.iter().filter(|a| discovery::rank(a) <= 1).cloned().collect::<Vec<_>>()))
             .filter(|(_, addrs)| !addrs.is_empty())
             .take(PEX_PEERS)
+            .collect()
+    }
+}
+
+impl PeerBook {
+    /// What we answer `asker` on `/pex/2`: the records of the peers seen most recently, without it.
+    pub(crate) fn share_signed(&self, asker: &PeerId, records: &HashMap<PeerId, discovery::PeerRecord>) -> SignedPeers {
+        let mut known: Vec<_> = self.peers.iter().filter(|(p, _)| *p != asker).collect();
+        known.sort_by_key(|(_, k)| std::cmp::Reverse(k.last_seen));
+        known
+            .into_iter()
+            .filter_map(|(p, _)| records.get(p).filter(|r| r.fresh() && !r.signed.is_empty()))
+            .take(PEX_PEERS)
+            .map(|r| serde_bytes::ByteBuf::from(r.signed.clone()))
             .collect()
     }
 }
@@ -199,6 +219,25 @@ mod tests {
         }
         assert_eq!(book.peers.len(), REMEMBER);
         assert!(!book.peers.contains_key(&first), "the stalest goes");
+    }
+
+    #[test]
+    fn signed_peer_exchange_passes_on_fresh_records_of_peers_we_saw() {
+        let key = libp2p::identity::Keypair::generate_ed25519;
+        let (with_record, without, asker) = (key(), PeerId::random(), key());
+        let mut book = PeerBook::default();
+        for peer in [with_record.public().to_peer_id(), without, asker.public().to_peer_id()] {
+            book.seen(peer, vec![addr("/ip4/203.0.113.7/tcp/1")]);
+        }
+        let mut records = HashMap::new();
+        for k in [&with_record, &asker] {
+            let (peer, record) = discovery::verify(&discovery::sign(k, &[addr("/ip4/203.0.113.7/tcp/1")])).unwrap();
+            records.insert(peer, record);
+        }
+        let shared = book.share_signed(&asker.public().to_peer_id(), &records);
+        assert_eq!(shared.len(), 1, "not the asker's, and none for a peer without a record");
+        let (peer, record) = discovery::verify(&shared[0]).unwrap();
+        assert_eq!((peer, record.addrs.len()), (with_record.public().to_peer_id(), 1));
     }
 
     #[test]

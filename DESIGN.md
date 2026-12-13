@@ -107,7 +107,7 @@ peers (6, relays included). Every 30 s, and whenever it hears of a new peer, it 
 candidates: peers on its LAN (mDNS) first, then peers with a public address, then peers behind
 relays (hole punching makes those direct). Candidates come from flooded and DHT records, relay
 announcements, the DHT routing table, the `PeerBook` and peer exchange: a node asks each peer it
-connects to for 16 peers from that peer's book, so a newcomer knows many peers after its first
+connects to for 16 peers from that peer's book, as their own signed records (`/pex/2`), so a newcomer knows many peers after its first
 connection. Peers it can't dial, or only reaches
 through a relay, wait 30 min. Gossipsub keeps mesh connections open and prunes beyond 12, so
 the mesh carries records and announcements peer to peer. Relayed-only mesh links stay up until

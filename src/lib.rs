@@ -313,6 +313,7 @@ struct Behaviour {
     metering: request_response::cbor::Behaviour<metering::Request, metering::Response>,
     /// Peer exchange (see `mesh`).
     pex: request_response::cbor::Behaviour<(), mesh::Peers>,
+    pex2: request_response::cbor::Behaviour<(), mesh::SignedPeers>,
     /// Relay announcements and peer records; every node subscribes and forwards. Also speaks
     /// floodsub, which nodes before gossipsub used.
     gossipsub: gossipsub::Behaviour,
@@ -1226,6 +1227,7 @@ fn behaviour(
             request_response::Config::default(),
         ),
         pex: request_response::cbor::Behaviour::new([(mesh::PEX_PROTOCOL, ProtocolSupport::Full)], request_response::Config::default()),
+        pex2: request_response::cbor::Behaviour::new([(mesh::PEX2_PROTOCOL, ProtocolSupport::Full)], request_response::Config::default()),
         gossipsub: {
             let config = gossipsub::ConfigBuilder::default()
                 .support_floodsub()
@@ -1831,8 +1833,12 @@ impl EventLoop {
                     lock(&self.peer_book).seen(peer_id, info.listen_addrs.clone());
                 }
                 // Once per connection, while we look for mesh peers: ask whom it knows.
-                if self.mesh_peers > 0 && !self.identified.contains(&peer_id) && info.protocols.contains(&mesh::PEX_PROTOCOL) {
-                    self.swarm.behaviour_mut().pex.send_request(&peer_id, ());
+                if self.mesh_peers > 0 && !self.identified.contains(&peer_id) {
+                    if info.protocols.contains(&mesh::PEX2_PROTOCOL) {
+                        self.swarm.behaviour_mut().pex2.send_request(&peer_id, ());
+                    } else if info.protocols.contains(&mesh::PEX_PROTOCOL) {
+                        self.swarm.behaviour_mut().pex.send_request(&peer_id, ());
+                    }
                 }
                 // DHT servers advertise the protocol; they go in our routing table.
                 if info.protocols.contains(&discovery::KAD_PROTOCOL)
@@ -1860,6 +1866,7 @@ impl EventLoop {
             }
             BehaviourEvent::Metering(event) => self.on_metering_event(event),
             BehaviourEvent::Pex(event) => self.on_pex_event(event),
+            BehaviourEvent::Pex2(event) => self.on_pex2_event(event),
             BehaviourEvent::Gossipsub(gossipsub::Event::Message { propagation_source, message, .. }) => {
                 if message.topic == discovery::topic().hash() {
                     self.on_peer_record(&message.data);
@@ -2006,6 +2013,26 @@ impl EventLoop {
                 }
                 Err(e) => tracing::debug!(%peer, error = %e, "not dialling for the mesh"),
             }
+        }
+    }
+
+    fn on_pex2_event(&mut self, event: request_response::Event<(), mesh::SignedPeers>) {
+        use request_response::{Event as RrEvent, Message};
+        match event {
+            RrEvent::Message { peer, message: Message::Request { channel, .. }, .. } => {
+                let records = lock(&self.peer_book).share_signed(&peer, &self.peer_records);
+                let _ = self.swarm.behaviour_mut().pex2.send_response(channel, records);
+            }
+            RrEvent::Message { peer, message: Message::Response { response, .. }, .. } => {
+                tracing::debug!(%peer, peers = response.len(), "peer exchange (signed)");
+                // Each is checked like a flooded record: signed by its peer, fresh, newest wins.
+                for signed in response.into_iter().take(mesh::PEX_PEERS) {
+                    self.on_peer_record(&signed);
+                }
+            }
+            RrEvent::OutboundFailure { peer, error, .. } => tracing::debug!(%peer, %error, "peer exchange failed"),
+            RrEvent::InboundFailure { peer, error, .. } => tracing::debug!(%peer, %error, "peer exchange request failed"),
+            RrEvent::ResponseSent { .. } => {}
         }
     }
 

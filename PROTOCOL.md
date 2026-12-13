@@ -460,12 +460,19 @@ the DHT routing table). If that fails, it takes the cached flooded record or loo
 the DHT, and dials what it finds. Relay circuits are dialled first, then public, private and
 loopback addresses; DCUtR upgrades a relayed connection to a direct one.
 
-**Peer exchange**, `/libp2p-rtc/pex/1`, is a libp2p request-response protocol with CBOR bodies.
-The request is `null`. The answer is up to 16 `[peer id, [address, ...]]` pairs from the
-responder's peer book: the most recently seen peers, without the asker, on circuit, public and DNS
-addresses only. The pairs aren't signed. Dials authenticate the peer id, so a wrong address only
-fails. Nodes looking for mesh peers ask once per connection and keep at most 8 addresses for each
-of 16 peers.
+**Peer exchange** is a libp2p request-response protocol with CBOR bodies. The request is `null`.
+Nodes looking for mesh peers ask once per connection, on `/2` if the peer speaks it; every node
+answers both.
+
+- **`/libp2p-rtc/pex/2`:** the answer is up to 16 signed peer records (byte strings, the same
+  envelopes as above) of the most recently seen peers in the responder's peer book, without the
+  asker. Peers it has no fresh record for are left out. Each is checked like a flooded record:
+  signed by its peer, fresh, and kept only if newer than what we have. Nobody can make a node
+  believe addresses a peer never claimed.
+- **`/libp2p-rtc/pex/1`**, for older nodes: up to 16 `[peer id, [address, ...]]` pairs from the
+  same peers, on circuit, public and DNS addresses only. The pairs aren't signed. Dials
+  authenticate the peer id, so a wrong address only fails. A node keeps at most 8 addresses
+  for each of 16 peers.
 
 A node's record (flood, DHT) names at most 32 of its addresses, in that order, with IPv4
 and IPv6, QUIC and TCP taking turns within each class: hosts with many IPv6 addresses would
