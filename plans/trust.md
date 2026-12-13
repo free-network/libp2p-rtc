@@ -139,7 +139,9 @@ envelopes attached. Those flags count for everyone, trusted or not.
    can be pinned on a relay: reservations accepted or refused while connected, replicate streams
    taken, refused (`full`/`off`) or cut while the connection stays up, and proof-of-work
    credited, short-changed or rejected. Circuits failing and replicator frames dropped aren't
-   scored yet: from one node they look the same as an offline peer or a slow reader.
+   scored from ordinary traffic: from one node they look the same as an offline peer or a slow
+   reader. The node's own tests score them instead (`plans/relay-selection.md`, §4: helpers dial
+   us through our relays; publishers' canaries).
 2. **Trust edges (built)** in rtc-node's admin UI (with a graph of the web of trust) and
    `trust.json`, the trust exchange, transitive weights. A node fetches a trusted peer's edges
    when it connects to it and every 10 minutes, connecting if need be.

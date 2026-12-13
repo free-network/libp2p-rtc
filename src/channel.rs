@@ -94,7 +94,16 @@ impl Node {
     /// [`Node::open_raw`] on a connection `policy` allows (see [`Node::connect_with`]).
     pub async fn open_raw_with(&self, peer: PeerId, protocol: &str, policy: TorPolicy) -> Result<RawStream> {
         let stream = self.open_stream(peer, parse_protocol(protocol)?, policy).await?;
-        Ok(RawStream { peer, stream, meter: self.meter.clone(), _tag: self.tag(peer, protocol) })
+        Ok(RawStream { peer, connection: None, stream, meter: self.meter.clone(), _tag: self.tag(peer, protocol) })
+    }
+
+    /// A raw stream on `protocol` on one particular connection to `peer`.
+    pub(crate) async fn open_raw_on(&self, peer: PeerId, connection: libp2p::swarm::ConnectionId, protocol: &str) -> Result<RawStream> {
+        let stream = self.streams.clone().open_stream_on(connection, parse_protocol(protocol)?).await.map_err(|e| match e {
+            libp2p_stream::OpenStreamError::UnsupportedProtocol(p) => Error::UnsupportedProtocol(p.to_string()),
+            e => Error::OpenChannel(e.to_string()),
+        })?;
+        Ok(RawStream { peer, connection: Some(connection), stream, meter: self.meter.clone(), _tag: self.tag(peer, protocol) })
     }
 
     /// With [`TorPolicy::Auto`], on any connection (dialling if there's none); otherwise on an
@@ -136,7 +145,7 @@ async fn accept_loop(node: WeakNode, protocol: StreamProtocol, mut incoming: lib
             // Raw streams of an app that dropped its handle are dropped (reset).
             Some((Sink::Raw(tx), _)) => {
                 let _tag = node.tag(peer, protocol.to_string());
-                let _ = tx.try_send(RawStream { peer, stream, meter: node.meter.clone(), _tag });
+                let _ = tx.try_send(RawStream { peer, connection: Some(connection), stream, meter: node.meter.clone(), _tag });
             }
             // Message channels may be resumes of open ones even after unregistering.
             Some((Sink::Messages(tx), policy)) => {
@@ -175,6 +184,8 @@ impl IncomingStreams {
 /// A raw libp2p stream, counted in [`crate::Status::traffic`] and relay receipts.
 pub struct RawStream {
     peer: PeerId,
+    /// The connection it runs on, where known.
+    pub(crate) connection: Option<libp2p::swarm::ConnectionId>,
     stream: Stream,
     meter: Shared<Meter>,
     _tag: Tag,

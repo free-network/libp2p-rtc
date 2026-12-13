@@ -218,7 +218,11 @@ not payment:
 - **Relay trust (`plans/trust.md`).** Built: nodes score relays from their own measurements
   (reservations refused, replicate streams cut, proof-of-work not credited), demote bad ones
   and stop using very bad ones until the evidence fades; users block relays by hand (admin UI,
-  `Node::block_relay`, the web SDK's `blockRelay`). Built too: the user (never an app) trusts
+  `Node::block_relay`, the web SDK's `blockRelay`). Nodes also test their reservations, after
+  I2P's tunnel tests: a directly connected peer dials them through the relay and sends a nonce,
+  and two such helpers must agree before a failure counts (`src/relaytest.rs`); publishers with
+  two or more relays listen to their own stream through each and blame a relay that drops frames
+  another delivers. Built too: the user (never an app) trusts
   peers to judge relays: signed trust edges, counted up to 2 hops, shown only to peers that
   prove they trust the node (`src/wot.rs`, the admin UI's web-of-trust graph). And signed flags
   about bad relays on a topic, each node counting only those from peers it trusts (a relay signing

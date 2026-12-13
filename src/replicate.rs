@@ -76,6 +76,10 @@ const HEADER_SEQ: u64 = 1 << 63;
 const MIRROR: u8 = 11;
 /// Most mirrors a publication asks for.
 pub const MAX_MIRRORS: usize = 8;
+/// How often a publisher listens to its own stream through its relays by default (see
+/// [`PublishOptions::canary_every`]), and for how long.
+const CANARY_EVERY: Duration = Duration::from_secs(10 * 60);
+pub const CANARY_FOR: Duration = Duration::from_secs(30);
 
 type Id = [u8; 16];
 
@@ -464,6 +468,57 @@ async fn reap(hub: Weak<Mutex<Hub>>, fill: Arc<std::sync::atomic::AtomicU8>) {
     }
 }
 
+/// Listens to our own stream through each of `relays` for [`CANARY_FOR`] (plans/relay-selection.md,
+/// §4): we're both ends, so a relay that drops frames another delivers is to blame. Counts against
+/// each relay that lost frames while another lost none and got some, and for each that lost none.
+/// Frames every relay lost are our side's (or the stream's): no verdict.
+async fn canary(node: Node, ticket: Ticket, relays: Vec<(PeerId, Vec<Multiaddr>)>) {
+    let listen = |relay: PeerId, addrs: Vec<Multiaddr>| {
+        let (node, ticket) = (node.clone(), Ticket { relays: addrs, ..ticket.clone() });
+        async move {
+            let Ok(mut sub) = node.subscribe(&ticket).await else { return (relay, None) };
+            let (mut got, mut lost) = (0u64, 0u64);
+            let _ = rt::timeout(CANARY_FOR, async {
+                while let Some(Ok(frame)) = sub.next().await {
+                    match frame {
+                        Frame::Data(_) => got += 1,
+                        Frame::Gap(n) => lost += n,
+                        Frame::Header(_) => {}
+                    }
+                }
+            })
+            .await;
+            (relay, Some((got, lost)))
+        }
+    };
+    let heard = futures::future::join_all(relays.into_iter().map(|(r, a)| listen(r, a))).await;
+    let mut book = lock(&node.relay_book);
+    for (relay, delivered) in judge(&heard) {
+        if !delivered {
+            tracing::info!(%relay, "relay dropped frames of our stream that another delivered");
+        }
+        book.record(&relay, if delivered { Ok(()) } else { Err(crate::autorelay::Bad::Failed) });
+    }
+}
+
+/// What canaries tell of each relay, from the frames each got and lost (`None`: couldn't
+/// subscribe): `true` for a clean one, `false` for one that lost frames while another was clean.
+/// Without a clean one there's nothing to compare with: no verdicts.
+fn judge(heard: &[(PeerId, Option<(u64, u64)>)]) -> Vec<(PeerId, bool)> {
+    let clean = |o: &Option<(u64, u64)>| matches!(o, Some((got, 0)) if *got > 0);
+    if !heard.iter().any(|(_, o)| clean(o)) {
+        return Vec::new();
+    }
+    heard
+        .iter()
+        .filter_map(|(relay, o)| match o {
+            Some((_, lost)) if *lost > 0 => Some((*relay, false)),
+            o if clean(o) => Some((*relay, true)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A relay's subnets and its operator family, from the relay book or its announcement.
 fn relay_groups(
     book: &HashMap<PeerId, crate::autorelay::KnownRelay>,
@@ -849,11 +904,15 @@ pub struct PublishOptions {
     /// to, for more subscribers than those take. They're in the ticket too; we upload once per
     /// relay in `relays` either way.
     pub mirrors: usize,
+    /// How often, with 2 or more relays, to listen to our own stream through each of them for
+    /// [`CANARY_FOR`], and count the frames one relay drops while another delivers them against
+    /// it (plans/relay-selection.md, §4); `None` never does.
+    pub canary_every: Option<Duration>,
 }
 
 impl Default for PublishOptions {
     fn default() -> Self {
-        Self { relays: 1, candidates: Vec::new(), mirrors: 0 }
+        Self { relays: 1, candidates: Vec::new(), mirrors: 0, canary_every: Some(CANARY_EVERY) }
     }
 }
 
@@ -962,6 +1021,7 @@ impl Node {
         let (ticket_tx, ticket_rx) = watch::channel(ticket);
         let (tx, rx) = mpsc::channel(crate::WINDOW);
         let (subscribers_tx, subscribers_rx) = watch::channel(HashSet::new());
+        let options_canary = options.canary_every.map(|every| rt::Instant::now() + every);
         let task = PublishTask {
             node: self.downgrade(),
             id,
@@ -973,6 +1033,7 @@ impl Node {
             subscriptions: HashMap::new(),
             subscribers: subscribers_tx,
             header: None,
+            next_canary: options_canary,
         };
         rt::spawn(task.run(rx));
         Ok(Publication { tx, ticket: ticket_rx, subscribers: subscribers_rx, cipher: cipher(&key), epoch, seq: 0, headers: 0 })
@@ -1167,6 +1228,8 @@ struct PublishTask {
     subscribers: watch::Sender<HashSet<PeerId>>,
     /// The latest header, sealed: every relay that speaks `/2` gets it, new ones too.
     header: Option<Vec<u8>>,
+    /// When to listen to our own stream through our relays next (see [`canary`]).
+    next_canary: Option<rt::Instant>,
 }
 
 impl PublishTask {
@@ -1197,8 +1260,9 @@ impl PublishTask {
                         }
                         self.drop_link(relay);
                     }
-                    // Our mirrors subscribe to our relays: they aren't listeners.
-                    LinkEvent::Joined { peer, .. } | LinkEvent::Left { peer, .. } if self.links.iter().any(|l| l.relay == peer) => {}
+                    // Our mirrors subscribe to our relays, and our canaries are us: not listeners.
+                    LinkEvent::Joined { peer, .. } | LinkEvent::Left { peer, .. }
+                        if self.links.iter().any(|l| l.relay == peer) || peer == self.ticket.borrow().publisher => {}
                     LinkEvent::Joined { relay, peer } => {
                         *self.subscriptions.entry((relay, peer)).or_default() += 1;
                         self.update_subscribers();
@@ -1213,6 +1277,15 @@ impl PublishTask {
                         self.update_subscribers();
                     }
                 },
+            }
+            if let (Some(due), Some(every)) = (self.next_canary, self.options.canary_every)
+                && due <= rt::Instant::now()
+            {
+                self.next_canary = Some(rt::Instant::now() + every);
+                let relays: Vec<(PeerId, Vec<Multiaddr>)> = self.links.iter().map(|l| (l.relay, l.addrs.clone())).collect();
+                if let (true, Some(node)) = (relays.len() >= 2, self.node.upgrade()) {
+                    rt::spawn(canary(node, self.ticket.borrow().clone(), relays));
+                }
             }
             let (uploads, mirrors) = self.links.iter().fold((0, 0), |(u, m), l| if l.mirror { (u, m + 1) } else { (u + 1, m) });
             let short = uploads < self.options.relays.max(1) || mirrors < self.options.mirrors.min(MAX_MIRRORS);
@@ -1439,6 +1512,14 @@ impl SubscribeTask {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn canaries_blame_a_relay_only_next_to_a_clean_one() {
+        let (a, b, c) = (PeerId::random(), PeerId::random(), PeerId::random());
+        assert_eq!(judge(&[(a, Some((100, 0))), (b, Some((90, 10))), (c, None)]), vec![(a, true), (b, false)]);
+        assert!(judge(&[(a, Some((90, 10))), (b, Some((80, 20)))]).is_empty(), "both lost frames: our side");
+        assert!(judge(&[(a, Some((0, 0))), (b, Some((0, 3)))]).is_empty(), "nothing delivered");
+    }
+
     use super::*;
 
     #[test]

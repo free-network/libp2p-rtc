@@ -356,7 +356,7 @@ async fn new_subscribers_get_the_header_first() {
 async fn a_mirror_relay_copies_the_stream_from_the_one_we_upload_to() {
     let ((a, a_addr), (b, b_addr)) = (relay(generous()).await, relay(generous()).await);
     let publisher = node().await;
-    let options = PublishOptions { relays: 1, candidates: vec![a_addr.clone(), b_addr.clone()], mirrors: 1 };
+    let options = PublishOptions { relays: 1, candidates: vec![a_addr.clone(), b_addr.clone()], mirrors: 1, ..PublishOptions::default() };
     let mut publication = timeout(T, publisher.publish(options)).await.expect("timed out").unwrap();
     let ticket = publication.ticket();
     assert_eq!(ticket.relays, vec![a_addr.clone(), b_addr.clone()], "the mirror is in the ticket");

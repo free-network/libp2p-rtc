@@ -45,6 +45,9 @@ const OFFLINE_AFTER: Duration = Duration::from_secs(60);
 /// How many relays to stay connected to, to hear announcements and have reservations ready.
 const STAY_CONNECTED: usize = 3;
 const TICK: Duration = Duration::from_secs(10);
+/// How often each reservation is tested by default, plus up to a third more at random (I2P
+/// randomizes its tunnel tests the same way, so they don't line up).
+const TEST_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Most relays we take from announcements per subnet or family (plans/relay-selection.md, §1);
 /// bootstrap relays and relays we've reached don't count against it.
 const PER_GROUP: usize = 4;
@@ -62,6 +65,9 @@ pub struct AutoRelay {
     pub book: RelayBook,
     /// Reservations to hold while we aren't publicly reachable.
     pub reservations: usize,
+    /// How often to test that each relay we're reserved on carries circuits to us, through a
+    /// peer we're directly connected to (plans/relay-selection.md, §4); `None` never does.
+    pub test_every: Option<Duration>,
 }
 
 impl Default for AutoRelay {
@@ -70,6 +76,7 @@ impl Default for AutoRelay {
             bootstrap: BOOTSTRAP_RELAYS.iter().map(|a| a.parse().expect("valid bootstrap address")).collect(),
             book: RelayBook::default(),
             reservations: 2,
+            test_every: Some(TEST_EVERY),
         }
     }
 }
@@ -392,6 +399,7 @@ pub(crate) fn spawn(
     config: AutoRelay,
     events: mpsc::UnboundedReceiver<Event>,
     app: mpsc::UnboundedSender<Event>,
+    tests: crate::relaytest::Pending,
 ) {
     {
         let mut book = lock(&node.relay_book);
@@ -400,7 +408,15 @@ pub(crate) fn spawn(
             book.add_bootstrap(addr);
         }
     }
-    let manager = Manager { node, target: config.reservations, busy: Arc::default(), asked: None };
+    let manager = Manager {
+        node,
+        target: config.reservations,
+        busy: Arc::default(),
+        asked: None,
+        test_every: config.test_every,
+        next_test: HashMap::new(),
+        tests,
+    };
     crate::rt::spawn(manager.run(events, app));
 }
 
@@ -411,6 +427,10 @@ struct Manager {
     busy: Shared<HashSet<PeerId>>,
     /// When we last asked peers for relays.
     asked: Option<crate::rt::Instant>,
+    test_every: Option<Duration>,
+    /// When to test each reservation next.
+    next_test: HashMap<PeerId, crate::rt::Instant>,
+    tests: crate::relaytest::Pending,
 }
 
 impl Manager {
@@ -527,6 +547,9 @@ impl Manager {
             }
         }
 
+        // Offline, helpers can't reach the relay either: they say so, which gives no verdict.
+        self.test_reservations(node, &status, &candidates);
+
         // Stay in touch with a few relays: announcements reach us through them.
         let in_touch = candidates.iter().filter(|(r, _)| connected.contains(r) || !self.idle(r)).count();
         let unreached = candidates.iter().filter(|(r, k)| !connected.contains(r) && self.idle(r) && !k.backing_off(now));
@@ -552,6 +575,62 @@ impl Manager {
             self.attempt(node, relay, false, move |node, relay| async move { buy(&node, relay, debt).await });
         }
         Ok(())
+    }
+
+    /// Tests the reservations that are due (see [`crate::relaytest`]): a pass is a good event for
+    /// the relay, a failure two helpers agree on a bad one. A relay carrying a circuit to or from
+    /// us right now is plainly working and isn't tested (I2P skips tunnels with recent traffic).
+    fn test_reservations(&mut self, node: &Node, status: &crate::Status, candidates: &[(PeerId, KnownRelay)]) {
+        let Some(every) = self.test_every else { return };
+        let now = crate::rt::Instant::now();
+        let reserved: HashSet<PeerId> = status.reservations.iter().copied().collect();
+        self.next_test.retain(|r, _| reserved.contains(r));
+        for (relay, known) in candidates.iter().filter(|(r, _)| reserved.contains(r)) {
+            let jitter = Duration::from_millis(crate::random_u64() % (every.as_millis() as u64 / 3).max(1));
+            let due = *self.next_test.entry(*relay).or_insert(now + every + jitter);
+            let carrying = status.connections.iter().any(|c| c.kind == crate::ConnectionKind::Relayed { relay: *relay });
+            if due > now || !self.idle(relay) {
+                continue;
+            }
+            self.next_test.insert(*relay, now + every + jitter);
+            if carrying {
+                continue;
+            }
+            let Some(circuit) = known
+                .addrs
+                .iter()
+                .find(|a| !a.iter().any(|p| matches!(p, Protocol::Onion3(_))))
+                .map(|a| a.clone().with(Protocol::P2pCircuit).with(Protocol::P2p(node.peer_id())))
+            else {
+                continue;
+            };
+            // Helpers: peers we're directly connected to, in other subnets than the relay first.
+            let mut seen = HashSet::new();
+            let direct: Vec<_> = status
+                .connections
+                .iter()
+                .filter(|c| c.kind == crate::ConnectionKind::Direct && c.peer != *relay && seen.insert(c.peer))
+                .collect();
+            let helpers: Vec<PeerId> = crate::discovery::diversify(direct, known.groups(), |c| crate::discovery::groups([&c.addr]))
+                .into_iter()
+                .map(|c| c.peer)
+                .take(4)
+                .collect();
+            if helpers.is_empty() {
+                continue;
+            }
+            let tests = self.tests.clone();
+            self.attempt(node, *relay, false, move |node, relay| async move {
+                let verdict = crate::relaytest::test(&node, &tests, relay, circuit, &helpers).await;
+                tracing::debug!(%relay, ?verdict, "tested a reservation");
+                match verdict {
+                    Some(true) => lock(&node.relay_book).record(&relay, Ok(())),
+                    Some(false) => lock(&node.relay_book).record(&relay, Err(Bad::Failed)),
+                    None => {}
+                }
+                Ok(())
+            });
+        }
     }
 
     fn idle(&self, relay: &PeerId) -> bool {

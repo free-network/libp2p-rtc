@@ -33,6 +33,7 @@ pub use wot::{Flag, FlagKind, TrustEdge, TrustGraph};
 pub use announce::Load;
 pub use autorelay::{AutoRelay, KnownRelay, RelayBook, RelayScore, Standing, BOOTSTRAP_RELAYS};
 mod mesh;
+mod relaytest;
 mod wot;
 mod upgrade;
 pub mod graph;
@@ -675,10 +676,11 @@ impl Node {
         if let (Some(nodetrust), Some(cert)) = (config.nodetrust, cert) {
             trust::spawn(node.downgrade(), config.keypair.clone(), nodetrust, cert);
         }
+        let relay_tests = relaytest::Pending::default();
         let event_rx = match config.auto_relay {
             Some(auto_relay) => {
                 let (app, app_rx) = mpsc::unbounded_channel();
-                autorelay::spawn(node.downgrade(), auto_relay, event_rx, app);
+                autorelay::spawn(node.downgrade(), auto_relay, event_rx, app, relay_tests.clone());
                 app_rx
             }
             None => event_rx,
@@ -690,6 +692,7 @@ impl Node {
         }
         if !onion_only {
             probe::serve(&node)?;
+            relaytest::serve(&node, relay_tests)?;
             if let Some(every) = config.tor_upgrade_every {
                 upgrade::spawn(node.downgrade(), every);
             }

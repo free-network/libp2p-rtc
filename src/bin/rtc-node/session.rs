@@ -491,7 +491,7 @@ impl Session {
                 let node = self.node_as(request)?;
                 let ident = Self::parse_as(request)?.unwrap_or(As::Regular);
                 tokio::spawn(async move {
-                    let opened = node.publish(PublishOptions { relays, candidates, mirrors }).await.map(Opened::Publication).map_err(Into::into);
+                    let opened = node.publish(PublishOptions { relays, candidates, mirrors, ..PublishOptions::default() }).await.map(Opened::Publication).map_err(Into::into);
                     let _ = ctl.send(Ctl::Opened { id, protocol: libp2p_rtc::replicate::PROTOCOL.into(), purpose: None, ident, opened });
                 });
             }

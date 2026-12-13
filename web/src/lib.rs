@@ -147,7 +147,7 @@ impl WasmNode {
         let node = self.node.clone();
         future_to_promise(async move {
             let candidates = via.unwrap_or_default().iter().map(|a| a.parse::<Multiaddr>()).collect::<Result<_, _>>().map_err(js_err)?;
-            let options = PublishOptions { relays: relays.unwrap_or(1), candidates, mirrors: mirrors.unwrap_or(0) };
+            let options = PublishOptions { relays: relays.unwrap_or(1), candidates, mirrors: mirrors.unwrap_or(0), ..PublishOptions::default() };
             let publication = node.publish(options).await.map_err(js_err)?;
             let (tickets, subscribers) = (publication.tickets(), publication.subscribers());
             Ok(WasmPublication {

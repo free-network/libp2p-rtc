@@ -492,12 +492,31 @@ The node makes the reachability decisions itself:
 - **Relay scores.** The node scores how each relay treats it: a reservation accepted, a stream
   taken, proof-of-work credited in full count as good; a reservation refused while connected
   (0.5), a replicate stream cut while the connection stays up (1), and proof-of-work rejected or
-  credited short (3) count as bad. The score is (good + 1) / (good + bad + 2), every event's
+  credited short (3) count as bad. So do the node's own tests (below): a pass is good, a
+  failure bad (1). The score is (good + 1) / (good + bad + 2), every event's
   weight halving after 3 days. Below 0.5 with 10 events' weight of evidence a relay is
   **demoted** (ranks last); below 0.2 with 20, the bad events spread over an hour or more, it's
   **flagged** and not used for reservations or publishing until it recovers. The user can
   **block** a relay (admin API, `Node::block_relay`): never used, never forgotten. Relays an app
   names in `publish`'s `via` are used regardless. Design: `plans/trust.md`.
+- **Relay tests**, `/libp2p-rtc/relay-test/1` (after I2P's tunnel tests). About every 10
+  minutes (plus up to a third at random) the node tests each relay it holds a reservation on,
+  unless a circuit runs through it right now. It asks a peer it's directly connected to (a
+  helper; peers in other subnets than the relay first, up to 4) to dial its circuit address
+  through the relay and send a nonce there. Raw streams; each starts with a kind byte:
+  - `1` (ask, on the direct connection): `u16 len (BE) | circuit address bytes | 16-byte
+    nonce`. The helper dials only `/…/p2p/<relay>/p2p-circuit/p2p/<asker>`, each (asker, relay)
+    at most every 10 minutes. It reaches the relay directly, dials the circuit next to its
+    direct connection, sends the nonce on it, and answers one byte: `0` sent, `1` the relay
+    wouldn't carry the circuit, `2` couldn't reach the relay, `3` declined.
+  - `2` (nonce, on the connection through the relay): the 16-byte nonce, then 64 KiB.
+
+  A nonce arriving on a connection the relay carries passes the test. A helper that answered
+  `0` or `1` without one arriving counts as a failure; two helpers failing fail the test, so
+  one lying helper (or one out of credit with the relay) can't. `2` and `3` give no verdict.
+- **Replicator canaries.** A publisher with 2 or more relays listens to its own stream through
+  each of them for 30 s about every 10 minutes. A relay that lost frames while another lost none
+  counts a failure (1), one that lost none a pass; if none was clean, nothing counts.
 - **Web of trust.** The node's user (`trust.json`, the admin UI) trusts peers to judge relays,
   each with a weight from 1 to 100, or distrusts them (0, never signed or shown to anyone). The node signs each as a trust edge (a signed envelope,
   domain `libp2p-rtc-trust`, payload type `/libp2p-rtc/trust/1`, JSON `{truster, trusted,

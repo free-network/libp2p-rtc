@@ -207,3 +207,36 @@ async fn a_full_relay_announces_its_load_and_family() {
     .await
     .expect("the relay never announced it was full");
 }
+
+/// A node has a peer it's directly connected to dial it through its relay; the relay carries the
+/// helper's nonce, which counts for it (plans/relay-selection.md, §4).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_tests_our_reservation_and_the_relay_scores_for_it() {
+    let mut relay_config = config();
+    relay_config.relay = Some(RelayLimits::default());
+    relay_config.relay_only_when_reachable = false;
+    let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
+    let relay_addr: Multiaddr = relay.listen_addrs().await.unwrap().remove(0);
+    relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
+    let (helper, _helper_events) = Node::start(config()).await.unwrap();
+    let helper_addrs = helper.listen_addrs().await.unwrap();
+
+    let mut a_config = config();
+    a_config.hole_punching = false; // keep the test circuit relayed
+    a_config.auto_relay =
+        Some(AutoRelay { bootstrap: vec![relay_addr], reservations: 1, test_every: Some(Duration::from_secs(1)), ..AutoRelay::default() });
+    let (a, _a_events) = Node::start(a_config).await.unwrap();
+    a.dial(helper.peer_id(), helper_addrs).await.unwrap();
+    // Accepting the reservation is one good event; a passed test is another.
+    timeout(T * 2, async {
+        while b_good(&a, relay.peer_id()) < 1.5 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the reservation was never tested");
+}
+
+fn b_good(node: &Node, relay: libp2p_rtc::PeerId) -> f64 {
+    node.relay_book().relays.get(&relay).map_or(0.0, |k| k.score.good)
+}

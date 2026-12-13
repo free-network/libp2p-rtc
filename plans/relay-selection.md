@@ -224,7 +224,7 @@ streams move.
 
 ## Order
 
-Status: §5, §1–3 built.
+Status: §5, §1–3, §4 built.
 
 1. §5: small, local, a bug fix.
 2. §1 and §2–3 together: one change to the announcement (`family`, `load`) and the books.

@@ -154,6 +154,7 @@ First consumer: **Spore** (its radio and data channels).
 | `src/discovery.rs`, `src/mesh.rs` | peer records (gossipsub, DHT, hints), peer exchange, the mesh |
 | `src/announce.rs`, `src/autorelay.rs` | relay announcements, the `RelayBook`, reservations, relay scores |
 | `src/wot.rs` | the web of trust: signed trust edges, weights, the trust exchange |
+| `src/relaytest.rs` | relay tests: helpers dial us through our relays |
 | `src/metering.rs` | receipts, the credit ledger, proof-of-work |
 | `src/replicate.rs` | replicator streams: relay hub, publisher, subscriber, tickets |
 | `src/tor.rs` | the Tor transport on Arti; onion services |
@@ -216,6 +217,7 @@ Everything a node speaks besides libp2p's own:
 | `/libp2p-rtc/metering/1` | request-response | receipts, credit challenges and proofs |
 | `/libp2p-rtc/replicate/2` (`/1`) | stream | replicator streams (`/2`: headers) |
 | `/libp2p-rtc/probe/1` | raw stream | lag probes |
+| `/libp2p-rtc/relay-test/1` | raw stream | a helper dials us through our relay and sends a nonce: tests the reservation |
 | app protocols, e.g. `/spore/radio/1` | stream | channels (`messages`, `live` or `raw` framing) |
 
 Full wire formats: PROTOCOL.md.
@@ -309,7 +311,7 @@ UPnP port mappings make a NATed node directly reachable: a DHT server, and a rel
   not failing → least loaded → most credit left → lowest RTT, **apart**: not two in one /16, /32 or family where others will do.
 - Failed relays back off 30 s → 1 h (5 min while short of reservations), are forgotten after a day of failing (bootstrap relays never).
 - Short of reservations and of relays to try: **ask connected peers** for the announcements they've heard (`relay-exchange/1`).
-- **Relay scores:** good/bad events (refusals, cut streams, short-changed proof-of-work), 3-day half-life; bad relays demoted, very bad flagged; users can block.
+- **Relay scores:** good/bad events (refusals, cut streams, short-changed proof-of-work, **tests**: a helper dials us through the relay every ~10 min; publishers' canaries listen through each relay), 3-day half-life; bad relays demoted, very bad flagged; users can block.
 - No connection to a public address (LAN peers don't count) = offline: nobody is forgotten. Back after > 1 min, every backoff ends and the gap doesn't count.
 
 ---
