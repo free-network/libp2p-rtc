@@ -141,7 +141,7 @@ so browsers dial them directly rather than all crowding onto one relay.
 - **Message channels** are reliable and ordered, with messages up to 16 MiB. They resume after
   the connection breaks: the old stream is replaced by a new one, which may be on a different
   connection. That covers the relayed connection closing after hole punching. A driver task per
-  channel keeps unacknowledged frames, and ACKs mean "read by the app", so the 16-message window
+  channel keeps unacknowledged frames, and ACKs mean "read by the app", so the window (16 messages, 4 MiB)
   bounds memory on both sides. Wire format and resumption: [PROTOCOL.md](PROTOCOL.md).
 - **Raw streams** are the stream's bytes as they are, for other libp2p implementations'
   protocols. They don't resume.

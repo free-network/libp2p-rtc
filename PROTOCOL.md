@@ -62,7 +62,7 @@ back in any order. `hello` must be the first request; anything sent before it is
 
 | op | params | ok |
 |---|---|---|
-| `hello` | `version: 1` | `peerId`, `hint`, `limits: {maxMessage, window}` |
+| `hello` | `version: 1` | `peerId`, `hint`, `limits: {maxMessage, window, windowBytes}` |
 | `get_node_hint` | | `hint` |
 | `register` | `protocol`, `framing?`, `purpose?` | `{}` |
 | `unregister` | `protocol` | `{}` |
@@ -121,7 +121,8 @@ have to act on them.
 
 - **Client → node: credit.** Each channel starts with `window` frames of credit (16). The node
   returns credit once a frame has entered the channel's send window, which only has room after
-  the peer's app has read earlier messages. Sending a frame without credit is a protocol error,
+  the peer's app has read earlier messages: at most `window` messages and `windowBytes` (4 MiB)
+  unread, though a larger message goes alone. Sending a frame without credit is a protocol error,
   and the node closes the session. A channel holds at most `window` frames from the client
   plus `window` unacknowledged messages.
 - **Node → client: no credit.** The node writes as fast as the client reads. A slow client stalls
@@ -150,7 +151,7 @@ picks the identities it uses in `hello`:
 → {"id":1,"op":"hello","version":2,"regular":{"tor":true},"onionOnly":true}
 ← {"id":1,"ok":{"regular":{"peerId":"12D3…A","hint":"rtc1.…"},
                 "onion":{"peerId":"12D3…B","hint":"rtc1.…"},
-                "limits":{"maxMessage":16777216,"window":16}}}
+                "limits":{"maxMessage":16777216,"window":16,"windowBytes":4194304}}}
 ```
 
 - **`regular`**: the node's own identity. `{"tor": true}` (the default) uses Tor as the last
@@ -359,10 +360,11 @@ The stream carries frames of the form `u8 type | u32 BE length | body`:
 - DATA and FIN frames are numbered implicitly per direction from 0. FIN counts as a frame. The
   numbering continues across streams.
 - The sender keeps every DATA and FIN frame until it's acknowledged, and has at most `window`
-  unacknowledged DATA frames.
+  (16) unacknowledged DATA frames holding at most `windowBytes` (4 MiB); a larger message goes
+  out alone.
 - The receiver acknowledges frames once its app has *read* them, not on arrival. That way the
   sender's window also bounds what waits unread at the receiver. It sends ACK at least every
-  `window / 2` frames, and as soon as its app has read everything that arrived.
+  `window / 2` frames or `windowBytes / 2` bytes read, and as soon as its app has read everything that arrived.
 - The channel ends cleanly once both sides have sent FIN and had it acknowledged, and have
   acknowledged the other's FIN. Each side then closes its half of the stream.
 - Like TCP, DATA that arrives after the app dropped its reader is answered with RESET.
@@ -617,7 +619,7 @@ hours in which at least 3 reporters ran it.
 
 ```
 → {"id":1,"op":"hello","version":1}
-← {"id":1,"ok":{"peerId":"12D3A…","hint":"rtc1.CiQIARIg…","limits":{"maxMessage":16777216,"window":16}}}
+← {"id":1,"ok":{"peerId":"12D3A…","hint":"rtc1.CiQIARIg…","limits":{"maxMessage":16777216,"window":16,"windowBytes":4194304}}}
 → {"id":2,"op":"register","protocol":"/spore/radio/1"}
 ← {"id":2,"ok":{}}
 → {"id":3,"op":"open","peer":"12D3B…","protocol":"/spore/radio/1","hint":"rtc1.…"}   // hint optional

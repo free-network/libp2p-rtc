@@ -427,7 +427,7 @@ One libp2p stream per channel, so libp2p negotiates the protocol. Frames: `u8 ty
 | `3` FIN | the sender sends no more |
 | `4` RESET | abort |
 
-- ACK means *read by the app*, not *arrived*: the **16-frame window** bounds memory on both sides.
+- ACK means *read by the app*, not *arrived*: the **window: 16 frames, 4 MiB** bounds memory on both sides (a bigger message goes alone).
 - `raw` framing: the stream's bytes as they are, for other libp2p implementations. No resumption.
 - No unordered/unreliable options: QUIC streams don't block each other, which is why WebRTC needs them.
 

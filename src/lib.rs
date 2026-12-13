@@ -37,7 +37,7 @@ pub use mesh::{KnownPeer, PeerBook};
 mod channel;
 pub use channel::{
     Channel, ChannelReader, ChannelState, ChannelWriter, CloseReason, IncomingChannels, IncomingStreams, RawStream,
-    RESUME_TIMEOUT, WINDOW,
+    RESUME_TIMEOUT, WINDOW, WINDOW_BYTES,
 };
 pub mod metering;
 pub mod probe;

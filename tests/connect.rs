@@ -371,6 +371,30 @@ async fn channels_resume_after_the_connection_breaks() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn unread_bytes_are_bounded_as_well_as_messages() {
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+    let (_, mut a_write) = a_ch.split();
+
+    // B doesn't read: 1 MiB messages fill WINDOW_BYTES long before WINDOW messages.
+    let mib = vec![1u8; 1024 * 1024];
+    let mut sent = 0;
+    while a_write.try_send(&mib).unwrap() {
+        sent += 1;
+    }
+    assert_eq!(sent, libp2p_rtc::WINDOW_BYTES / mib.len());
+    // Reading half of it acknowledges it, and makes room again.
+    for _ in 0..sent / 2 {
+        timeout(T, b_ch.recv()).await.unwrap().unwrap().unwrap();
+    }
+    timeout(T, a_write.send(&mib)).await.expect("room again").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reset_reaches_the_peer() {
     let (a, _a_events) = Node::start(config()).await.unwrap();
     let (b, _b_events) = Node::start(config()).await.unwrap();

@@ -9,7 +9,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures::{AsyncReadExt, AsyncWriteExt, SinkExt, StreamExt};
 use libp2p_rtc::{
     Channel, ChannelState, CloseReason, Error, Frame, Node, PeerId, PublishOptions, Publication, RawStream, Subscription, Ticket, TorPolicy,
-    MAX_MESSAGE, WINDOW,
+    MAX_MESSAGE, WINDOW, WINDOW_BYTES,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -372,7 +372,7 @@ impl Session {
                 if self.hello {
                     return Err(api_error("bad_request", "hello was already sent"));
                 }
-                let limits = json!({ "maxMessage": MAX_MESSAGE, "window": WINDOW });
+                let limits = json!({ "maxMessage": MAX_MESSAGE, "window": WINDOW, "windowBytes": WINDOW_BYTES });
                 if self.version == 1 {
                     self.regular = Some(Regular { node: node.clone(), policy: TorPolicy::Auto });
                     self.hello = true;
@@ -549,7 +549,7 @@ impl Session {
         }
         self.hello = true;
         let mut ok = self.identities().await?;
-        ok["limits"] = json!({ "maxMessage": MAX_MESSAGE, "window": WINDOW });
+        ok["limits"] = json!({ "maxMessage": MAX_MESSAGE, "window": WINDOW, "windowBytes": WINDOW_BYTES });
         Ok(ok)
     }
 

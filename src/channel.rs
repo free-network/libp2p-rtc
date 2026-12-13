@@ -217,6 +217,14 @@ impl AsyncWrite for RawStream {
 
 /// Messages a channel's sender may have in flight before the peer's app has read them.
 pub const WINDOW: usize = 16;
+/// Bytes of unacknowledged messages a channel sends ahead, alongside [`WINDOW`]. A larger message
+/// still goes, alone.
+pub const WINDOW_BYTES: usize = 4 * 1024 * 1024;
+
+/// What a message takes of [`WINDOW_BYTES`].
+fn byte_permits(len: usize) -> u32 {
+    len.min(WINDOW_BYTES) as u32
+}
 /// How long a channel waits to be resumed after its stream broke.
 pub const RESUME_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the other side has to answer HELLO.
@@ -464,6 +472,8 @@ async fn refuse(mut stream: Stream, peer: PeerId, meter: &Shared<Meter>) {
 /// The app's side of a channel; the driver task does the rest.
 struct Consumed {
     count: AtomicU64,
+    /// Bytes of the DATA counted in `count`.
+    bytes: AtomicU64,
     notify: Notify,
 }
 
@@ -540,7 +550,10 @@ impl ChannelReader {
             return Ok(None);
         }
         let item = self.inbound.recv().await;
-        if item.is_some() {
+        if let Some(item) = &item {
+            if let Inbound::Data(message) = item {
+                self.consumed.bytes.fetch_add(message.len() as u64, Ordering::Relaxed);
+            }
             self.consumed.count.fetch_add(1, Ordering::Relaxed);
             self.consumed.notify.notify_one();
         }
@@ -568,12 +581,15 @@ pub struct ChannelWriter {
     protocol: StreamProtocol,
     outbound: mpsc::UnboundedSender<Outbound>,
     credit: Arc<Semaphore>,
+    /// Of [`WINDOW_BYTES`].
+    bytes: Arc<Semaphore>,
     state: watch::Receiver<ChannelState>,
     closed: bool,
 }
 
 impl ChannelWriter {
-    /// Queues one message; waits while [`WINDOW`] messages are unread by the peer's app.
+    /// Queues one message; waits while [`WINDOW`] messages or [`WINDOW_BYTES`] are unread by the
+    /// peer's app.
     pub async fn send(&mut self, message: &[u8]) -> Result<()> {
         if message.len() > MAX_MESSAGE {
             return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "message too large")));
@@ -582,7 +598,10 @@ impl ChannelWriter {
             return Err(Error::Channel(CloseReason::Closed));
         }
         let permit = self.credit.acquire().await.map_err(|_| self.ended())?;
-        permit.forget(); // returned by the driver when the peer acknowledges the message
+        let bytes = self.bytes.acquire_many(byte_permits(message.len())).await.map_err(|_| self.ended())?;
+        // Returned by the driver when the peer acknowledges the message.
+        permit.forget();
+        bytes.forget();
         self.outbound.send(Outbound::Data(message.to_vec())).map_err(|_| self.ended())
     }
 
@@ -595,10 +614,14 @@ impl ChannelWriter {
         if self.closed {
             return Err(Error::Channel(CloseReason::Closed));
         }
-        match self.credit.try_acquire() {
-            Ok(permit) => permit.forget(),
-            Err(tokio::sync::TryAcquireError::NoPermits) => return Ok(false),
-            Err(tokio::sync::TryAcquireError::Closed) => return Err(self.ended()),
+        use tokio::sync::TryAcquireError::Closed;
+        match (self.credit.try_acquire(), self.bytes.try_acquire_many(byte_permits(message.len()))) {
+            (Ok(permit), Ok(bytes)) => {
+                permit.forget();
+                bytes.forget();
+            }
+            (Err(Closed), _) | (_, Err(Closed)) => return Err(self.ended()),
+            _ => return Ok(false),
         }
         self.outbound.send(Outbound::Data(message.to_vec())).map_err(|_| self.ended())?;
         Ok(true)
@@ -686,6 +709,9 @@ struct Driver {
     outbound: mpsc::UnboundedReceiver<Outbound>,
     inbound: mpsc::UnboundedSender<Inbound>,
     credit: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+    /// `consumed.bytes` when we last sent ACK.
+    bytes_acked_to_peer: u64,
     state: watch::Sender<ChannelState>,
     attach: mpsc::Receiver<Attach>,
 }
@@ -696,13 +722,14 @@ impl Driver {
         let (inbound, inbound_rx) = mpsc::unbounded_channel();
         let (attach_tx, attach) = mpsc::channel(2);
         let (state, state_rx) = watch::channel(ChannelState::Open);
-        let consumed = Arc::new(Consumed { count: AtomicU64::new(0), notify: Notify::new() });
+        let consumed = Arc::new(Consumed { count: AtomicU64::new(0), bytes: AtomicU64::new(0), notify: Notify::new() });
         let credit = Arc::new(Semaphore::new(WINDOW));
+        let bytes = Arc::new(Semaphore::new(WINDOW_BYTES));
         let _tag = node.tag(peer, protocol.to_string());
         lock(&node.resumable).channels.insert(id, (peer, policy, attach_tx));
         let channel = Channel {
             reader: ChannelReader { inbound: inbound_rx, consumed: consumed.clone(), state: state_rx.clone(), finished: false },
-            writer: ChannelWriter { peer, protocol: protocol.clone(), outbound: outbound_tx, credit: credit.clone(), state: state_rx, closed: false },
+            writer: ChannelWriter { peer, protocol: protocol.clone(), outbound: outbound_tx, credit: credit.clone(), bytes: bytes.clone(), state: state_rx, closed: false },
         };
         let driver = Driver {
             _tag,
@@ -724,6 +751,8 @@ impl Driver {
             outbound,
             inbound,
             credit,
+            bytes,
+            bytes_acked_to_peer: 0,
             state,
             attach,
         };
@@ -755,6 +784,7 @@ impl Driver {
         lock(&self.node.resumable).channels.remove(&self.id);
         self.state.send_replace(ChannelState::Closed(end));
         self.credit.close();
+        self.bytes.close();
     }
 
     /// Takes over `stream`: HELLO if we're the acceptor, then resend what the peer is missing.
@@ -799,7 +829,10 @@ impl Driver {
     fn drop_acked(&mut self, upto: u64) {
         while self.base < upto {
             match self.unacked.pop_front() {
-                Some(Sent::Data(_)) => self.credit.add_permits(1),
+                Some(Sent::Data(message)) => {
+                    self.credit.add_permits(1);
+                    self.bytes.add_permits(byte_permits(message.len()) as usize);
+                }
                 Some(Sent::Fin) => {}
                 None => break, // the peer claims more than we sent; ignore the excess
             }
@@ -912,12 +945,14 @@ impl Driver {
         }
     }
 
-    /// Acknowledges what the app has read, every half window or once it has caught up.
+    /// Acknowledges what the app has read, every half window (in messages or bytes) or once it
+    /// has caught up.
     async fn ack(&mut self, link: &mut Link) -> std::io::Result<()> {
-        let consumed = self.consumed.count.load(Ordering::Relaxed);
-        if consumed > self.acked_to_peer && (consumed - self.acked_to_peer >= WINDOW as u64 / 2 || consumed == self.received) {
+        let (consumed, bytes) = (self.consumed.count.load(Ordering::Relaxed), self.consumed.bytes.load(Ordering::Relaxed));
+        let half = consumed - self.acked_to_peer >= WINDOW as u64 / 2 || bytes - self.bytes_acked_to_peer >= WINDOW_BYTES as u64 / 2;
+        if consumed > self.acked_to_peer && (half || consumed == self.received) {
             write_frame(&mut link.write, &Frame::Ack(consumed), self.peer, &self.node.meter).await?;
-            self.acked_to_peer = consumed;
+            (self.acked_to_peer, self.bytes_acked_to_peer) = (consumed, bytes);
         }
         Ok(())
     }
