@@ -183,7 +183,7 @@ pub struct Config {
     /// Peers from a previous run (see [`Node::peer_book`]); persist it to find the network again
     /// even when the bootstrap relays are down.
     pub peers: PeerBook,
-    /// Peers the node's user trusts to judge relays, and how much (1 to 100): see
+    /// Peers the node's user trusts to judge relays, and how much (1 to 100; 0 distrusts): see
     /// [`Node::set_trust`] and plans/trust.md.
     pub trust: std::collections::BTreeMap<PeerId, u8>,
     /// `Some` lets the node pick relays, reserve on them while it isn't publicly reachable, and
@@ -895,8 +895,9 @@ impl Node {
         lock(&self.wot).graph()
     }
 
-    /// Trusts `peer` to judge relays with `weight` (1 to 100), or stops trusting it (`None` or
-    /// 0). This is the user's decision, not an app's. Fetches its edges soon after.
+    /// Trusts `peer` to judge relays with `weight` (1 to 100), distrusts it (0: it counts for
+    /// nothing, even when peers we trust trust it; kept local) or forgets it (`None`). This is
+    /// the user's decision, not an app's. Fetches its edges soon after.
     pub fn set_trust(&self, peer: PeerId, weight: Option<u8>) {
         lock(&self.wot).set(peer, weight);
         if weight.unwrap_or(0) > 0 {

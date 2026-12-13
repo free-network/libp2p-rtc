@@ -374,7 +374,7 @@ function renderTrust(status) {
     trusted.length ? h('table', {},
       h('thead', {}, h('tr', {}, ['Peer', 'Weight', 'Trusts', ''].map((t) => h('th', {}, t)))),
       h('tbody', {}, trusted.map((peer) => {
-        const w = h('input', { type: 'number', min: 1, max: 100, value: trust.trusted[peer], style: 'width:4.5rem' });
+        const w = h('input', { type: 'number', min: 0, max: 100, value: trust.trusted[peer], style: 'width:4.5rem' });
         const theirs = trust.edges.filter((e) => e.truster === peer).length;
         return h('tr', {},
           h('td', { class: 'mono', title: peer }, shortId(peer)),
@@ -382,15 +382,16 @@ function renderTrust(status) {
           h('td', { title: 'edges it showed us' }, String(theirs)),
           h('td', {}, h('button', { onclick: () => setTrust(peer, null) }, 'Remove')));
       }))) : h('p', { class: 'empty' }, 'Nobody yet.'),
-    h('p', { class: 'muted' }, 'Trust a peer to judge relays, 1 to 100. Only you set this, here or in trust.json; apps can’t.'),
+    h('p', { class: 'muted' }, 'Trust a peer to judge relays, 1 to 100. Your weight for a peer wins over what peers you trust say of it; 0 means it counts for nothing (kept to yourself). Only you set this, here or in trust.json; apps can’t.'),
     h('div', { class: 'row' }, h('div', { style: 'flex:1' }, input), weightIn,
       h('button', { onclick: () => input.value.trim() && setTrust(input.value.trim(), Number(weightIn.value)) }, 'Trust')));
 }
 
 async function setTrust(peer, weight) {
   try {
-    await api(weight ? 'PUT' : 'DELETE', `/admin/trust/${encodeURIComponent(peer)}`, weight ? { weight } : undefined);
-    banner('info', weight ? `Trusting ${shortId(peer)} (${weight}).` : `No longer trusting ${shortId(peer)}.`);
+    const put = weight !== null && !Number.isNaN(weight);
+    await api(put ? 'PUT' : 'DELETE', `/admin/trust/${encodeURIComponent(peer)}`, put ? { weight } : undefined);
+    banner('info', !put ? `Forgot ${shortId(peer)}.` : weight ? `Trusting ${shortId(peer)} (${weight}).` : `Distrusting ${shortId(peer)}.`);
     refresh();
   } catch (e) {
     banner('error', `Not changed: ${e.message}`);

@@ -477,7 +477,7 @@ The node makes the reachability decisions itself:
   **block** a relay (admin API, `Node::block_relay`): never used, never forgotten. Relays an app
   names in `publish`'s `via` are used regardless. Design: `plans/trust.md`.
 - **Web of trust.** The node's user (`trust.json`, the admin UI) trusts peers to judge relays,
-  each with a weight from 1 to 100. The node signs each as a trust edge (a signed envelope,
+  each with a weight from 1 to 100, or distrusts them (0, never signed or shown to anyone). The node signs each as a trust edge (a signed envelope,
   domain `libp2p-rtc-trust`, payload type `/libp2p-rtc/trust/1`, JSON `{truster, trusted,
   weight, issued, expires}`, valid a year and signed again at every start and change). It asks
   each peer it trusts for its edges when it connects to it and every 10 minutes, on
@@ -485,8 +485,8 @@ The node makes the reachability decisions itself:
   edge to the responder as a byte string, the answer the responder's edges as byte strings. A
   node answers only a peer whose edge checks out (signed by the asker, naming the responder),
   otherwise with nothing; its answer replaces what it said before. A peer counts its weight / 100
-  if trusted directly, and half the product of the weights on a second hop; nothing beyond 2
-  hops counts. Design: `plans/trust.md`.
+  if the user set one (0 for a distrusted peer), whatever trusted peers say of it; otherwise half
+  the product of the weights on its best second hop; nothing beyond 2 hops counts. Design: `plans/trust.md`.
 - **Relay flags**, gossipsub topic `/libp2p-rtc/relay-flags/1`: a node's signed opinion of a
   relay (domain `libp2p-rtc-relay-flag`, payload type `/libp2p-rtc/relay-flag/1`, JSON
   `{flagger, relay, kind, score, evidence, issued, expires, proof}`). `kind` is `scored` (its
@@ -578,8 +578,8 @@ that, the node's own pages count as same-origin, but only when loaded from an IP
 - `GET /admin/graph.svg` is the connection graph (the `graph` op's SVG), with reserved slots,
   credit and traffic. `GET /admin/graph` is a page that polls it; with an admin token, open it as
   `/admin/graph?token=<admin-token>`.
-- `PUT /admin/trust/<id>` with `{"weight": 1..100}` trusts a peer to judge relays, `DELETE`
-  stops (`204`); saved to `trust.json` at once. Only here and in the file: no client-protocol
+- `PUT /admin/trust/<id>` with `{"weight": 0..100}` trusts a peer to judge relays (0
+  distrusts it), `DELETE` forgets it (`204`); saved to `trust.json` at once. Only here and in the file: no client-protocol
   request changes trust.
 - `POST /admin/relays/<id>/block` blocks a relay, `DELETE` unblocks it (`204`); saved to
   `relays.json` at once. Blocking disconnects it.

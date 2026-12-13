@@ -319,7 +319,7 @@ UPnP port mappings make a NATed node directly reachable: a DHT server, and a rel
 ## Relay trust (`plans/trust.md`)
 
 1. **Scores:** each node scores relays from what they did to it: reservations refused, replicate streams cut, proof-of-work short-changed (bad); accepted, credited (good). `(good+1)/(good+bad+2)`, 3-day half-life. Below 0.5 **demoted**, below 0.2 over an hour **flagged** (not used). The user can **block** (admin UI, `block_relay`, web `blockRelay`).
-2. **Web of trust:** the user, never an app, trusts peers to judge relays (`trust.json`, admin UI with a graph). Signed edges `{truster, trusted, weight}`; a peer counts `weight/100` directly, half the product on a second hop, nothing further.
+2. **Web of trust:** the user, never an app, trusts peers to judge relays (`trust.json`, admin UI with a graph). Signed edges `{truster, trusted, weight}`; a peer counts `weight/100` directly (the user's word beats a friend's; 0 distrusts, kept local), half the product on a second hop, nothing further.
 3. **Trust exchange** (`trust-exchange/1`): a node shows its edges only to a peer whose request carries that peer's own signed edge to it. Fetched on connect and every 10 min.
 4. **Flags** (`relay-flags/1`): signed `scored`/`blocked`/`cleared` opinions, counted only from the trust set. Any **demotes**; weight ≥ 1 **avoids** (unless our own score is clearly good). Two contradicting announcements: flagged for everyone.
 ---

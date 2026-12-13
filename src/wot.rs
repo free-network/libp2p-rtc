@@ -179,10 +179,11 @@ pub(crate) fn verify(bytes: &[u8]) -> Result<TrustEdge, String> {
 /// The trust graph as far as we see it (see [`crate::Node::trust`]).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct TrustGraph {
-    /// Whom our user trusts, and how much.
+    /// Whom our user trusts, and how much; 0 for peers it distrusts.
     pub trusted: BTreeMap<PeerId, u8>,
     /// How much each peer counts for us, 0 to 1: a direct edge its weight, a second hop
-    /// [`SECOND_HOP`] of the product. Peers beyond 2 hops don't count.
+    /// [`SECOND_HOP`] of the product (only without a direct edge). Peers beyond 2 hops, and
+    /// those we distrust, don't count.
     pub weights: BTreeMap<PeerId, f64>,
     /// Every edge we know: ours and those the peers we trust gave us.
     pub edges: Vec<TrustEdge>,
@@ -216,24 +217,29 @@ impl Wot {
         self.key.as_ref().map(|k| k.public().to_peer_id())
     }
 
-    /// Trusts `peer` with `weight` (1 to [`MAX_WEIGHT`]), or stops trusting it.
+    /// Trusts `peer` with `weight` (1 to [`MAX_WEIGHT`]); with 0, distrusts it: it counts for
+    /// nothing, whoever else trusts it. `None` forgets it. Distrust stays local: it isn't signed or
+    /// shown to anyone, which would publish a negative opinion.
     pub(crate) fn set(&mut self, peer: PeerId, weight: Option<u8>) {
         let Some(key) = &self.key else { return };
-        match weight.filter(|w| (1..=MAX_WEIGHT).contains(w)) {
+        self.signed.remove(&peer);
+        self.learned.remove(&peer);
+        match weight.filter(|w| *w <= MAX_WEIGHT) {
             Some(weight) if Some(peer) != self.us() => {
-                self.signed.insert(peer, sign(key, peer, weight));
+                if weight > 0 {
+                    self.signed.insert(peer, sign(key, peer, weight));
+                }
                 self.trusted.insert(peer, weight);
             }
             _ => {
-                self.signed.remove(&peer);
                 self.trusted.remove(&peer);
-                self.learned.remove(&peer);
             }
         }
     }
 
+    /// The peers we trust (not those we distrust): whose edges we fetch.
     pub(crate) fn trusted(&self) -> Vec<PeerId> {
-        self.trusted.keys().copied().collect()
+        self.trusted.iter().filter(|(_, w)| **w > 0).map(|(p, _)| *p).collect()
     }
 
     /// Our signed edge to `peer`: what we show it to get its edges.
@@ -259,19 +265,23 @@ impl Wot {
         self.learned.insert(from, edges);
     }
 
-    /// How much each peer within 2 hops counts for us, 0 to 1.
+    /// How much each peer within 2 hops counts for us, above 0 and up to 1. Our user's own edge
+    /// to a peer is its weight, whatever the peers we trust say of it (as in Freenet's web of
+    /// trust); a second hop counts only for peers without one, the best path winning.
     pub(crate) fn weights(&self) -> BTreeMap<PeerId, f64> {
         let us = self.us();
         let mut weights: BTreeMap<PeerId, f64> = BTreeMap::new();
-        for (peer, weight) in &self.trusted {
+        for (peer, weight) in self.trusted.iter().filter(|(_, w)| **w > 0) {
             let direct = f64::from(*weight) / f64::from(MAX_WEIGHT);
-            let entry = weights.entry(*peer).or_default();
-            *entry = entry.max(direct);
-            for edge in self.learned.get(peer).into_iter().flatten().filter(|e| Some(e.trusted) != us) {
+            for edge in self.learned.get(peer).into_iter().flatten() {
+                if Some(edge.trusted) == us || self.trusted.contains_key(&edge.trusted) {
+                    continue;
+                }
                 let second = direct * f64::from(edge.weight) / f64::from(MAX_WEIGHT) * SECOND_HOP;
                 let entry = weights.entry(edge.trusted).or_default();
                 *entry = entry.max(second);
             }
+            weights.insert(*peer, direct);
         }
         weights
     }
@@ -383,9 +393,31 @@ mod tests {
         assert!(!wot.weights().contains_key(&far));
         wot.set(friend_id, None);
         assert!(wot.weights().is_empty());
-        friends.set(stranger_id, Some(0));
-        assert_eq!(friends.trusted(), vec![us.public().to_peer_id()], "weight 0 removes");
+        friends.set(stranger_id, None);
+        assert_eq!(friends.trusted(), vec![us.public().to_peer_id()], "None forgets");
         assert!(verify(&sign(&us, us.public().to_peer_id(), 50)).is_err(), "trusting itself");
+    }
+
+    #[test]
+    fn our_own_edge_beats_a_friends_and_distrust_stays_local() {
+        let (us, friend) = (Keypair::generate_ed25519(), Keypair::generate_ed25519());
+        let friend_id = friend.public().to_peer_id();
+        let (low, distrusted) = (PeerId::random(), PeerId::random());
+        let mut wot = Wot::new(us.clone(), BTreeMap::from([(friend_id, 100), (low, 10), (distrusted, 0)]));
+        let friends = Wot::new(friend, BTreeMap::from([(low, 100), (distrusted, 100), (us.public().to_peer_id(), 100)]));
+        wot.learn(friend_id, &friends.answer(us.public().to_peer_id(), &wot.edge_to(&friend_id).unwrap()));
+
+        let weights = wot.weights();
+        assert!((weights[&low] - 0.1).abs() < 1e-9, "our 10, not the friend's 100 × ½");
+        assert!(!weights.contains_key(&distrusted), "distrusted: counts for nothing");
+        assert!(wot.edge_to(&distrusted).is_none(), "distrust isn't signed");
+        assert!(!wot.trusted().contains(&distrusted), "nor fetched from");
+        assert_eq!(wot.graph().trusted[&distrusted], 0, "but shown to our user");
+        let relay = PeerId::random();
+        let distrusted_key = Keypair::generate_ed25519();
+        wot.set(distrusted_key.public().to_peer_id(), Some(0));
+        wot.hear_flag(&sign_flag(&distrusted_key, relay, FlagKind::Blocked, 0.0, 0.0, vec![]));
+        assert!(wot.flags_against(&relay).is_empty(), "a distrusted peer's flags don't count");
     }
 
     #[test]

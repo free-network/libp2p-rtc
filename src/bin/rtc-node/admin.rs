@@ -208,7 +208,7 @@ pub async fn block_relay(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// `PUT {"weight": 1..100}` trusts the peer to judge relays, `DELETE` stops; saved to `trust.json`
+/// `PUT {"weight": 0..100}` trusts the peer to judge relays (0 distrusts it), `DELETE` forgets it; saved to `trust.json`
 /// at once. Only here and in the file: apps can't change whom the node trusts.
 pub async fn set_trust(
     State(app): State<Arc<App>>,
@@ -229,8 +229,8 @@ pub async fn set_trust(
     }
     let weight = if method == axum::http::Method::PUT {
         match body.as_ref().and_then(|b| b.get("weight")).and_then(Value::as_u64) {
-            Some(w @ 1..=100) => Some(w as u8),
-            _ => return error(StatusCode::BAD_REQUEST, "weight must be 1 to 100"),
+            Some(w @ 0..=100) => Some(w as u8),
+            _ => return error(StatusCode::BAD_REQUEST, "weight must be 0 to 100"),
         }
     } else {
         None

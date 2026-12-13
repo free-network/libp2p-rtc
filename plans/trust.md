@@ -84,7 +84,8 @@ TrustEdge { truster: PeerId, trusted: PeerId, weight: 1..=100, issued: unix secs
   trust). Edges aren't flooded.
 - **Transitive weight:** a node trusts the peers its user trusts with their weight, and the
   peers *they* trust with the product of the two weights, scaled down (say by half). Nothing
-  beyond 2 hops counts.
+  beyond 2 hops counts. The user's own edge to a peer wins over second hops to it, and weight 0
+  distrusts a peer (local only, never signed): see `plans/relay-selection.md`, §5.
 - **Expiry:** edges expire (a year by default) and are re-signed while the user keeps them.
   Revoking deletes the edge and signs a revocation that overrides older copies.
 
