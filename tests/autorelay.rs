@@ -176,3 +176,34 @@ async fn a_trusted_peers_flag_makes_us_avoid_a_relay() {
     .await
     .expect("A never heard B take it back");
 }
+
+/// A relay that fills up says so (plans/relay-selection.md, §3), with its operator family (§2).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_relay_announces_its_load_and_family() {
+    let family = Keypair::generate_ed25519();
+    let mut relay_config = config();
+    relay_config.relay = Some(RelayLimits { max_reservations: 1, ..RelayLimits::default() });
+    relay_config.relay_only_when_reachable = false;
+    relay_config.relay_family = Some(family.clone());
+    let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
+    let relay_addr: Multiaddr = relay.listen_addrs().await.unwrap().remove(0);
+    relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
+
+    let mut b_config = config();
+    b_config.auto_relay = Some(AutoRelay { bootstrap: vec![relay_addr], reservations: 1, ..AutoRelay::default() });
+    let (b, _b_events) = Node::start(b_config).await.unwrap();
+    // Its one reservation taken, the relay is full; it announces that within the announcement gap.
+    timeout(T, async {
+        loop {
+            if let Some(known) = b.relay_book().relays.get(&relay.peer_id())
+                && known.load_now() == libp2p_rtc::Load::Severe
+            {
+                assert_eq!(known.family, Some(family.public().to_peer_id()));
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the relay never announced it was full");
+}

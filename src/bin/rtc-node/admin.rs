@@ -81,6 +81,9 @@ pub async fn show(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<So
                 "evidence": r.score.evidence(),
                 "failures": r.failures,
                 "lastReachable": r.last_reachable,
+                // How full it says it is (plans/relay-selection.md, §3), and its operator family.
+                "load": r.load_now(),
+                "family": r.family.map(|f| f.to_string()),
                 // Flags against it from peers we trust (and contradictions), with their weight.
                 "flags": app.node.flags_against(id).iter().map(|(f, weight)| json!({
                     "flagger": f.flagger.to_string(), "kind": f.kind, "weight": weight, "score": f.score, "issued": f.issued,

@@ -170,6 +170,12 @@ pub struct Settings {
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_relay: Option<bool>,
+    /// Key of the operator family this relay belongs to, shared by all of its relays: created if
+    /// missing, then copy it to the others. They announce it, signed, and nodes don't use two of
+    /// them together [default: <state-dir>/family.key if it exists].
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_family_key: Option<PathBuf>,
     /// Bytes one relayed circuit may carry.
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]

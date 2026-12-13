@@ -289,15 +289,16 @@ function renderRelays(status) {
   const table = book.length === 0
     ? h('p', { class: 'empty' }, 'No relays known yet.')
     : h('table', {},
-      h('thead', {}, h('tr', {}, ['Relay', 'Standing', 'Score', 'Flagged by', 'Reserved', 'Circuits', 'Per circuit', 'Our credit', ''].map((t) => h('th', {}, t)))),
+      h('thead', {}, h('tr', {}, ['Relay', 'Standing', 'Score', 'Flagged by', 'Load', 'Reserved', 'Circuits', 'Per circuit', 'Our credit', ''].map((t) => h('th', {}, t)))),
       h('tbody', {}, book.map((r) => {
         const a = announced.get(r.id);
         return h('tr', {},
-          h('td', { class: 'mono', title: `${r.id}\n${r.addrs.join('\n')}` }, nameOf(admin, r.id)),
+          h('td', { class: 'mono', title: `${r.id}\n${r.addrs.join('\n')}${r.family ? `\nfamily ${r.family}` : ''}` }, nameOf(admin, r.id)),
           h('td', {}, h('span', { class: `badge ${standing[r.standing] || ''}` }, r.standing)),
           h('td', { title: `${r.evidence.toFixed(1)} events' weight of evidence` }, `${r.score.toFixed(2)} (${r.evidence.toFixed(0)})`),
           h('td', { title: (r.flags || []).map((f) => `${f.flagger} (${f.kind}, counts ${f.weight.toFixed(2)})`).join('\n') },
             (r.flags || []).length ? `${r.flags.length} (weight ${r.flags.reduce((s, f) => s + f.weight, 0).toFixed(2)})` : '–'),
+          h('td', {}, h('span', { class: `badge ${{ none: 'ok', moderate: 'warn', severe: 'bad' }[r.load] || ''}` }, r.load || '–')),
           h('td', {}, status.reservations.includes(r.id) ? 'yes' : '–'),
           h('td', {}, a ? `${a.limits.max_circuits} (${a.limits.max_circuits_per_peer}/peer)` : '–'),
           h('td', {}, a ? `${formatBytes(a.limits.max_circuit_bytes)}, ${Math.round(a.limits.max_circuit_duration.secs / 60)} min` : '–'),
@@ -306,7 +307,7 @@ function renderRelays(status) {
       })));
   const input = h('input', { placeholder: 'PeerId of a relay to block', class: 'mono' });
   el.replaceChildren(table,
-    h('p', { class: 'muted' }, 'Score: how the relay has treated us (reservations, proof-of-work, replicated streams), 0.5 for no evidence; old evidence fades over days. Flagged by: peers you trust who flagged it, weighted by your trust. Demoted relays rank last; flagged, avoided (trusted flags weighing 1 or more) and blocked ones aren’t used.'),
+    h('p', { class: 'muted' }, 'Score: how the relay has treated us (reservations, proof-of-work, replicated streams), 0.5 for no evidence; old evidence fades over days. Flagged by: peers you trust who flagged it, weighted by your trust. Demoted relays rank last; flagged, avoided (trusted flags weighing 1 or more) and blocked ones aren’t used. Load: how full the relay says it is; nearly full (severe) relays get no new reservations. Relays sharing a subnet or operator family (hover a relay to see its family) aren’t used together where others will do.'),
     h('div', { class: 'row' }, h('div', { style: 'flex:1' }, input), h('button', { onclick: () => input.value.trim() && blockRelay(input.value.trim(), true) }, 'Block')));
 }
 

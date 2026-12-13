@@ -81,12 +81,13 @@ operator's family name makes every node holding a reservation on it avoid the re
 relays.
 
 **Plan.**
-- `family: Option<Family>` in the signed `Announcement`, `Family { key: <ed25519 public key>,
-  sig: <signature by that key over "libp2p-rtc-family" ‖ relay PeerId>, name: Option<String> }`.
-  Relays that skip the signature, or whose signature fails, count as having no family. The
-  group is the key; the name is only for the admin UI.
-- `Config::relay_family: Option<Keypair>`; rtc-node reads `family.key` from the state dir and has
-  a flag to generate one. The operator copies the key to each relay.
+- `family: Option<Family>` in the signed `Announcement`, `Family { key: <protobuf-encoded public
+  key>, sig: <signature by that key over "libp2p-rtc-family" ‖ relay PeerId bytes> }`. A family
+  whose signature fails counts as none. The group is the key's peer id, which the admin UI shows;
+  no name (nothing needs one).
+- `Config::relay_family: Option<Keypair>`; rtc-node's `relay-family-key` names the key file and
+  creates it if missing (default `<state-dir>/family.key` if it exists). The operator copies the
+  key to each relay.
 - Diversity (§1) treats a family like a subnet.
 - Old relays send no field; serde defaults it, and old nodes ignore the new field (the signature
   covers the payload bytes, not the struct).
@@ -222,6 +223,8 @@ streams move.
    the plain average does. PAV over a few dozen relays is a short function; no new crate.
 
 ## Order
+
+Status: §5, §1–3 built.
 
 1. §5: small, local, a bug fix.
 2. §1 and §2–3 together: one change to the announcement (`family`, `load`) and the books.

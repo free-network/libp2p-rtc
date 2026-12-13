@@ -2,7 +2,7 @@
 //! touch with a few of them, holding reservations while we aren't publicly reachable, and buying
 //! credit with proof-of-work when it runs low. See PROTOCOL.md, "Node behaviour".
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use libp2p::{Multiaddr, PeerId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::{lock, Event, Node, RelayLimits, Shared, WeakNode};
+use crate::{lock, Event, Load, Node, RelayLimits, Shared, WeakNode};
 
 /// Relays the node starts from: the free-network public relay (freenet-prod-mkg). Its identity is
 /// persistent, so the address is stable. Kept in every [`RelayBook`] for good.
@@ -45,6 +45,12 @@ const OFFLINE_AFTER: Duration = Duration::from_secs(60);
 /// How many relays to stay connected to, to hear announcements and have reservations ready.
 const STAY_CONNECTED: usize = 3;
 const TICK: Duration = Duration::from_secs(10);
+/// Most relays we take from announcements per subnet or family (plans/relay-selection.md, §1);
+/// bootstrap relays and relays we've reached don't count against it.
+const PER_GROUP: usize = 4;
+/// A `Severe` load announced longer ago than this counts as `Moderate`: it may be stale (I2P
+/// treats an old `E` cap as `D` the same way).
+const SEVERE_FOR: Duration = Duration::from_secs(5 * 60);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Settings for [`crate::Config::auto_relay`].
@@ -106,6 +112,14 @@ pub struct KnownRelay {
     /// brought up to date every upkeep tick.
     #[serde(skip)]
     pub flagged_by: f64,
+    /// How full it said it was, and when (unix seconds; its announcement's timestamp).
+    #[serde(default)]
+    pub load: Load,
+    #[serde(default)]
+    pub load_at: u64,
+    /// Its operator family's id, from its announcement (checked).
+    #[serde(default)]
+    pub family: Option<PeerId>,
 }
 
 /// What a relay did to us, scored (plans/trust.md, layer 1): good and bad events, each weighing
@@ -217,6 +231,21 @@ impl RelayScore {
 }
 
 impl KnownRelay {
+    /// Its subnets and family: relays sharing one aren't used together where we can help it.
+    pub(crate) fn groups(&self) -> BTreeSet<String> {
+        let mut groups = crate::discovery::groups(&self.addrs);
+        groups.extend(self.family.map(crate::discovery::family_group));
+        groups
+    }
+
+    /// How full it is, as far as we know: an old `Severe` counts as `Moderate`.
+    pub fn load_now(&self) -> Load {
+        match self.load {
+            Load::Severe if now() > self.load_at + SEVERE_FOR.as_secs() => Load::Moderate,
+            load => load,
+        }
+    }
+
     /// Where the relay stands with us now: our own measurements, then the flags of peers we
     /// trust (any demotes; a total weight of 1 avoids, unless we know it clearly good).
     pub fn standing(&self) -> Standing {
@@ -289,6 +318,17 @@ impl RelayBook {
                 tracing::warn!(%relay, score = known.score.value(), "flagging a relay that keeps failing us");
             }
         }
+    }
+
+    /// Whether we already know [`PER_GROUP`] relays from announcements that share a subnet or the
+    /// family of `announced`.
+    fn crowded(&self, announced: &crate::AnnouncedRelay) -> bool {
+        let candidate = KnownRelay { addrs: announced.addrs.clone(), family: announced.family, ..KnownRelay::default() };
+        let groups = candidate.groups();
+        let peers = self.relays.iter().filter(|(r, k)| {
+            **r != announced.relay && !k.bootstrap && k.last_reachable == 0 && !k.groups().is_disjoint(&groups)
+        });
+        peers.count() >= PER_GROUP
     }
 
     fn add_bootstrap(&mut self, addr: &Multiaddr) {
@@ -405,9 +445,14 @@ impl Manager {
         match event {
             Event::RelayAnnounced(announced) => {
                 let new = book.relays.get(&announced.relay).is_none_or(|k| k.addrs.is_empty());
+                if new && book.crowded(announced) {
+                    tracing::debug!(relay = %announced.relay, "not taking a relay: its subnet or family has enough");
+                    return false;
+                }
                 let entry = book.relays.entry(announced.relay).or_default();
                 entry.addrs.clone_from(&announced.addrs);
                 entry.limits = Some(announced.limits.clone());
+                (entry.load, entry.load_at, entry.family) = (announced.load, announced.seq, announced.family);
                 entry.last_seen = now();
                 new
             }
@@ -464,12 +509,9 @@ impl Manager {
         // relay client give up on the reservation.
         if !reachable && reserved.len() < self.target {
             let missing = self.target - reserved.len();
-            // Short of reservations: failing relays get another chance sooner.
-            let wanted: Vec<_> = candidates
-                .iter()
-                .filter(|(r, k)| !reserved.contains(r) && self.idle(r) && !k.backing_off_at_most(now, BACKOFF_MAX_SHORT))
-                .take(missing)
-                .collect();
+            // Short of reservations: failing relays get another chance sooner. Nearly full relays
+            // get none, and relays sharing a subnet or family with one we hold come last.
+            let wanted = to_reserve(&candidates, &reserved, missing, |r, k| self.idle(r) && !k.backing_off_at_most(now, BACKOFF_MAX_SHORT));
             // Too few relays we could use: ask our peers for ones we don't know.
             let in_flight = candidates.iter().filter(|(r, _)| !reserved.contains(r) && !self.idle(r)).count();
             if wanted.len() + in_flight < missing && !connected.is_empty() && self.asked.is_none_or(|at| at.elapsed() >= ASK_EVERY) {
@@ -551,8 +593,23 @@ fn online(connections: &[crate::ConnectionInfo]) -> bool {
     connections.iter().any(|c| !matches!(c.kind, crate::ConnectionKind::Relayed { .. }) && crate::discovery::reachable(&c.addr))
 }
 
+/// Up to `missing` relays to reserve on from `candidates` (ranked), besides the `reserved` ones:
+/// those `eligible` and not nearly full, relays sharing a subnet or family with one held or picked
+/// before them last.
+fn to_reserve<'a>(
+    candidates: &'a [(PeerId, KnownRelay)],
+    reserved: &HashSet<PeerId>,
+    missing: usize,
+    eligible: impl Fn(&PeerId, &KnownRelay) -> bool,
+) -> Vec<&'a (PeerId, KnownRelay)> {
+    let held: BTreeSet<String> = candidates.iter().filter(|(r, _)| reserved.contains(r)).flat_map(|(_, k)| k.groups()).collect();
+    let usable: Vec<_> =
+        candidates.iter().filter(|(r, k)| !reserved.contains(r) && eligible(r, k) && k.load_now() != Load::Severe).collect();
+    crate::discovery::diversify(usable, held, |(_, k)| k.groups()).into_iter().take(missing).collect()
+}
+
 /// Relays to use, best first: those not currently failing (nor out of proof-of-work budget for
-/// this hour), then most credit left, then lowest RTT,
+/// this hour, nor demoted), then the least loaded, then most credit left, then lowest RTT,
 /// then most recently reachable.
 fn rank(book: &RelayBook, ledger: &crate::metering::Ledger, rtt: &HashMap<PeerId, u64>, us: PeerId) -> Vec<(PeerId, KnownRelay)> {
     let mut ranked: Vec<_> =
@@ -561,7 +618,7 @@ fn rank(book: &RelayBook, ledger: &crate::metering::Ledger, rtt: &HashMap<PeerId
         let credit = known.limits.as_ref().map_or(0, |l| ledger.credit_left(relay, &l.terms));
         let broke = ledger.pow_budget_spent(relay, crate::metering::unix_hour());
         let demoted = known.standing() == Standing::Demoted;
-        (known.failures > 0 || broke || demoted, std::cmp::Reverse(credit), rtt.get(relay).copied().unwrap_or(u64::MAX), std::cmp::Reverse(known.last_reachable))
+        (known.failures > 0 || broke || demoted, known.load_now(), std::cmp::Reverse(credit), rtt.get(relay).copied().unwrap_or(u64::MAX), std::cmp::Reverse(known.last_reachable))
     });
     ranked
 }
@@ -572,6 +629,8 @@ async fn reserve(node: &Node, relay: PeerId, known: &KnownRelay) -> crate::Resul
     let result = try_reserve(node, relay, known).await;
     let outcome = match &result {
         Ok(()) => Some(Ok(())),
+        // It said it was full: refusing is what it warned us of.
+        Err(_) if known.load_now() == Load::Severe => None,
         Err(_) if node.status().await?.connections.iter().any(|c| c.peer == relay) => Some(Err(Bad::Refused)),
         Err(_) => None,
     };
@@ -627,6 +686,62 @@ mod tests {
     use super::*;
     use crate::metering::{Ledger, Terms};
     use crate::ConnectionKind;
+
+    #[test]
+    fn picks_relays_apart_and_not_full_and_ranks_loaded_ones_later() {
+        let at = |a: &str, family: Option<PeerId>| KnownRelay { addrs: vec![a.parse().unwrap()], family, ..KnownRelay::default() };
+        let family = PeerId::random();
+        let (held, same_net, same_family, apart, full) = (PeerId::random(), PeerId::random(), PeerId::random(), PeerId::random(), PeerId::random());
+        let mut severe = at("/ip4/9.9.9.9/tcp/1", None);
+        (severe.load, severe.load_at) = (Load::Severe, now());
+        let candidates = vec![
+            (held, at("/ip4/65.21.1.1/tcp/1", Some(family))),
+            (full, severe.clone()),
+            (same_net, at("/ip4/65.21.2.2/tcp/1", None)),
+            (same_family, at("/ip4/5.6.7.8/tcp/1", Some(family))),
+            (apart, at("/ip4/1.2.3.4/tcp/1", None)),
+        ];
+        let reserved = HashSet::from([held]);
+        let picked: Vec<PeerId> = to_reserve(&candidates, &reserved, 1, |_, _| true).into_iter().map(|(r, _)| *r).collect();
+        assert_eq!(picked, vec![apart], "not the held one's subnet or family, not the full one");
+        let picked: Vec<PeerId> = to_reserve(&candidates, &reserved, 3, |_, _| true).into_iter().map(|(r, _)| *r).collect();
+        assert_eq!(picked, vec![apart, same_net, same_family], "clashing ones still do when nothing else will");
+
+        // An old Severe counts as Moderate; loaded relays rank after unloaded ones.
+        let mut stale = severe.clone();
+        stale.load_at = now() - SEVERE_FOR.as_secs() - 1;
+        assert_eq!(stale.load_now(), Load::Moderate);
+        let mut book = RelayBook::default();
+        book.relays.insert(full, severe);
+        book.relays.insert(apart, at("/ip4/1.2.3.4/tcp/1", None));
+        let order: Vec<PeerId> = rank(&book, &Ledger::default(), &HashMap::from([(full, 1), (apart, 100)]), PeerId::random()).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(order, vec![apart, full], "load before RTT");
+    }
+
+    #[test]
+    fn takes_only_a_few_announced_relays_per_subnet_or_family() {
+        let mut book = RelayBook::default();
+        let family = PeerId::random();
+        for i in 0..PER_GROUP {
+            book.relays.insert(PeerId::random(), KnownRelay { addrs: vec![format!("/ip4/65.21.{i}.1/tcp/1").parse().unwrap()], ..KnownRelay::default() });
+        }
+        let announced = |addr: &str, family: Option<PeerId>| crate::AnnouncedRelay {
+            relay: PeerId::random(),
+            addrs: vec![addr.parse().unwrap()],
+            limits: RelayLimits::default(),
+            load: Load::None,
+            family,
+            seq: now(),
+        };
+        assert!(book.crowded(&announced("/ip4/65.21.99.1/tcp/1", None)));
+        assert!(!book.crowded(&announced("/ip4/1.2.3.4/tcp/1", Some(family))));
+        assert!(!book.crowded(&announced("/ip4/127.0.0.1/tcp/1", None)), "no subnet, never crowded");
+        // Relays we reached don't count against it.
+        for k in book.relays.values_mut() {
+            k.last_reachable = now();
+        }
+        assert!(!book.crowded(&announced("/ip4/65.21.99.1/tcp/1", None)));
+    }
 
     #[test]
     fn ranks_by_credit_then_rtt_and_skips_us() {

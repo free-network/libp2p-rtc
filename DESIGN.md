@@ -76,15 +76,21 @@ plain async methods. Channels bypass the task: `libp2p-stream` hands out streams
 Every node subscribes to the gossipsub topic `/libp2p-rtc/relays/1` and forwards what it hears,
 so announcements spread across whatever connections exist. A relay with a confirmed external
 address publishes every 60 s, and also when a peer subscribes (at most every 10 s, since each
-announcement floods the whole network). An announcement is a `SignedEnvelope` signed by the relay's
-key: its dialable addresses and its `RelayLimits` (circuit size/duration/count, reservations,
-credit terms). The signature is what counts, whoever forwarded the message; the
+announcement floods the whole network), and when its load changes. An announcement is a
+`SignedEnvelope` signed by the relay's key: its dialable addresses, its `RelayLimits` (circuit
+size/duration/count, reservations, credit terms), how full it is (`Load`: past 80% or 90% of any
+limit, after I2P's congestion caps) and, optionally, its operator's family (a key the operator's
+relays share, signing each relay's id, after I2P's router families). The signature is what counts, whoever forwarded the message; the
 signed timestamp expires after 5 min, so replaying an old one can't keep a dead relay listed.
 Apps get `Event::RelayAnnounced` when a relay is new or changes, and `Status::relays`; picking one
 to `reserve` on is up to them, unless they set `Config::auto_relay`. Then the node keeps a
 `RelayBook`, seeded with `BOOTSTRAP_RELAYS` and filled from announcements, which apps persist like
 the ledger. With it, the node stays connected to 3 relays. While no public IPv4 or IPv6 address is
-confirmed, it reserves on the best ones: not failing, then most credit left, then lowest RTT.
+confirmed, it reserves on the best ones: not failing, then least loaded (nearly full relays get
+no new reservations), then most credit left, then lowest RTT; and apart from each other: relays
+sharing an IPv4 /16, an IPv6 /32, a DNS name or a family with one it holds come last. The book
+takes at most 4 relays per such group from announcements, so one first contact can't fill it
+with its own (plans/relay-selection.md).
 Knowing too few relays to hold its reservations, it asks connected peers for the announcements
 they've heard (`/libp2p-rtc/relay-exchange/1`, checked like those on the topic) instead of
 waiting for the next round, and retries failing relays within 5 min.
@@ -111,12 +117,12 @@ candidates: peers on its LAN (mDNS) first, then peers with a public address, the
 relays (hole punching makes those direct). Candidates come from flooded and DHT records, relay
 announcements, the DHT routing table, the `PeerBook` and peer exchange: a node asks each peer it
 connects to for 16 peers from that peer's book, as their own signed records (`/pex/2`), so a newcomer knows many peers after its first
-connection. Peers it can't dial, or only reaches
+connection. It takes at most 2 per subnet from an answer, and dials subnets its mesh lacks first. Peers it can't dial, or only reaches
 through a relay, wait 30 min. Gossipsub keeps mesh connections open and prunes beyond 12, so
 the mesh carries records and announcements peer to peer. Relayed-only mesh links stay up until
 the relay's circuit limit ends them.
 
-The `PeerBook` remembers the last 64 peers that answered identify, with their best 8 addresses.
+The `PeerBook` remembers the last 64 peers that answered identify, at most 2 per subnet, with their best 8 addresses.
 Apps persist it (`Node::peer_book`, `Config::peers`; rtc-node: `peers.json`), so a restarted
 node rejoins through any of them when the bootstrap relays are down.
 

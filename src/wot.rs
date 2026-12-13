@@ -455,14 +455,14 @@ mod tests {
         let (small, big) = (crate::RelayLimits { max_circuits: 1, ..Default::default() }, crate::RelayLimits::default());
         // Signed within the same second, most likely; try until they are.
         let (a, b) = loop {
-            let a = crate::announce::encode(&relay_key, addrs.clone(), &small).unwrap();
-            let b = crate::announce::encode(&relay_key, addrs.clone(), &big).unwrap();
+            let a = crate::announce::encode(&relay_key, addrs.clone(), &small, crate::announce::Load::None, None).unwrap();
+            let b = crate::announce::encode(&relay_key, addrs.clone(), &big, crate::announce::Load::None, None).unwrap();
             let seq = |x: &[u8]| crate::announce::decode_any_age(x).unwrap().1.seq;
             if seq(&a) == seq(&b) {
                 break (a, b);
             }
         };
-        let same = crate::announce::encode(&relay_key, addrs.clone(), &small).unwrap();
+        let same = crate::announce::encode(&relay_key, addrs.clone(), &small, crate::announce::Load::None, None).unwrap();
         assert!(verify_flag(&sign_flag(&flagger, relay, FlagKind::Contradiction, 0.0, 0.0, vec![a.clone(), b.clone()])).is_ok());
         assert!(verify_flag(&sign_flag(&flagger, relay, FlagKind::Contradiction, 0.0, 0.0, vec![a.clone(), same])).is_err(), "same limits");
         assert!(verify_flag(&sign_flag(&flagger, PeerId::random(), FlagKind::Contradiction, 0.0, 0.0, vec![a, b])).is_err(), "another relay's");

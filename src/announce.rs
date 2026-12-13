@@ -42,6 +42,8 @@ pub(crate) fn topic() -> gossipsub::IdentTopic {
 const DOMAIN: &str = "libp2p-rtc-relay-announcement";
 const PAYLOAD_TYPE: &[u8] = b"/libp2p-rtc/relay-announcement/1";
 
+const FAMILY_DOMAIN: &[u8] = b"libp2p-rtc-family";
+
 /// What a relay announces: where to reach it and what it offers. Signed by the relay's key.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Announcement {
@@ -50,18 +52,77 @@ pub struct Announcement {
     /// Dialable addresses, each ending in `/p2p/<relay>`.
     pub addrs: Vec<Multiaddr>,
     pub limits: RelayLimits,
+    /// How full it is: relays say so before they start refusing.
+    #[serde(default)]
+    pub load: Load,
+    /// The operator's family, if it declares one: relays of one family aren't used together.
+    /// Checked on decoding; one that doesn't check out is dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<Family>,
     /// The signed envelope it came in, to pass on (relay exchange).
     #[serde(skip)]
     pub signed: Vec<u8>,
 }
 
-pub(crate) fn encode(key: &Keypair, addrs: Vec<Multiaddr>, limits: &RelayLimits) -> Option<Vec<u8>> {
+/// How full a relay is (plans/relay-selection.md, §3, after I2P's congestion caps): past 80% of
+/// any of its limits `Moderate`, past 90% `Severe`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Load {
+    #[default]
+    None,
+    Moderate,
+    Severe,
+}
+
+impl Load {
+    /// The level after this one at `fill` (0 to 1): up past 80% and 90%, down only below 70% and
+    /// 80%, so it doesn't flap (each change floods an announcement).
+    pub(crate) fn next(self, fill: f64) -> Load {
+        match self {
+            _ if fill > 0.9 => Load::Severe,
+            Load::Severe if fill > 0.8 => Load::Severe,
+            _ if fill > 0.8 => Load::Moderate,
+            Load::Severe | Load::Moderate if fill > 0.7 => Load::Moderate,
+            _ => Load::None,
+        }
+    }
+}
+
+/// A relay's operator family: a key the operator's relays share (protobuf-encoded public key),
+/// and its signature over `libp2p-rtc-family` ‖ the relay's peer id bytes, so nobody can claim
+/// another operator's family to make nodes avoid its relays.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Family {
+    pub key: serde_bytes::ByteBuf,
+    pub sig: serde_bytes::ByteBuf,
+}
+
+impl Family {
+    fn sign(family: &Keypair, relay: PeerId) -> Family {
+        let msg = [FAMILY_DOMAIN, &relay.to_bytes()].concat();
+        Family {
+            key: family.public().encode_protobuf().into(),
+            sig: family.sign(&msg).expect("ed25519 keys sign").into(),
+        }
+    }
+
+    /// The family's id (its key's peer id), if the signature for `relay` checks out.
+    pub(crate) fn verify(&self, relay: PeerId) -> Option<PeerId> {
+        let key = libp2p::identity::PublicKey::try_decode_protobuf(&self.key).ok()?;
+        let msg = [FAMILY_DOMAIN, &relay.to_bytes()].concat();
+        key.verify(&msg, &self.sig).then(|| key.to_peer_id())
+    }
+}
+
+pub(crate) fn encode(key: &Keypair, addrs: Vec<Multiaddr>, limits: &RelayLimits, load: Load, family: Option<&Keypair>) -> Option<Vec<u8>> {
     let id = key.public().to_peer_id();
     let addrs: Vec<Multiaddr> = addrs.into_iter().filter_map(|a| dialable(a, id)).collect();
     if addrs.is_empty() {
         return None;
     }
-    let announcement = Announcement { seq: now(), addrs, limits: limits.clone(), signed: Vec::new() };
+    let family = family.map(|f| Family::sign(f, id));
+    let announcement = Announcement { seq: now(), addrs, limits: limits.clone(), load, family, signed: Vec::new() };
     let payload = serde_json::to_vec(&announcement).expect("announcement serializes");
     match SignedEnvelope::new(key, DOMAIN.into(), PAYLOAD_TYPE.to_vec(), payload) {
         Ok(envelope) => Some(envelope.into_protobuf_encoding()),
@@ -92,6 +153,10 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<(PeerId, Announcement), String> {
     announcement.addrs.retain(|a| dialable(a.clone(), relay).as_ref() == Some(a));
     if announcement.addrs.is_empty() {
         return Err("no dialable addresses".into());
+    }
+    if announcement.family.as_ref().is_some_and(|f| f.verify(relay).is_none()) {
+        tracing::debug!(%relay, "dropping a family that doesn't check out");
+        announcement.family = None;
     }
     announcement.signed = bytes.to_vec();
     Ok((relay, announcement))
@@ -134,10 +199,11 @@ mod tests {
             format!("/ip4/203.0.113.8/tcp/4001/p2p/{other}/p2p-circuit").parse().unwrap(), // circuit: dropped
         ];
         let limits = RelayLimits { max_circuits: 1024, ..RelayLimits::default() };
-        let bytes = encode(&key, addrs, &limits).unwrap();
+        let bytes = encode(&key, addrs, &limits, Load::Moderate, None).unwrap();
         let (relay, got) = decode(&bytes).unwrap();
         assert_eq!(relay, id);
         assert_eq!(got.limits, limits);
+        assert_eq!((got.load, got.family), (Load::Moderate, None));
         let want: Vec<Multiaddr> = vec![
             format!("/ip4/203.0.113.7/udp/4001/quic-v1/p2p/{id}").parse().unwrap(),
             format!("/ip4/203.0.113.7/tcp/4001/p2p/{id}").parse().unwrap(),
@@ -149,8 +215,31 @@ mod tests {
         tampered[i] ^= 1;
         assert!(decode(&tampered).is_err());
 
-        assert!(encode(&key, vec![], &limits).is_none());
+        assert!(encode(&key, vec![], &limits, Load::None, None).is_none());
         let now = now();
         assert!(fresh(now) && !fresh(now - TTL.as_secs() - 1) && !fresh(now + SKEW.as_secs() + 1));
+    }
+
+    #[test]
+    fn families_check_out_only_for_the_relay_they_were_signed_for() {
+        let (key, family) = (Keypair::generate_ed25519(), Keypair::generate_ed25519());
+        let addrs = vec!["/ip4/203.0.113.7/tcp/4001".parse().unwrap()];
+        let bytes = encode(&key, addrs, &RelayLimits::default(), Load::None, Some(&family)).unwrap();
+        let (relay, got) = decode(&bytes).unwrap();
+        assert_eq!(got.family.unwrap().verify(relay), Some(family.public().to_peer_id()));
+        // Copied into another relay's announcement, it doesn't.
+        let stolen = Family::sign(&family, relay);
+        assert_eq!(stolen.verify(Keypair::generate_ed25519().public().to_peer_id()), None);
+    }
+
+    #[test]
+    fn load_rises_past_80_and_90_percent_and_falls_10_below() {
+        assert_eq!(Load::None.next(0.85), Load::Moderate);
+        assert_eq!(Load::None.next(0.95), Load::Severe);
+        assert_eq!(Load::Severe.next(0.85), Load::Severe, "no flapping");
+        assert_eq!(Load::Severe.next(0.75), Load::Moderate);
+        assert_eq!(Load::Moderate.next(0.75), Load::Moderate);
+        assert_eq!(Load::Moderate.next(0.65), Load::None);
+        assert_eq!(Load::None.next(0.75), Load::None);
     }
 }

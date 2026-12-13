@@ -30,6 +30,9 @@ pub(crate) const BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// The peer book keeps the peers seen most recently, at most this many, with this many addresses.
 pub const REMEMBER: usize = 64;
 const ADDRS_PER_PEER: usize = 8;
+/// Most peers the peer book keeps, and one peer exchange answer brings, per subnet: so one
+/// first contact can't fill a newcomer's book with its own nodes (plans/relay-selection.md, §1).
+pub(crate) const PER_GROUP: usize = 2;
 
 /// Asks for peers from the other side's [`PeerBook`]; the answer is a [`Peers`] list. Answers are
 /// hints, not proof: dials are authenticated against the peer id, so a wrong address costs one
@@ -70,7 +73,18 @@ impl PeerBook {
         if addrs.is_empty() {
             return;
         }
+        let groups = discovery::groups(&addrs);
         self.peers.insert(peer, KnownPeer { addrs, last_seen: now() });
+        // Past PER_GROUP peers sharing a subnet with it, the stalest of them goes.
+        loop {
+            let crowd: Vec<_> =
+                self.peers.iter().filter(|(_, k)| !discovery::groups(&k.addrs).is_disjoint(&groups)).map(|(p, k)| (*p, k.last_seen)).collect();
+            if crowd.len() <= PER_GROUP {
+                break;
+            }
+            let stalest = crowd.iter().filter(|(p, _)| *p != peer).min_by_key(|(_, seen)| *seen).map(|(p, _)| *p).expect("crowded");
+            self.peers.remove(&stalest);
+        }
         while self.peers.len() > REMEMBER {
             let stalest = self.peers.iter().min_by_key(|(_, p)| p.last_seen).map(|(id, _)| *id).expect("not empty");
             self.peers.remove(&stalest);
@@ -110,15 +124,36 @@ impl PeerBook {
 /// An answer cut to what we asked for: at most [`PEX_PEERS`] peers other than `us`, with at most
 /// [`ADDRS_PER_PEER`] addresses each.
 pub(crate) fn heard(peers: Peers, us: &PeerId) -> Peers {
+    let mut per_group = GroupCount::default();
     peers
         .into_iter()
         .filter(|(p, addrs)| p != us && !addrs.is_empty())
+        .filter(|(_, addrs)| per_group.admit(addrs))
         .take(PEX_PEERS)
         .map(|(p, mut addrs)| {
             addrs.truncate(ADDRS_PER_PEER);
             (p, addrs)
         })
         .collect()
+}
+
+/// Counts the subnets of the peers one answer brought, to take at most [`PER_GROUP`] per subnet.
+#[derive(Default)]
+pub(crate) struct GroupCount(HashMap<String, usize>);
+
+impl GroupCount {
+    /// Whether a peer at `addrs` still fits, counting it if so. Peers without a public address
+    /// have no subnet and always fit.
+    pub(crate) fn admit(&mut self, addrs: &[Multiaddr]) -> bool {
+        let groups = discovery::groups(addrs);
+        if groups.iter().any(|g| self.0.get(g).copied().unwrap_or(0) >= PER_GROUP) {
+            return false;
+        }
+        for g in groups {
+            *self.0.entry(g).or_default() += 1;
+        }
+        true
+    }
 }
 
 fn now() -> u64 {
@@ -172,7 +207,10 @@ pub(crate) fn pick(
         })
         .collect();
     ranked.sort_by_key(|(key, _, _)| *key);
-    ranked.into_iter().take(n).map(|(_, peer, addrs)| (peer, addrs)).collect()
+    // Within LAN and public peers each, subnets the picks don't have yet first.
+    let (lan, public): (Vec<_>, Vec<_>) = ranked.into_iter().partition(|((class, _), _, _)| *class == 0);
+    let public = discovery::diversify(public, Default::default(), |(_, _, addrs)| discovery::groups(addrs));
+    lan.into_iter().chain(public).take(n).map(|(_, peer, addrs)| (peer, addrs)).collect()
 }
 
 #[cfg(test)]
@@ -181,6 +219,28 @@ mod tests {
 
     fn addr(s: &str) -> Multiaddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn peer_book_and_exchange_keep_a_few_peers_per_subnet() {
+        let mut book = PeerBook::default();
+        let peers: Vec<PeerId> = (0..4).map(|_| PeerId::random()).collect();
+        for (i, p) in peers.iter().enumerate() {
+            book.seen(*p, vec![addr(&format!("/ip4/65.21.{i}.1/tcp/1"))]);
+            std::thread::sleep(Duration::from_millis(1100)); // last_seen is in seconds
+        }
+        book.seen(PeerId::random(), vec![addr("/ip4/127.0.0.1/tcp/1")]);
+        book.seen(PeerId::random(), vec![addr("/ip4/127.0.0.1/tcp/2")]);
+        book.seen(PeerId::random(), vec![addr("/ip4/127.0.0.1/tcp/3")]);
+        assert_eq!(book.peers.len(), PER_GROUP + 3, "two from 65.21, every loopback peer");
+        assert!(book.peers.contains_key(&peers[3]) && book.peers.contains_key(&peers[2]), "the stalest went");
+
+        let mut count = GroupCount::default();
+        let answers: Vec<bool> = ["/ip4/65.21.1.1/tcp/1", "/ip4/65.21.2.2/tcp/1", "/ip4/65.21.3.3/tcp/1", "/ip4/10.0.0.1/tcp/1", "/ip4/1.2.3.4/tcp/1"]
+            .iter()
+            .map(|a| count.admit(&[addr(a)]))
+            .collect();
+        assert_eq!(answers, vec![true, true, false, true, true]);
     }
 
     #[test]
@@ -214,8 +274,8 @@ mod tests {
         book.seen(PeerId::random(), vec![]);
         assert_eq!(book.peers.len(), 1, "no addresses: nothing to remember");
         book.peers.get_mut(&first).unwrap().last_seen = 0;
-        for _ in 0..REMEMBER {
-            book.seen(PeerId::random(), vec![addr("/ip4/203.0.113.8/tcp/1")]);
+        for i in 0..REMEMBER {
+            book.seen(PeerId::random(), vec![addr(&format!("/ip4/{}.{}.0.1/tcp/1", 20 + i / 200, i % 200))]); // one per subnet
         }
         assert_eq!(book.peers.len(), REMEMBER);
         assert!(!book.peers.contains_key(&first), "the stalest goes");
@@ -226,8 +286,8 @@ mod tests {
         let key = libp2p::identity::Keypair::generate_ed25519;
         let (with_record, without, asker) = (key(), PeerId::random(), key());
         let mut book = PeerBook::default();
-        for peer in [with_record.public().to_peer_id(), without, asker.public().to_peer_id()] {
-            book.seen(peer, vec![addr("/ip4/203.0.113.7/tcp/1")]);
+        for (i, peer) in [with_record.public().to_peer_id(), without, asker.public().to_peer_id()].into_iter().enumerate() {
+            book.seen(peer, vec![addr(&format!("/ip4/20{i}.0.113.7/tcp/1"))]);
         }
         let mut records = HashMap::new();
         for k in [&with_record, &asker] {
@@ -250,7 +310,7 @@ mod tests {
         assert_eq!(book.share(&asker), vec![(public, vec![addr("/ip4/203.0.113.7/tcp/1")])]);
 
         let us = PeerId::random();
-        let many: Peers = (0..40).map(|_| (PeerId::random(), vec![addr("/ip4/203.0.113.8/tcp/1"); 20])).collect();
+        let many: Peers = (0..40).map(|i| (PeerId::random(), vec![addr(&format!("/ip4/20.{i}.0.1/tcp/1")); 20])).collect();
         let mut answer = vec![(us, vec![addr("/ip4/203.0.113.9/tcp/1")])];
         answer.extend(many);
         let kept = heard(answer, &us);

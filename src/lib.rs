@@ -30,6 +30,7 @@ mod autorelay;
 mod discovery;
 pub use discovery::decode_hint;
 pub use wot::{Flag, FlagKind, TrustEdge, TrustGraph};
+pub use announce::Load;
 pub use autorelay::{AutoRelay, KnownRelay, RelayBook, RelayScore, Standing, BOOTSTRAP_RELAYS};
 mod mesh;
 mod wot;
@@ -160,6 +161,9 @@ pub struct Config {
     /// `Some` makes this node relay for other peers, with these limits; see
     /// `relay_only_when_reachable`. `None` never relays.
     pub relay: Option<RelayLimits>,
+    /// The operator's family key, shared by all of its relays: they announce it, signed, and
+    /// nodes don't use two relays of one family together (plans/relay-selection.md, §2).
+    pub relay_family: Option<Keypair>,
     /// Relay only while a public IPv4 or IPv6 address (or DNS name) of ours is confirmed, e.g. by AutoNAT
     /// or a UPnP port mapping: every peer can reach us then. False relays from the start.
     pub relay_only_when_reachable: bool,
@@ -220,6 +224,7 @@ impl Config {
             },
             external_addrs: Vec::new(),
             relay: (!cfg!(target_arch = "wasm32")).then(RelayLimits::default),
+            relay_family: None,
             relay_only_when_reachable: true,
             upnp: !cfg!(target_arch = "wasm32"),
             mdns: !cfg!(target_arch = "wasm32"),
@@ -293,7 +298,7 @@ pub enum Event {
     ExternalAddrConfirmed { addr: Multiaddr },
     /// A relay announced itself on the relay topic for the first time, or changed its addresses
     /// or limits. The announcement is signed by `relay`.
-    RelayAnnounced(AnnouncedRelay),
+    RelayAnnounced(Box<AnnouncedRelay>),
 }
 
 /// A relay learned from the relay topic (see [`Event::RelayAnnounced`], [`Status::relays`]).
@@ -303,6 +308,12 @@ pub struct AnnouncedRelay {
     /// Dialable addresses, each ending in `/p2p/<relay>`: pass one to [`Node::reserve`].
     pub addrs: Vec<Multiaddr>,
     pub limits: RelayLimits,
+    /// How full it says it is.
+    pub load: Load,
+    /// Its operator family's id, if it declared one that checks out.
+    pub family: Option<PeerId>,
+    /// When it announced this (unix seconds).
+    pub seq: u64,
 }
 
 #[derive(NetworkBehaviour)]
@@ -640,6 +651,8 @@ impl Node {
         let mut event_loop = EventLoop::new(swarm, command_rx, events, metering, relay, closed);
         (event_loop.peer_book, event_loop.mesh_peers) = (peer_book.clone(), config.mesh_peers);
         event_loop.wot = wot.clone();
+        event_loop.relay_family = config.relay_family.clone();
+        let replicate_fill = event_loop.relay_load.replicate.clone();
         event_loop.circuit_permits = permits;
         event_loop.update_relaying();
         rt::spawn(event_loop.run());
@@ -673,7 +686,7 @@ impl Node {
         // An onion-only node's timing would give it away, and it has no clearnet to move to.
         let replicate = config.relay.as_ref().filter(|_| !onion_only).and_then(|l| Some((l.replicate.clone()?, l.terms.clone())));
         if let Some((limits, terms)) = replicate {
-            replicate::serve(&node, limits, terms)?;
+            replicate::serve(&node, limits, terms, replicate_fill)?;
         }
         if !onion_only {
             probe::serve(&node)?;
@@ -1510,6 +1523,10 @@ struct EventLoop {
     mesh_peers: usize,
     /// Reservations and circuits we hold for each peer, as a relay.
     relaying_for: HashMap<PeerId, usize>,
+    /// How full we are as a relay, and what we announce of it.
+    relay_load: RelayLoad,
+    /// Our operator family's key (`Config::relay_family`).
+    relay_family: Option<Keypair>,
     /// `Node::listen` calls waiting for their listener's first address.
     listening: HashMap<ListenerId, oneshot::Sender<Result<Multiaddr>>>,
     /// Our nodetrust names (see `Command::SetTrusted`).
@@ -1540,7 +1557,53 @@ struct EventLoop {
     resolving: HashMap<kad::QueryId, (PeerId, oneshot::Sender<Vec<Multiaddr>>)>,
 }
 
+/// What a relay announced, for the app: its family only if it checks out (decoding dropped one
+/// that doesn't).
+fn announced_relay(relay: PeerId, a: &announce::Announcement) -> AnnouncedRelay {
+    AnnouncedRelay {
+        relay,
+        addrs: a.addrs.clone(),
+        limits: a.limits.clone(),
+        load: a.load,
+        family: a.family.as_ref().and_then(|f| f.verify(relay)),
+        seq: a.seq,
+    }
+}
+
+/// How full we are as a relay (plans/relay-selection.md, §3).
+#[derive(Default)]
+struct RelayLoad {
+    reservations: usize,
+    circuits: usize,
+    /// Replicator streams' share of their limits, in percent (see `replicate::serve`).
+    replicate: Arc<std::sync::atomic::AtomicU8>,
+    /// What we announce.
+    level: Load,
+}
+
+impl RelayLoad {
+    /// The fullest of our limits, 0 to 1.
+    fn fill(&self, limits: &RelayLimits) -> f64 {
+        let share = |n: usize, max: usize| if max == 0 { 1.0 } else { n as f64 / max as f64 };
+        let replicate = f64::from(self.replicate.load(Ordering::Relaxed)) / 100.0;
+        share(self.reservations, limits.max_reservations).max(share(self.circuits, limits.max_circuits)).max(replicate)
+    }
+}
+
 impl EventLoop {
+    /// Brings the load level we announce up to date; a change is announced as soon as the gap
+    /// between announcements allows (it floods the network).
+    fn check_load(&mut self) {
+        let Some((limits, _)) = &self.relay else { return };
+        let level = self.relay_load.level.next(self.relay_load.fill(limits));
+        if level != self.relay_load.level {
+            tracing::info!(?level, "relay load changed");
+            self.relay_load.level = level;
+            self.newcomers.1 = true; // announce at the next chance (greet_newcomers)
+            self.greet_newcomers();
+        }
+    }
+
     fn new(
         swarm: Swarm<Behaviour>,
         commands: mpsc::Receiver<Command>,
@@ -1579,6 +1642,8 @@ impl EventLoop {
             #[cfg(feature = "nodetrust")]
             trusted: Vec::new(),
             relaying_for: HashMap::new(),
+            relay_load: RelayLoad::default(),
+            relay_family: None,
             last_announced: None,
             own_announcement: None,
             relays_asked: HashMap::new(),
@@ -1623,6 +1688,7 @@ impl EventLoop {
                     self.announce_trusted();
                 }
                 _ = records.tick() => {
+                    self.check_load();
                     self.publish_record();
                     self.greet_newcomers();
                 }
@@ -1765,11 +1831,7 @@ impl EventLoop {
                     c.purposes = self.purposes(&c.peer);
                 }
                 self.announced.retain(|_, a| announce::fresh(a.seq));
-                let relays = self.announced.iter().map(|(relay, a)| AnnouncedRelay {
-                    relay: *relay,
-                    addrs: a.addrs.clone(),
-                    limits: a.limits.clone(),
-                });
+                let relays = self.announced.iter().map(|(relay, a)| announced_relay(*relay, a));
                 let _ = reply.send((connections, self.reserved.iter().copied().collect(), relays.collect()));
             }
             Command::ListenAddrs { reply } => {
@@ -2067,6 +2129,15 @@ impl EventLoop {
                     R::CircuitClosed { src_peer_id, dst_peer_id, .. } => (false, vec![src_peer_id, dst_peer_id]),
                     _ => (true, vec![]),
                 };
+                let load = &mut self.relay_load;
+                match &event {
+                    R::ReservationReqAccepted { renewed: false, .. } => load.reservations += 1,
+                    R::ReservationClosed { .. } | R::ReservationTimedOut { .. } => load.reservations = load.reservations.saturating_sub(1),
+                    R::CircuitReqAccepted { .. } => load.circuits += 1,
+                    R::CircuitClosed { .. } => load.circuits = load.circuits.saturating_sub(1),
+                    _ => {}
+                }
+                self.check_load();
                 for peer in peers {
                     let n = self.relaying_for.entry(peer).or_default();
                     *n = if up { *n + 1 } else { n.saturating_sub(1) };
@@ -2195,9 +2266,13 @@ impl EventLoop {
             }
             RrEvent::Message { peer, message: Message::Response { response, .. }, .. } => {
                 tracing::debug!(%peer, peers = response.len(), "peer exchange (signed)");
-                // Each is checked like a flooded record: signed by its peer, fresh, newest wins.
+                // Each is checked like a flooded record: signed by its peer, fresh, newest wins; at
+                // most a few per subnet.
+                let mut per_group = mesh::GroupCount::default();
                 for signed in response.into_iter().take(mesh::PEX_PEERS) {
-                    self.on_peer_record(&signed);
+                    if discovery::verify(&signed).is_ok_and(|(_, record)| per_group.admit(&record.addrs)) {
+                        self.on_peer_record(&signed);
+                    }
                 }
             }
             RrEvent::OutboundFailure { peer, error, .. } => tracing::debug!(%peer, %error, "peer exchange failed"),
@@ -2293,7 +2368,7 @@ impl EventLoop {
             return; // nobody to tell; don't spend the newcomer throttle on it
         }
         let addrs: Vec<Multiaddr> = self.swarm.external_addresses().cloned().collect();
-        let Some(bytes) = announce::encode(&self.metering.keypair, addrs, limits) else {
+        let Some(bytes) = announce::encode(&self.metering.keypair, addrs, limits, self.relay_load.level, self.relay_family.as_ref()) else {
             tracing::debug!("not announcing: no external address yet");
             return;
         };
@@ -2334,13 +2409,18 @@ impl EventLoop {
                 return;
             }
             Some(known) if known.seq >= announcement.seq => return, // a replay or reordering
-            Some(known) => known.addrs != announcement.addrs || known.limits != announcement.limits,
+            Some(known) => {
+                known.addrs != announcement.addrs
+                    || known.limits != announcement.limits
+                    || known.load != announcement.load
+                    || known.family != announcement.family
+            }
             None => true,
         };
-        let info = AnnouncedRelay { relay, addrs: announcement.addrs.clone(), limits: announcement.limits.clone() };
+        let info = announced_relay(relay, &announcement);
         self.announced.insert(relay, announcement);
         if changed {
-            self.emit(Event::RelayAnnounced(info));
+            self.emit(Event::RelayAnnounced(Box::new(info)));
         }
     }
 

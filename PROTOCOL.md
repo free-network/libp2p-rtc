@@ -462,6 +462,28 @@ The node makes the reachability decisions itself:
   the node has a connection to a public address (IP, DNS name or onion; LAN peers don't count):
   offline, every relay looks dead. Back after more than a minute without one (offline, or not running), it ends every backoff and doesn't count
   the gap.
+- **Relay announcements**, gossipsub topic `/libp2p-rtc/relays/1`: a relay with a confirmed
+  public address publishes a signed envelope (domain `libp2p-rtc-relay-announcement`, payload
+  type `/libp2p-rtc/relay-announcement/1`), JSON `{seq, addrs, limits, load, family}`: `seq` its
+  unix seconds (dropped after 5 minutes), `addrs` its dialable addresses, `limits` its
+  `RelayLimits`. It publishes every 60 s, when a peer subscribes and when its `load` changes, at
+  most every 10 s.
+  - `load` is `none`, `moderate` (past 80% of any of its limits: reservations, circuits,
+    replicator streams or their queue memory) or `severe` (past 90%); it drops back only below
+    70% and 80%. Older nodes send none, read as `none`.
+  - `family`, optional, is the relay operator's: `{key, sig}`, a protobuf-encoded public key the
+    operator's relays share and its signature over `libp2p-rtc-family` followed by the relay's
+    peer id bytes. One that doesn't check out is ignored. The family's id is its key's peer id.
+- **Diversity.** Relays and peers are grouped by their public addresses: an IPv4 /16, an IPv6
+  /32 (IPv4-mapped IPv6 as IPv4), a DNS name, and a relay also by its family. Loopback, private,
+  link-local, CGNAT, onion and circuit addresses are in no group. The node reserves on relays in
+  groups apart from those it holds, and a replicator stream goes to relays apart from each other,
+  falling back to the others when nothing else works. Mesh dials go to new groups first. The
+  relay list takes at most 4 relays per group from announcements (built-in relays and relays it
+  has reached don't count), and the peer book keeps at most 2 peers per group.
+- **Load.** A `severe` relay gets no new reservations or replicator streams (those it carries
+  stay), and refusing one doesn't count against its score; `moderate` relays rank after the
+  rest. A `severe` announced more than 5 minutes ago counts as `moderate`.
 - **Too few relays.** While it holds fewer reservations than it wants (2) and knows too few
   relays to try, the node asks its connected peers for the relays they know (at most once a
   minute, each peer at most every 10 minutes), and failing relays back off at most 5 minutes
@@ -545,7 +567,8 @@ answers both.
   envelopes as above) of the most recently seen peers in the responder's peer book, without the
   asker. Peers it has no fresh record for are left out. Each is checked like a flooded record:
   signed by its peer, fresh, and kept only if newer than what we have. Nobody can make a node
-  believe addresses a peer never claimed.
+  believe addresses a peer never claimed. A node takes at most 2 peers per subnet (see
+  *Node behaviour*, "Diversity") from one answer, on either version.
 - **`/libp2p-rtc/pex/1`**, for older nodes: up to 16 `[peer id, [address, ...]]` pairs from the
   same peers, on circuit, public and DNS addresses only. The pairs aren't signed. Dials
   authenticate the peer id, so a wrong address only fails. A node keeps at most 8 addresses
@@ -566,7 +589,8 @@ that, the node's own pages count as same-origin, but only when loaded from an IP
   settings, `status`, credit `balances` per peer, the bootstrap relays, addresses, the hint, and
   the counts of sessions and open channels (`channels`), and `relayBook`: every relay the node
   knows, with its `standing` (`good`, `demoted`, `flagged`, `avoided`, `blocked`), `score`,
-  `evidence` and `flags` (the flags against it that count for us: flagger, kind, weight)
+  `evidence`, `flags` (the flags against it that count for us: flagger, kind, weight), `load`
+  and `family` (from its announcement)
   (see *Node behaviour*, "Relay scores"), and `trust`: `trusted` (peer → weight), `weights`
   (how much each peer within 2 hops counts, 0 to 1) and `edges` (see "Web of trust").
 - `GET /` is the admin web UI: an overview, the connection graph, peers, known relays,
@@ -604,7 +628,9 @@ lists them all:
 - **Relaying for others:** `is-relay` (unset: while a public IP address is confirmed; `true`:
   always; `false`: never) plus its limits (`max-circuit-bytes`, `max-circuit-secs`,
   `max-circuits`, `max-circuits-per-peer`, `max-reservations`, `free-allowance`,
-  `pow-bytes-per-hash`, `max-pow-bytes`). `replicate` (default on) serves replicator streams
+  `pow-bytes-per-hash`, `max-pow-bytes`). `relay-family-key`: the operator's family key file,
+  created if missing (default `<state-dir>/family.key` if it exists); copy it to the operator's
+  other relays. `replicate` (default on) serves replicator streams
   while relaying; `replicate-rate` caps their bytes per second to subscribers (default unlimited).
 - **Browsers:** `nodetrust` (default on, never in onion-only mode), `nodetrust-issuer`,
   `wss-listen` (default `/ip4/0.0.0.0/tcp/4443/tls/ws`). See *Secure websockets*.
@@ -637,11 +663,12 @@ websockets and reached through relay circuits. Its default bootstrap relay is th
 |---|---|
 | `config.json` | settings (see *Configuration*), also written by the admin API |
 | `identity.key` | protobuf-encoded libp2p keypair |
+| `family.key` | optional: the relay operator's family key, protobuf-encoded (see `relay-family-key`) |
 | `ledger.json` | credit balances (`Ledger`), saved on change and on shutdown |
-| `trust.json` | whom the user trusts to judge relays: peer id → weight (1 to 100) |
-| `relays.json` | known relays: addrs, limits, last seen, last reachable, recent failures, score, blocked; when we last had a connection to a public address |
+| `trust.json` | whom the user trusts to judge relays: peer id → weight (1 to 100; 0 distrusts) |
+| `relays.json` | known relays: addrs, limits, load, family, last seen, last reachable, recent failures, score, blocked; when we last had a connection to a public address |
 | `nodetrust/` | the nodetrust certificate (`cert.json`) and its key (`tls.key`) |
-| `peers.json` | the last 64 peers we were connected to and their addresses (`PeerBook`), to rejoin through |
+| `peers.json` | the last 64 peers we were connected to (at most 2 per subnet) and their addresses (`PeerBook`), to rejoin through |
 | `addrs` | with public addresses: dialable addresses, one per line (for relay operators) |
 | `tor/` | Arti state: Tor guards, directory cache, the onion service's key |
 | `probes.jsonl` | the lag probes of the last week, one JSON object per line (see *Lag reports*) |

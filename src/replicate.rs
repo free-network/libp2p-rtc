@@ -16,7 +16,7 @@
 //! takes. Relays serve both; peers try `/2` first, and relays send `HEADER` only to `/2`
 //! subscribers.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -419,12 +419,13 @@ impl Relay {
 }
 
 /// Serves `/libp2p-rtc/replicate/1` and `/2` as a relay: while we relay, with `limits`, charging `ledger`.
-pub(crate) fn serve(node: &Node, limits: ReplicateLimits, terms: Terms) -> Result<()> {
+/// `fill` gets how full the streams are, in percent of the limits, for the load we announce.
+pub(crate) fn serve(node: &Node, limits: ReplicateLimits, terms: Terms, fill: Arc<std::sync::atomic::AtomicU8>) -> Result<()> {
     let mut incoming = node.accept_raw(PROTOCOL)?;
     let mut incoming_2 = node.accept_raw(PROTOCOL_2)?;
     let hub = Arc::new(Mutex::new(Hub { limits, rooms: HashMap::new(), queued: Arc::default(), bucket: (0.0, rt::Instant::now()) }));
     let relay = Relay { node: node.downgrade(), hub: hub.clone(), ledger: node.ledger.clone(), terms, relaying: node.relaying.clone() };
-    rt::spawn(reap(Arc::downgrade(&hub)));
+    rt::spawn(reap(Arc::downgrade(&hub), fill));
     let relay_2 = relay.clone();
     rt::spawn(async move {
         // Ends once the node is gone (with it, the sender of `incoming`), and the reaper with the hub.
@@ -441,11 +442,15 @@ pub(crate) fn serve(node: &Node, limits: ReplicateLimits, terms: Terms) -> Resul
 }
 
 /// Ends streams whose publisher didn't come back in time, or that went quiet.
-async fn reap(hub: Weak<Mutex<Hub>>) {
+async fn reap(hub: Weak<Mutex<Hub>>, fill: Arc<std::sync::atomic::AtomicU8>) {
     loop {
         rt::sleep(Duration::from_secs(1)).await;
         let Some(hub) = hub.upgrade() else { return };
         let mut hub = lock_hub(&hub);
+        let share = |n: usize, max: usize| if max == 0 { 1.0 } else { n as f64 / max as f64 };
+        let queued = hub.queued.load(std::sync::atomic::Ordering::Relaxed);
+        let full = share(hub.rooms.len(), hub.limits.max_streams).max(share(queued, hub.limits.max_queued));
+        fill.store((full.min(1.0) * 100.0) as u8, std::sync::atomic::Ordering::Relaxed);
         let (grace, idle) = (hub.limits.grace, hub.limits.idle);
         let done: Vec<Id> = hub
             .rooms
@@ -457,6 +462,19 @@ async fn reap(hub: Weak<Mutex<Hub>>) {
             hub.end(&id);
         }
     }
+}
+
+/// A relay's subnets and its operator family, from the relay book or its announcement.
+fn relay_groups(
+    book: &HashMap<PeerId, crate::autorelay::KnownRelay>,
+    announced: &[crate::AnnouncedRelay],
+    relay: &PeerId,
+    addrs: &[Multiaddr],
+) -> BTreeSet<String> {
+    let mut groups = crate::discovery::groups(addrs);
+    let family = book.get(relay).and_then(|k| k.family).or_else(|| announced.iter().find(|a| a.relay == *relay)?.family);
+    groups.extend(family.map(crate::discovery::family_group));
+    groups
 }
 
 /// `v2`: the peer speaks `/2`.
@@ -997,6 +1015,16 @@ impl Node {
         for (relay, known) in book.iter().filter(|(_, k)| replicates(&k.limits)) {
             add(*relay, &known.addrs);
         }
+        // Nearly full relays last; among the rest, relays sharing a subnet or family with one
+        // before them go behind those that don't (plans/relay-selection.md, §1, §3).
+        let load = |relay: &PeerId| match (book.get(relay), announced(*relay)) {
+            (Some(known), _) => known.load_now(),
+            (None, Some(a)) => a.load,
+            (None, None) => crate::Load::None,
+        };
+        let (open, full): (Vec<_>, Vec<_>) = out.into_iter().partition(|(r, _)| load(r) != crate::Load::Severe);
+        let mut out = crate::discovery::diversify(open, BTreeSet::new(), |(r, a)| relay_groups(&book, &status.relays, r, a));
+        out.extend(full);
         Ok(out)
     }
 
@@ -1228,6 +1256,11 @@ impl PublishTask {
         if let Ok(more) = node.replicators(&self.options).await {
             candidates.extend(more.into_iter().filter(|(r, _)| !before.contains(r)));
         }
+        // Relays apart from those still carrying the stream first.
+        let book = lock(&node.relay_book).relays.clone();
+        let held: BTreeSet<String> =
+            self.links.iter().filter(|l| !l.mirror).flat_map(|l| relay_groups(&book, &[], &l.relay, &l.addrs)).collect();
+        let candidates = crate::discovery::diversify(candidates, held, |(r, a)| relay_groups(&book, &[], r, a));
         let all = candidates.clone();
         for (relay, addrs) in candidates {
             if self.links.iter().filter(|l| !l.mirror).count() >= self.options.relays.max(1) {

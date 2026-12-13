@@ -295,7 +295,7 @@ Without a mesh, NATed nodes only talk to relays: a star. Instead:
 - candidates come from records, announcements, the DHT table, the **PeerBook** and **peer exchange** (16 peers per new connection);
 - gossipsub keeps mesh connections open and prunes beyond 12, so records flow peer to peer.
 
-The **PeerBook** keeps the last 64 peers that answered identify (8 addresses each). Apps persist it (`peers.json`), so a restarted node rejoins even when the bootstrap relays are down.
+The **PeerBook** keeps the last 64 peers that answered identify (8 addresses each, at most 2 per subnet; peer exchange also takes at most 2 per subnet per answer). Apps persist it (`peers.json`), so a restarted node rejoins even when the bootstrap relays are down.
 
 UPnP port mappings make a NATed node directly reachable: a DHT server, and a relay.
 
@@ -303,10 +303,10 @@ UPnP port mappings make a NATed node directly reachable: a DHT server, and a rel
 
 ## Relay discovery
 
-- Relays with a confirmed public address publish a **signed announcement** on `/libp2p-rtc/relays/1` every 60 s: addresses, `RelayLimits`, credit terms, `replicate` limits.
+- Relays with a confirmed public address publish a **signed announcement** on `/libp2p-rtc/relays/1` every 60 s and on load changes: addresses, `RelayLimits`, credit terms, `replicate` limits, **load** (none/moderate/severe at 80/90%), optional signed **family**.
 - Signed timestamp, **5 min expiry**: a replayed announcement can't keep a dead relay listed.
 - With `auto_relay`, the node keeps a **RelayBook** (seeded with `BOOTSTRAP_RELAYS`, persisted as `relays.json`), stays connected to 3 relays and, while it has no public address, **reserves on 2**:
-  not failing → most credit left → lowest RTT.
+  not failing → least loaded → most credit left → lowest RTT, **apart**: not two in one /16, /32 or family where others will do.
 - Failed relays back off 30 s → 1 h (5 min while short of reservations), are forgotten after a day of failing (bootstrap relays never).
 - Short of reservations and of relays to try: **ask connected peers** for the announcements they've heard (`relay-exchange/1`).
 - **Relay scores:** good/bad events (refusals, cut streams, short-changed proof-of-work), 3-day half-life; bad relays demoted, very bad flagged; users can block.

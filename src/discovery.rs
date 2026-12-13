@@ -237,6 +237,61 @@ pub fn decode_hint(hint: &str) -> Result<(PeerId, Vec<Multiaddr>)> {
     Ok((peer, record.addrs))
 }
 
+/// Where an address is, for diversity (plans/relay-selection.md, §1): its public IPv4 /16 or IPv6
+/// /32 (I2P's masks), or its DNS name. Loopback, private, link-local, onion and circuit addresses
+/// have none, so they never clash: LAN setups and tests on one host stay as they are.
+/// IPv4-mapped IPv6 counts as IPv4 (freenet-core learned that one the hard way).
+pub(crate) fn group(addr: &Multiaddr) -> Option<String> {
+    use std::net::IpAddr;
+    if addr.iter().any(|p| p == Protocol::P2pCircuit) {
+        return None;
+    }
+    let ip = addr.iter().find_map(|p| match p {
+        Protocol::Ip4(ip) => Some(Ok(IpAddr::V4(ip))),
+        Protocol::Ip6(ip) => Some(Ok(ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4))),
+        Protocol::Dns(name) | Protocol::Dns4(name) | Protocol::Dns6(name) | Protocol::Dnsaddr(name) => Some(Err(name.to_lowercase())),
+        _ => None,
+    })?;
+    match ip {
+        Err(name) => Some(format!("dns:{name}")),
+        Ok(ip) if rank(&Multiaddr::from(ip)) != 1 => None,
+        Ok(IpAddr::V4(ip)) => Some(format!("ip4:{}.{}", ip.octets()[0], ip.octets()[1])),
+        Ok(IpAddr::V6(ip)) => Some(format!("ip6:{:x}:{:x}", ip.segments()[0], ip.segments()[1])),
+    }
+}
+
+/// The group of a relay operator's family (see `announce::Family`).
+pub(crate) fn family_group(family: PeerId) -> String {
+    format!("family:{family}")
+}
+
+/// The groups of every address in `addrs`.
+pub(crate) fn groups<'a>(addrs: impl IntoIterator<Item = &'a Multiaddr>) -> std::collections::BTreeSet<String> {
+    addrs.into_iter().filter_map(group).collect()
+}
+
+/// `items` reordered so that each one whose groups meet those of the items before it (or `taken`)
+/// moves behind every one that doesn't, order kept otherwise. Picking the first n that work then
+/// spreads them over subnets and operators, and still finds n when it can't.
+pub(crate) fn diversify<T>(
+    items: Vec<T>,
+    mut taken: std::collections::BTreeSet<String>,
+    groups: impl Fn(&T) -> std::collections::BTreeSet<String>,
+) -> Vec<T> {
+    let (mut apart, mut clashing) = (Vec::new(), Vec::new());
+    for item in items {
+        let g = groups(&item);
+        if g.is_disjoint(&taken) {
+            taken.extend(g);
+            apart.push(item);
+        } else {
+            clashing.push(item);
+        }
+    }
+    apart.extend(clashing);
+    apart
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +386,28 @@ mod tests {
         // Nothing public yet: the best listen addresses, loopback last.
         let lan = hint_addrs(listen[..2].to_vec(), vec![]);
         assert_eq!(lan, vec![listen[1].clone(), listen[0].clone()]);
+    }
+
+    #[test]
+    fn groups_mask_public_addresses_and_diversify_keeps_order() {
+        let g = |s: &str| group(&s.parse().unwrap());
+        assert_eq!(g("/ip4/65.21.82.174/udp/4001/quic-v1"), Some("ip4:65.21".into()));
+        assert_eq!(g("/ip4/65.21.1.1/tcp/1"), g("/ip4/65.21.200.9/tcp/2"));
+        assert_eq!(g("/ip6/2001:db8:1:2::1/tcp/1"), Some("ip6:2001:db8".into()));
+        assert_eq!(g("/ip6/::ffff:65.21.3.4/tcp/1"), Some("ip4:65.21".into()), "IPv4-mapped is IPv4");
+        assert_eq!(g("/dns4/Relay.Example/tcp/443/tls/ws"), Some("dns:relay.example".into()));
+        for none in ["/ip4/127.0.0.1/tcp/1", "/ip4/192.168.1.2/tcp/1", "/ip6/fe80::1/tcp/1", "/ip4/100.64.0.1/tcp/1"] {
+            assert_eq!(g(none), None, "{none}");
+        }
+        let circuit = format!("/ip4/65.21.82.174/tcp/1/p2p/{}/p2p-circuit", PeerId::random());
+        assert_eq!(g(&circuit), None);
+
+        let a = |s: &str| -> Multiaddr { s.parse().unwrap() };
+        let items = vec![(1, a("/ip4/65.21.1.1/tcp/1")), (2, a("/ip4/65.21.2.2/tcp/1")), (3, a("/ip4/1.2.3.4/tcp/1")), (4, a("/ip4/10.0.0.1/tcp/1"))];
+        let order: Vec<u8> = diversify(items.clone(), Default::default(), |(_, addr)| groups([addr])).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(order, vec![1, 3, 4, 2], "the second 65.21 goes last; private addresses never clash");
+        let taken = groups([&a("/ip4/1.2.9.9/tcp/1")]);
+        let order: Vec<u8> = diversify(items, taken, |(_, addr)| groups([addr])).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(order, vec![1, 4, 2, 3], "what's already taken counts too");
     }
 }

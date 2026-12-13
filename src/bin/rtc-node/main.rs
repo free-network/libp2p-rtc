@@ -4,7 +4,8 @@
 //!   rtc-node [--state-dir DIR] [--ws-listen 127.0.0.1:7700] [--is-relay --port 4001 --external-ip IP] …
 //!
 //! Every option is also a key in `<state-dir>/config.json`; flags override the file. `rtc-node
-//! --help` lists them. The state dir holds `identity.key`, `ledger.json`, `relays.json`, `trust.json`,
+//! --help` lists them. The state dir holds `identity.key`, `family.key` (optional: a relay
+//! operator's family), `ledger.json`, `relays.json`, `trust.json`,
 //! `peers.json` (peers we were connected to), and for nodes with public addresses `addrs`: their
 //! dialable addresses, one per line.
 
@@ -261,7 +262,13 @@ async fn serve(
 ) -> Result<(), Fail> {
     let state_dir = effective.state_dir.clone().unwrap_or_else(|| settings::state_dir(&cli));
     std::fs::create_dir_all(&state_dir)?;
-    let mut config = effective.node_config(load_or_create_keypair(&state_dir.join("identity.key"))?)?;
+    let mut config = effective.node_config(load_or_create_keypair(&state_dir.join("identity.key"), "identity")?)?;
+    let family = effective.relay_family_key.clone().or_else(|| Some(state_dir.join("family.key")).filter(|p| p.exists()));
+    if let Some(path) = family {
+        let family = load_or_create_keypair(&path, "relay family key")?;
+        tracing::info!(family = %family.public().to_peer_id(), "relays in a family");
+        config.relay_family = Some(family);
+    }
     let key = (config.onion.state_dir.clone(), config.onion.config_file.clone());
     let running = match tor.take() {
         Some((started_with, running)) if started_with == key => running,
@@ -437,13 +444,13 @@ fn persist(node: &Node, state_dir: &Path) {
     }
 }
 
-fn load_or_create_keypair(path: &Path) -> Result<Keypair, Fail> {
+fn load_or_create_keypair(path: &Path, what: &str) -> Result<Keypair, Fail> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Keypair::from_protobuf_encoding(&bytes)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let keypair = Keypair::generate_ed25519();
             settings::write_atomically(path, &keypair.to_protobuf_encoding()?)?;
-            tracing::info!(path = %path.display(), "created a new identity");
+            tracing::info!(path = %path.display(), "created a new {what}");
             Ok(keypair)
         }
         Err(e) => Err(format!("reading {}: {e}", path.display()).into()),
