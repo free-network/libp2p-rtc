@@ -2,7 +2,7 @@
 //! touch with a few of them, holding reservations while we aren't publicly reachable, and buying
 //! credit with proof-of-work when it runs low. See PROTOCOL.md, "Node behaviour".
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -88,6 +88,52 @@ pub struct RelayBook {
     /// Unix seconds when we last had a connection to a public address (LAN peers don't count).
     #[serde(default)]
     pub online_at: u64,
+    /// The latest relay choices, newest last, at most [`DECISIONS`]; not persisted.
+    #[serde(skip)]
+    pub decisions: VecDeque<Decision>,
+}
+
+/// Most relay choices kept (see [`RelayBook::decisions`]).
+const DECISIONS: usize = 50;
+/// Candidates recorded per choice.
+const DECISION_CANDIDATES: usize = 8;
+
+/// A relay choice the node made, with what it chose from and how it went: to see whether the
+/// ranking picks well before changing it (plans/relay-selection.md, §6, after freenet-core's
+/// `RoutingDecisionInfo`).
+#[derive(Debug, Clone, Serialize)]
+pub struct Decision {
+    /// Unix seconds.
+    pub at: u64,
+    /// `reserve` (a reservation) or `stream` (a replicator stream's relay).
+    pub kind: &'static str,
+    /// The best candidates, in the order they were tried, with what ranked them.
+    pub candidates: Vec<Ranked>,
+    /// The relays tried, and how each went.
+    pub picks: Vec<Pick>,
+}
+
+/// A candidate relay and its rank keys, as far as they were known.
+#[derive(Debug, Clone, Serialize)]
+pub struct Ranked {
+    pub relay: PeerId,
+    /// Failing, out of proof-of-work budget this hour, or demoted: ranks after the rest.
+    pub behind: bool,
+    pub load: Load,
+    /// Bytes of credit left with it.
+    pub credit: Option<i64>,
+    pub rtt_ms: Option<u64>,
+    /// Its subnets and family (see `discovery::groups`).
+    pub groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Pick {
+    pub relay: PeerId,
+    /// Whether it worked; `None` while in flight.
+    pub ok: Option<bool>,
+    /// For a reservation that worked: how long it held, once it ended.
+    pub held_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -313,6 +359,49 @@ fn now() -> u64 {
 }
 
 impl RelayBook {
+    pub(crate) fn decided(&mut self, decision: Decision) {
+        self.decisions.push_back(decision);
+        while self.decisions.len() > DECISIONS {
+            self.decisions.pop_front();
+        }
+    }
+
+    /// How picking `relay` for `kind` went, on the newest choice still waiting to hear.
+    pub(crate) fn went(&mut self, kind: &str, relay: &PeerId, ok: bool) {
+        let pick = self.decisions.iter_mut().rev().filter(|d| d.kind == kind).flat_map(|d| d.picks.iter_mut()).find(|p| p.relay == *relay && p.ok.is_none());
+        if let Some(pick) = pick {
+            pick.ok = Some(ok);
+        }
+    }
+
+    /// Notes how long reservations that worked held, once they're gone from `reserved`.
+    fn ended(&mut self, reserved: &HashSet<PeerId>, now: u64) {
+        for d in self.decisions.iter_mut().filter(|d| d.kind == "reserve") {
+            for p in d.picks.iter_mut().filter(|p| p.ok == Some(true) && p.held_secs.is_none() && !reserved.contains(&p.relay)) {
+                p.held_secs = Some(now.saturating_sub(d.at));
+            }
+        }
+    }
+
+    /// A candidate as a choice records it, from what we know of it: its standing and load, and
+    /// with `ledger` and `rtt`, its credit and round-trip time.
+    pub(crate) fn ranked(&self, relay: PeerId, ledger: Option<&crate::metering::Ledger>, rtt: Option<u64>) -> Ranked {
+        let known = self.relays.get(&relay);
+        let (behind, credit) = match (known, ledger) {
+            (Some(k), Some(ledger)) => rank_key(&relay, k, ledger),
+            (Some(k), None) => (k.failures > 0 || k.standing() == Standing::Demoted, None),
+            (None, _) => (false, None),
+        };
+        Ranked {
+            relay,
+            behind,
+            load: known.map_or(Load::None, KnownRelay::load_now),
+            credit: credit.map(|c| c.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64),
+            rtt_ms: rtt,
+            groups: known.map(|k| k.groups().into_iter().collect()).unwrap_or_default(),
+        }
+    }
+
     /// Scores something `relay` did to us, if it's a relay we know.
     pub(crate) fn record(&mut self, relay: &PeerId, outcome: Result<(), Bad>) {
         if let Some(known) = self.relays.get_mut(relay) {
@@ -522,6 +611,7 @@ impl Manager {
                 book.online(now);
                 book.forget_stale();
             }
+            book.ended(&reserved, now);
             let ledger = lock(&self.node.ledger);
             rank(&book, &ledger, &rtt, node.peer_id())
         };
@@ -540,6 +630,18 @@ impl Manager {
                     self.asked = Some(crate::rt::Instant::now());
                     tracing::debug!(asked, reserved = reserved.len(), "too few relays to reserve on; asked peers for more");
                 }
+            }
+            if !wanted.is_empty() {
+                let ledger = lock(&self.node.ledger).clone();
+                let mut book = lock(&self.node.relay_book);
+                let ranked = candidates.iter().filter(|(r, _)| !reserved.contains(r)).take(DECISION_CANDIDATES);
+                let decision = Decision {
+                    at: now,
+                    kind: "reserve",
+                    candidates: ranked.map(|(r, _)| book.ranked(*r, Some(&ledger), rtt.get(r).copied())).collect(),
+                    picks: wanted.iter().map(|(r, _)| Pick { relay: *r, ok: None, held_secs: None }).collect(),
+                };
+                book.decided(decision);
             }
             for (relay, known) in wanted {
                 let known = known.clone();
@@ -694,12 +796,18 @@ fn rank(book: &RelayBook, ledger: &crate::metering::Ledger, rtt: &HashMap<PeerId
     let mut ranked: Vec<_> =
         book.relays.iter().filter(|(r, k)| **r != us && !k.addrs.is_empty() && !k.avoided()).map(|(r, k)| (*r, k.clone())).collect();
     ranked.sort_by_key(|(relay, known)| {
-        let credit = known.limits.as_ref().map_or(0, |l| ledger.credit_left(relay, &l.terms));
-        let broke = ledger.pow_budget_spent(relay, crate::metering::unix_hour());
-        let demoted = known.standing() == Standing::Demoted;
-        (known.failures > 0 || broke || demoted, known.load_now(), std::cmp::Reverse(credit), rtt.get(relay).copied().unwrap_or(u64::MAX), std::cmp::Reverse(known.last_reachable))
+        let (behind, credit) = rank_key(relay, known, ledger);
+        (behind, known.load_now(), std::cmp::Reverse(credit.unwrap_or(0)), rtt.get(relay).copied().unwrap_or(u64::MAX), std::cmp::Reverse(known.last_reachable))
     });
     ranked
+}
+
+/// Whether a relay ranks behind the rest (failing, out of proof-of-work budget this hour, or
+/// demoted), and the credit we have left with it (`None` if it sells none).
+fn rank_key(relay: &PeerId, known: &KnownRelay, ledger: &crate::metering::Ledger) -> (bool, Option<i128>) {
+    let credit = known.limits.as_ref().map(|l| ledger.credit_left(relay, &l.terms));
+    let broke = ledger.pow_budget_spent(relay, crate::metering::unix_hour());
+    (known.failures > 0 || broke || known.standing() == Standing::Demoted, credit)
 }
 
 /// Reserves on `relay` ([`try_reserve`]) and scores how it went: accepted is good; failing while
@@ -713,9 +821,12 @@ async fn reserve(node: &Node, relay: PeerId, known: &KnownRelay) -> crate::Resul
         Err(_) if node.status().await?.connections.iter().any(|c| c.peer == relay) => Some(Err(Bad::Refused)),
         Err(_) => None,
     };
+    let mut book = lock(&node.relay_book);
+    book.went("reserve", &relay, result.is_ok());
     if let Some(outcome) = outcome {
-        lock(&node.relay_book).record(&relay, outcome);
+        book.record(&relay, outcome);
     }
+    drop(book);
     result
 }
 
@@ -795,6 +906,29 @@ mod tests {
         book.relays.insert(apart, at("/ip4/1.2.3.4/tcp/1", None));
         let order: Vec<PeerId> = rank(&book, &Ledger::default(), &HashMap::from([(full, 1), (apart, 100)]), PeerId::random()).into_iter().map(|(r, _)| r).collect();
         assert_eq!(order, vec![apart, full], "load before RTT");
+    }
+
+    #[test]
+    fn decisions_record_how_picks_went_and_how_long_reservations_held() {
+        let mut book = RelayBook::default();
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let pick = |relay| Pick { relay, ok: None, held_secs: None };
+        book.decided(Decision { at: 100, kind: "reserve", candidates: vec![book.ranked(a, None, Some(5))], picks: vec![pick(a), pick(b)] });
+        book.went("reserve", &a, true);
+        book.went("reserve", &b, false);
+        book.went("stream", &a, false); // no stream choice waiting: nothing
+        book.ended(&HashSet::from([a]), 150);
+        assert_eq!(book.decisions[0].picks[0].held_secs, None, "still held");
+        book.ended(&HashSet::new(), 400);
+        let picks = &book.decisions[0].picks;
+        assert_eq!((picks[0].ok, picks[0].held_secs), (Some(true), Some(300)));
+        assert_eq!((picks[1].ok, picks[1].held_secs), (Some(false), None));
+        assert_eq!(book.decisions[0].candidates[0].rtt_ms, Some(5));
+        for _ in 0..DECISIONS {
+            book.decided(Decision { at: 500, kind: "stream", candidates: vec![], picks: vec![] });
+        }
+        assert_eq!(book.decisions.len(), DECISIONS, "the oldest go");
+        assert!(book.decisions.iter().all(|d| d.kind == "stream"));
     }
 
     #[test]

@@ -311,6 +311,7 @@ UPnP port mappings make a NATed node directly reachable: a DHT server, and a rel
   not failing → least loaded → most credit left → lowest RTT, **apart**: not two in one /16, /32 or family where others will do.
 - Failed relays back off 30 s → 1 h (5 min while short of reservations), are forgotten after a day of failing (bootstrap relays never).
 - Short of reservations and of relays to try: **ask connected peers** for the announcements they've heard (`relay-exchange/1`).
+- The last 50 **relay choices** (candidates, rank keys, picks, how long reservations held) are in `/admin`, to judge the ranking before changing it.
 - **Relay scores:** good/bad events (refusals, cut streams, short-changed proof-of-work, **tests**: a helper dials us through the relay every ~10 min; publishers' canaries listen through each relay), 3-day half-life; bad relays demoted, very bad flagged; users can block.
 - No connection to a public address (LAN peers don't count) = offline: nobody is forgotten. Back after > 1 min, every backoff ends and the gap doesn't count.
 

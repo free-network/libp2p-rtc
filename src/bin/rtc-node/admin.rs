@@ -98,6 +98,8 @@ pub async fn show(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<So
         "balances": balances,
         "bootstrapRelays": bootstrap,
         "relayBook": relay_book,
+        // The latest relay choices: candidates with their rank keys, picks and how they went.
+        "relayDecisions": book.decisions,
         "trust": app.node.trust(),
         "file": to_object(&file),
         "cli": to_object(&app.cli),

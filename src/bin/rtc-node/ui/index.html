@@ -306,9 +306,23 @@ function renderRelays(status) {
           h('td', {}, h('button', { onclick: () => blockRelay(r.id, !r.blocked) }, r.blocked ? 'Unblock' : 'Block')));
       })));
   const input = h('input', { placeholder: 'PeerId of a relay to block', class: 'mono' });
+  // The latest relay choices (GET /admin relayDecisions): what the node picked from, and how it went.
+  const decisions = [...(admin.relayDecisions || [])].reverse().slice(0, 10);
+  const went = (p) => p.ok === null ? 'trying' : !p.ok ? 'failed' : p.held_secs !== null ? `held ${Math.round(p.held_secs / 60)} min` : 'ok';
+  const choices = decisions.length === 0 ? null : h('details', {},
+    h('summary', {}, `Recent relay choices (${decisions.length})`),
+    h('table', {},
+      h('thead', {}, h('tr', {}, ['When', 'For', 'Picked', 'From (rank order: load, credit, RTT)'].map((t) => h('th', {}, t)))),
+      h('tbody', {}, decisions.map((d) => h('tr', {},
+        h('td', {}, new Date(d.at * 1000).toLocaleTimeString()),
+        h('td', {}, d.kind),
+        h('td', { class: 'mono' }, d.picks.map((p) => `${nameOf(admin, p.relay)} (${went(p)})`).join(', ')),
+        h('td', { class: 'mono' }, d.candidates.map((c) =>
+          `${nameOf(admin, c.relay)}${c.behind ? ' (behind)' : ''} ${c.load}${c.credit !== null ? ` ${formatBytes(Math.max(0, c.credit))}` : ''}${c.rtt_ms !== null ? ` ${c.rtt_ms} ms` : ''}`).join('; ')))))));
   el.replaceChildren(table,
     h('p', { class: 'muted' }, 'Score: how the relay has treated us (reservations, proof-of-work, replicated streams), 0.5 for no evidence; old evidence fades over days. Flagged by: peers you trust who flagged it, weighted by your trust. Demoted relays rank last; flagged, avoided (trusted flags weighing 1 or more) and blocked ones aren’t used. Load: how full the relay says it is; nearly full (severe) relays get no new reservations. Relays sharing a subnet or operator family (hover a relay to see its family) aren’t used together where others will do.'),
-    h('div', { class: 'row' }, h('div', { style: 'flex:1' }, input), h('button', { onclick: () => input.value.trim() && blockRelay(input.value.trim(), true) }, 'Block')));
+    h('div', { class: 'row' }, h('div', { style: 'flex:1' }, input), h('button', { onclick: () => input.value.trim() && blockRelay(input.value.trim(), true) }, 'Block')),
+    ...(choices ? [choices] : []));
 }
 
 // ---------------------------------------------------------------- web of trust

@@ -609,7 +609,10 @@ that, the node's own pages count as same-origin, but only when loaded from an IP
   the counts of sessions and open channels (`channels`), and `relayBook`: every relay the node
   knows, with its `standing` (`good`, `demoted`, `flagged`, `avoided`, `blocked`), `score`,
   `evidence`, `flags` (the flags against it that count for us: flagger, kind, weight), `load`
-  and `family` (from its announcement)
+  and `family` (from its announcement); `relayDecisions`: the latest 50 relay choices, each
+  `{at, kind, candidates, picks}`: `kind` `reserve` or `stream`, `candidates` the best 8 in the
+  order tried with their rank keys (`relay`, `behind`, `load`, `credit`, `rtt_ms`, `groups`),
+  `picks` the relays tried with `ok` and, for a reservation that ended, `held_secs`
   (see *Node behaviour*, "Relay scores"), and `trust`: `trusted` (peer → weight), `weights`
   (how much each peer within 2 hops counts, 0 to 1) and `edges` (see "Web of trust").
 - `GET /` is the admin web UI: an overview, the connection graph, peers, known relays,

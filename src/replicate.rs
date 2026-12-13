@@ -468,6 +468,19 @@ async fn reap(hub: Weak<Mutex<Hub>>, fill: Arc<std::sync::atomic::AtomicU8>) {
     }
 }
 
+/// Records where a stream went, among `candidates` (plans/relay-selection.md, §6).
+fn record_choice(node: &Node, candidates: &[(PeerId, Vec<Multiaddr>)], picks: Vec<(PeerId, bool)>) {
+    use crate::autorelay::{Decision, Pick};
+    let mut book = lock(&node.relay_book);
+    let decision = Decision {
+        at: rt::SystemTime::now().duration_since(rt::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+        kind: "stream",
+        candidates: candidates.iter().take(8).map(|(r, _)| book.ranked(*r, None, None)).collect(),
+        picks: picks.into_iter().map(|(relay, ok)| Pick { relay, ok: Some(ok), held_secs: None }).collect(),
+    };
+    book.decided(decision);
+}
+
 /// Listens to our own stream through each of `relays` for [`CANARY_FOR`] (plans/relay-selection.md,
 /// §4): we're both ends, so a relay that drops frames another delivers is to blame. Counts against
 /// each relay that lost frames while another lost none and got some, and for each that lost none.
@@ -1004,15 +1017,19 @@ impl Node {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let mut links: Vec<Link> = Vec::new();
         let candidates = self.replicators(&options).await?;
+        let mut picks = Vec::new();
         for (relay, addrs) in candidates.iter().cloned() {
             if links.len() >= options.relays.max(1) {
                 break;
             }
-            match self.attach(id, relay, addrs, None, &events_tx).await {
+            let attached = self.attach(id, relay, addrs, None, &events_tx).await;
+            picks.push((relay, attached.is_ok()));
+            match attached {
                 Ok(link) => links.push(link),
                 Err(e) => tracing::debug!(%relay, error = %e, "relay didn't take the stream"),
             }
         }
+        record_choice(self, &candidates, picks);
         if links.is_empty() {
             return Err(Error::Replicate("no relay took the stream".into()));
         }
@@ -1335,6 +1352,7 @@ impl PublishTask {
             self.links.iter().filter(|l| !l.mirror).flat_map(|l| relay_groups(&book, &[], &l.relay, &l.addrs)).collect();
         let candidates = crate::discovery::diversify(candidates, held, |(r, a)| relay_groups(&book, &[], r, a));
         let all = candidates.clone();
+        let mut picks = Vec::new();
         for (relay, addrs) in candidates {
             if self.links.iter().filter(|l| !l.mirror).count() >= self.options.relays.max(1) {
                 break;
@@ -1342,7 +1360,9 @@ impl PublishTask {
             if self.links.iter().any(|l| l.relay == relay) {
                 continue;
             }
-            match node.attach(self.id, relay, addrs, None, &self.events_tx).await {
+            let attached = node.attach(self.id, relay, addrs, None, &self.events_tx).await;
+            picks.push((relay, attached.is_ok()));
+            match attached {
                 Ok(mut link) => {
                     tracing::info!(%relay, "relay carries our stream");
                     if let Some(header) = self.header.as_ref().filter(|_| link.v2)
@@ -1355,6 +1375,9 @@ impl PublishTask {
                 }
                 Err(e) => tracing::debug!(%relay, error = %e, "relay didn't take the stream"),
             }
+        }
+        if !picks.is_empty() {
+            record_choice(&node, &all, picks);
         }
         let mut links = std::mem::take(&mut self.links);
         add_mirrors(&node, self.id, &mut links, all, self.options.mirrors, &self.events_tx).await;
