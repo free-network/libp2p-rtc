@@ -276,6 +276,7 @@ impl Manager {
                 .filter(|(r, _)| connected.contains(r) && self.idle(r))
                 // Only relays with terms sell credit.
                 .filter(|(_, k)| k.limits.is_some())
+                .filter(|(r, _)| !ledger.pow_budget_spent(r, crate::metering::unix_hour()))
                 .map(|(r, _)| (*r, ledger.debt(r)))
                 .filter(|(_, debt)| *debt > 0)
                 .collect()
@@ -325,13 +326,15 @@ fn online(connections: &[crate::ConnectionInfo]) -> bool {
     connections.iter().any(|c| !matches!(c.kind, crate::ConnectionKind::Relayed { .. }) && crate::discovery::reachable(&c.addr))
 }
 
-/// Relays to use, best first: those not currently failing, then most credit left, then lowest RTT,
+/// Relays to use, best first: those not currently failing (nor out of proof-of-work budget for
+/// this hour), then most credit left, then lowest RTT,
 /// then most recently reachable.
 fn rank(book: &RelayBook, ledger: &crate::metering::Ledger, rtt: &HashMap<PeerId, u64>, us: PeerId) -> Vec<(PeerId, KnownRelay)> {
     let mut ranked: Vec<_> = book.relays.iter().filter(|(r, k)| **r != us && !k.addrs.is_empty()).map(|(r, k)| (*r, k.clone())).collect();
     ranked.sort_by_key(|(relay, known)| {
         let credit = known.limits.as_ref().map_or(0, |l| ledger.credit_left(relay, &l.terms));
-        (known.failures > 0, std::cmp::Reverse(credit), rtt.get(relay).copied().unwrap_or(u64::MAX), std::cmp::Reverse(known.last_reachable))
+        let broke = ledger.pow_budget_spent(relay, crate::metering::unix_hour());
+        (known.failures > 0 || broke, std::cmp::Reverse(credit), rtt.get(relay).copied().unwrap_or(u64::MAX), std::cmp::Reverse(known.last_reachable))
     });
     ranked
 }

@@ -191,7 +191,8 @@ not payment:
   vouching for each other.
 - **Proof-of-work.** A peer out of credit buys more by solving a SHA-256 challenge from the relay
   (1 byte per hash by default: CPU is cheap next to bandwidth). The hash covers the relay's and
-  the payer's peer ids, so work can't be passed on. See *Relay discovery* for when nodes pay.
+  the payer's peer ids, so work can't be passed on. A payer solves at most 2^31 hashes (about
+  2 CPU-minutes) per relay per hour, so a greedy relay can't keep it busy. See *Relay discovery* for when nodes pay.
 - **Cross-peer credit (later, only if needed).** If "I relayed for A, so B should relay for me"
   turns out to matter, gossip receipts and compute a peer's credit as the max-flow from us to
   them over receipt edges (BarterCast-style). Sybils can't mint credit beyond what honest peers

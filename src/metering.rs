@@ -177,7 +177,19 @@ pub struct Account {
     /// Bytes we replicated for them, as a relay (see `replicate`): counted by us, no receipts.
     #[serde(default)]
     pub replicated: u64,
+    /// Proof-of-work we solved for them this hour: (Unix hour, hashes).
+    #[serde(default)]
+    pub pow_hour: (u64, u64),
 }
+
+/// The current Unix hour, for [`Ledger::spend_pow`].
+pub fn unix_hour() -> u64 {
+    crate::rt::SystemTime::now().duration_since(crate::rt::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 3600)
+}
+
+/// Hashes of proof-of-work we solve for one relay per hour, about 2 CPU-minutes natively. Past it,
+/// we stop paying that relay until the hour is over, so a greedy or broken one can't keep us busy.
+pub const POW_BUDGET: u64 = 1 << 31;
 
 impl Account {
     /// Positive: they've given us more than we've given them.
@@ -198,6 +210,27 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// Takes a challenge of `difficulty` (2^difficulty hashes) from this `hour`'s budget for
+    /// `relay`. If it doesn't fit, takes nothing, marks the budget spent and returns false.
+    pub fn spend_pow(&mut self, relay: PeerId, difficulty: u8, hour: u64) -> bool {
+        let spent = &mut self.accounts.entry(relay).or_default().pow_hour;
+        if spent.0 != hour {
+            *spent = (hour, 0);
+        }
+        let hashes = 1u64.checked_shl(difficulty.into()).unwrap_or(u64::MAX);
+        if spent.1.saturating_add(hashes) > POW_BUDGET {
+            spent.1 = POW_BUDGET;
+            return false;
+        }
+        spent.1 += hashes;
+        true
+    }
+
+    /// Whether this `hour`'s proof-of-work budget for `relay` is spent.
+    pub fn pow_budget_spent(&self, relay: &PeerId, hour: u64) -> bool {
+        self.accounts.get(relay).is_some_and(|a| a.pow_hour.0 == hour && a.pow_hour.1 >= POW_BUDGET)
+    }
+
     pub fn balance(&self, peer: &PeerId) -> i128 {
         self.accounts.get(peer).map_or(0, Account::balance)
     }
@@ -411,5 +444,16 @@ mod tests {
     fn leading_zeros() {
         assert_eq!(leading_zero_bits(&[0, 0, 0b0001_0000, 0xff]), 19);
         assert_eq!(leading_zero_bits(&[0xff]), 0);
+    }
+
+    #[test]
+    fn proof_of_work_per_relay_and_hour_is_capped() {
+        let (mut ledger, relay, other) = (Ledger::default(), PeerId::random(), PeerId::random());
+        assert!(ledger.spend_pow(relay, 30, 7) && ledger.spend_pow(relay, 30, 7));
+        assert!(!ledger.spend_pow(relay, 1, 7), "nothing left");
+        assert!(ledger.pow_budget_spent(&relay, 7) && !ledger.pow_budget_spent(&other, 7));
+        assert!(!ledger.spend_pow(other, 32, 7), "too big for any hour");
+        assert!(ledger.spend_pow(relay, 30, 8) && !ledger.pow_budget_spent(&relay, 8), "a new hour");
+        assert!(!ledger.spend_pow(relay, 64, 9));
     }
 }

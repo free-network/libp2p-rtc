@@ -886,13 +886,17 @@ impl Node {
     }
 
     /// Buys about `bytes` of credit from `relay` with proof-of-work (SHA-256 with leading zero
-    /// bits). Returns the credit granted. Solving runs on a blocking thread.
+    /// bits). Returns the credit granted. Solving runs on a blocking thread. Fails without solving
+    /// once this hour's [`metering::POW_BUDGET`] for `relay` is spent.
     pub async fn buy_credit(&self, relay: PeerId, bytes: u64) -> Result<u64> {
         let challenge = match self.metering(relay, metering::Request::Challenge { bytes }).await? {
             // Only solve what pays `relay` for us; anything else would be work relayed for someone else.
             metering::Response::Challenge(challenge) if challenge.issuer == relay && challenge.payer == self.peer_id => challenge,
             other => return Err(Error::Metering(format!("expected a challenge, got {other:?}"))),
         };
+        if !lock(&self.ledger).spend_pow(relay, challenge.difficulty, metering::unix_hour()) {
+            return Err(Error::Metering(format!("this hour's proof-of-work budget for {relay} is spent")));
+        }
         let nonce = challenge.nonce;
         #[cfg(not(target_arch = "wasm32"))]
         let counter = tokio::task::spawn_blocking(move || challenge.solve())

@@ -335,7 +335,7 @@ libp2p's own defaults (128 KiB, 2 min) only cover hole-punch coordination.
 
 - **Ledger:** per peer, bytes it gave us (relayed for us, or bought with proof-of-work) minus bytes we gave it. We relay while `balance + free_allowance > 0`.
 - **Receipts:** every second the payer signs `(relay, payer, epoch, cumulative bytes)`. Cumulative, so replays change nothing.
-- **Proof-of-work** buys credit when it runs out:
+- **Proof-of-work** buys credit when it runs out, at most 2^31 hashes (~2 CPU-min) per relay per hour:
 
 ```mermaid
 sequenceDiagram
