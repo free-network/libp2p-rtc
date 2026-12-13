@@ -256,10 +256,14 @@ impl WasmChannel {
     pub fn recv(&self) -> Promise {
         let reader = self.reader.clone();
         future_to_promise(async move {
-            match reader.lock().await.recv_frame().await.map_err(js_err)? {
-                Some(libp2p_rtc::Frame::Data(message)) => Ok(Uint8Array::from(message.as_slice()).into()),
-                Some(libp2p_rtc::Frame::Gap(lost)) => Ok((lost as f64).into()),
-                None => Ok(JsValue::UNDEFINED),
+            let mut reader = reader.lock().await;
+            loop {
+                match reader.recv_frame().await.map_err(js_err)? {
+                    Some(libp2p_rtc::Frame::Data(message)) => return Ok(Uint8Array::from(message.as_slice()).into()),
+                    Some(libp2p_rtc::Frame::Gap(lost)) => return Ok((lost as f64).into()),
+                    Some(libp2p_rtc::Frame::Header(_)) => {} // only subscriptions have one
+                    None => return Ok(JsValue::UNDEFINED),
+                }
             }
         })
     }
@@ -396,6 +400,18 @@ impl WasmPublication {
         })
     }
 
+    /// Resolves once the header (at most 65508 bytes) is on its way to the relays, which send it
+    /// to each new subscriber first.
+    #[wasm_bindgen(js_name = setHeader)]
+    pub fn set_header(&self, header: Vec<u8>) -> Promise {
+        let publication = self.publication.clone();
+        future_to_promise(async move {
+            let mut publication = publication.lock().await;
+            publication.as_mut().ok_or_else(|| js_err("the stream has ended"))?.set_header(&header).await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
     /// Ends the stream for its subscribers, after the frames already sent.
     pub fn close(&self) {
         let publication = self.publication.clone();
@@ -416,7 +432,8 @@ pub struct WasmSubscription {
 #[wasm_bindgen]
 impl WasmSubscription {
     /// Resolves to the next frame (a `Uint8Array`), the number of frames lost before the next one
-    /// (a `number`), or `undefined` once the publisher ended the stream. Rejects if it broke.
+    /// (a `number`), the header (`{ header: Uint8Array }`), or `undefined` once the publisher
+    /// ended the stream. Rejects if it broke.
     pub fn next(&self) -> Promise {
         let (subscription, stop) = (self.subscription.clone(), self.stop.clone());
         future_to_promise(async move {
@@ -432,6 +449,11 @@ impl WasmSubscription {
             match next {
                 Some(Ok(Frame::Data(data))) => Ok(Uint8Array::from(data.as_slice()).into()),
                 Some(Ok(Frame::Gap(lost))) => Ok((lost as f64).into()),
+                Some(Ok(Frame::Header(header))) => {
+                    let object = js_sys::Object::new();
+                    js_sys::Reflect::set(&object, &"header".into(), &Uint8Array::from(header.as_slice()))?;
+                    Ok(object.into())
+                }
                 Some(Err(e)) => Err(js_err(e)),
                 None => Ok(JsValue::UNDEFINED),
             }

@@ -221,7 +221,9 @@ libp2p's QUIC transport doesn't expose datagrams, so there is no unreliable path
   under a key only the stream's ticket carries. A subscriber that can't keep up loses its oldest
   frames, so nobody waits for it. Relays charge publisher and subscribers from the same credit,
   serve it by default, and cap all queues at 64 MiB in total. A stream moves to another relay
-  when its relay goes away, and relays tell the publisher who subscribes. Spore's radio uses
+  when its relay goes away, and relays tell the publisher who subscribes. A publisher can leave a
+  header (codec setup, a keyframe) that relays send each new subscriber first (`/replicate/2`).
+  Spore's radio uses
   it, falling back to direct channels. Wire format: PROTOCOL.md, *Replicator streams*; design notes: `plans/replicator.md`.
 
 ### Tor (phase 6, built, always on)

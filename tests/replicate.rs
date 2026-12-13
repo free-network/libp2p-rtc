@@ -119,6 +119,7 @@ async fn a_slow_subscriber_loses_frames_and_slows_nobody() {
         match frame {
             Frame::Data(_) => data += 1,
             Frame::Gap(n) => lost += n,
+            Frame::Header(_) => unreachable!("no header set"),
         }
     }
     assert!(lost > 0, "the slow subscriber lost frames");
@@ -237,30 +238,32 @@ async fn a_stream_moves_to_another_relay_when_its_relay_goes_away() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn subscribers_switch_relays_by_themselves_when_the_stream_has_two() {
-    let ((a, a_addr), (_b, b_addr)) = (relay(generous()).await, relay(generous()).await);
+    let ((a, a_addr), (b, b_addr)) = (relay(generous()).await, relay(generous()).await);
     let publisher = node().await;
     let options = PublishOptions { relays: 2, candidates: vec![a_addr.clone(), b_addr.clone()] };
     let mut publication = timeout(T, publisher.publish(options)).await.expect("timed out").unwrap();
     let ticket = publication.ticket();
     assert_eq!(ticket.relays, vec![a_addr, b_addr]);
     let listener = node().await;
-    let mut sub = subscribe(&listener, &ticket).await; // on the first relay, A
-    publication.send(b"through A").await.unwrap();
-    assert_eq!(next(&mut sub).await, Some(Frame::Data(b"through A".to_vec())));
+    let mut sub = subscribe(&listener, &ticket).await; // on a random one of the two
+    publication.send(b"first").await.unwrap();
+    assert_eq!(next(&mut sub).await, Some(Frame::Data(b"first".to_vec())));
 
-    a.shutdown().await;
+    // Take away the relay it's on.
+    let on_a = listener.status().await.unwrap().connections.iter().any(|c| c.peer == a.peer_id());
+    if on_a { a.shutdown().await } else { b.shutdown().await }
     timeout(T, async {
         loop {
-            publication.send(b"through B").await.unwrap();
+            publication.send(b"through the other").await.unwrap();
             match timeout(Duration::from_millis(200), sub.next()).await {
-                Ok(Some(Ok(Frame::Data(d)))) if d == b"through B" => break,
+                Ok(Some(Ok(Frame::Data(d)))) if d == b"through the other" => break,
                 Ok(Some(Ok(_))) | Err(_) => {}
                 other => panic!("subscription ended: {other:?}"),
             }
         }
     })
     .await
-    .expect("the subscriber never got frames through B");
+    .expect("the subscriber never got frames through the other relay");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -306,4 +309,27 @@ async fn the_publisher_learns_who_subscribes_and_leaves() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     until(vec![b.peer_id()]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_subscribers_get_the_header_first() {
+    let (_relay, relay_addr) = relay(generous()).await;
+    let publisher = node().await;
+    let mut publication = publish(&publisher, &relay_addr).await;
+    let ticket = publication.ticket();
+    publication.set_header(b"codec v1").await.unwrap();
+    publication.send(b"frame 0").await.unwrap();
+
+    let early = node().await;
+    let mut sub = subscribe(&early, &ticket).await;
+    assert_eq!(next(&mut sub).await, Some(Frame::Header(b"codec v1".to_vec())));
+    // A newer header replaces it for those who come later; current subscribers don't get it.
+    publication.set_header(b"codec v2").await.unwrap();
+    publication.send(b"frame 1").await.unwrap();
+    assert_eq!(next(&mut sub).await, Some(Frame::Data(b"frame 1".to_vec())));
+    let late = node().await;
+    let mut late_sub = subscribe(&late, &ticket).await;
+    assert_eq!(next(&mut late_sub).await, Some(Frame::Header(b"codec v2".to_vec())));
+    publication.send(b"frame 2").await.unwrap();
+    assert_eq!(next(&mut late_sub).await, Some(Frame::Data(b"frame 2".to_vec())));
 }

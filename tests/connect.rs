@@ -434,6 +434,7 @@ async fn send_latest_drops_the_oldest_when_the_peer_is_behind() {
         match frame {
             Frame::Data(m) => got.push(u32::from_be_bytes(m.try_into().unwrap())),
             Frame::Gap(n) => lost += n,
+            Frame::Header(_) => unreachable!("channels have no header"),
         }
     }
     assert!(lost > 0, "nothing dropped: {got:?}");

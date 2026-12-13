@@ -20,10 +20,11 @@ await channel.write('hello');
 Live streams to many listeners go through a relay, which copies one upload to every subscriber
 (PROTOCOL.md, *Replicator streams*):
 - `node.publish({ relays, via })` gives an `RtcPublication`: share its `ticket` (event `ticket`
-  when it changes), send frames with `write`, end the stream with `close`. Events `subscribed`
+  when it changes), send frames with `write`, set the header new subscribers get first with
+  `setHeader`, end the stream with `close`. Events `subscribed`
   and `unsubscribed` (detail: the PeerId) and the `subscribers` set say who listens.
 - `node.subscribe(ticket)` gives an `RtcSubscription`, with events `message`, `gap` (frames
-  lost), `eof` and `closed`, and `close()`.
+  lost), `header`, `eof` and `closed`, and `close()`.
 
 Relay credit is bought with proof-of-work, in a Web Worker (`dist/pow-worker.js`, next to
 `index.js`), so the page never stalls while it's paid. Where a worker can't start, for example

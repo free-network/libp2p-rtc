@@ -73,6 +73,7 @@ back in any order. `hello` must be the first request; anything sent before it is
 | `open` | `peer`, `protocol`, `hint?`, `framing?`, `kind?`, `purpose?` | `ch` |
 | `publish` | `relays?`, `via?` | `ch`, `ticket`: a live stream, send-only (see *Replicator streams*) |
 | `subscribe` | `ticket` | `ch`: a live stream, receive-only |
+| `set_header` | `ch`, `header` (base64) | `{}`: the publication's header (see *Replicator streams*) |
 | `close` | `ch` | `{}`: half-close, we send nothing more |
 | `reset` | `ch` | `{}`: abort both directions |
 | `status` | | the node's `Status` (connections, reservations, traffic, relays) |
@@ -114,6 +115,7 @@ reply, or after its `incoming` event for inbound channels.
 {"ev":"ticket","ch":3,"ticket":"rts1.…"} // a published stream moved relays: share the new ticket
 {"ev":"subscribed","ch":3,"peer":"12D3…"}   // a peer subscribed to our published stream
 {"ev":"unsubscribed","ch":3,"peer":"12D3…"} // and stopped
+{"ev":"header","ch":5}                // the next binary frame on ch 5 is the publisher's header
 {"ev":"gap","ch":5,"lost":3}          // 3 frames were lost before the next one (a subscription,
                                       // or a live channel's peer dropped them)
 {"ev":"node","event":{"type":"connected","peer":"…","relayed":true,"addr":"…"}}
@@ -301,12 +303,17 @@ for it.
 - **Sending:** binary frames on the channel as usual, at most 65508 bytes each, with the usual
   credit. Credit comes back once the node has handed the frame to the relays.
 - **`close`** ends the stream: subscribers get `eof` once the frames before it are out.
+- **`set_header`** (at most 65508 bytes, after the frames sent before it): relays keep the latest
+  header and send it to each new subscriber before any frame, for codec setup or the latest
+  keyframe. Current subscribers don't get it; send it as a frame too if they need it.
+  Subscribers see a `header` event, then the header as a binary frame: first, and again after
+  moving to another relay. Relays that only speak `/replicate/1` don't keep it.
 - **Who listens:** `subscribed` and `unsubscribed` events name each subscriber's PeerId, on any
   of the stream's relays, once per peer. A relay that predates them doesn't say.
 - **If a relay goes away,** the node moves the stream to another relay and sends a `ticket`
   event; share the new ticket. If the relay comes back within 30 s, the node takes its stream
   over again there, and subscribers see only a `gap`.
-- **`subscribe`** fails with `bad_ticket` or `replicate_failed` (e.g. `unknown`: no relay in the
+- **`subscribe`** starts on a random relay of the ticket's, so subscribers spread over them. It fails with `bad_ticket` or `replicate_failed` (e.g. `unknown`: no relay in the
   ticket has the stream). Frames arrive as binary messages, losses as `gap` events, the end as
   `eof` then `closed`. If the relay connection breaks, the node subscribes again on the
   ticket's relays for a minute before the channel closes with `replicate_failed`. Sending on a
@@ -315,7 +322,7 @@ for it.
   receives, from the same credit as relayed circuits. It asks for proof-of-work once credit runs
   low, before frames are dropped; the node pays by itself.
 
-**Wire** (`/libp2p-rtc/replicate/1`), for other implementations: messages of `u8 kind`, `u32
+**Wire** (`/libp2p-rtc/replicate/1` and `/2`), for other implementations: messages of `u8 kind`, `u32
 len` (big-endian) and `len` bytes, at most 64 KiB. Kinds:
 
 | kind | name | from | payload |
@@ -329,9 +336,14 @@ len` (big-endian) and `len` bytes, at most 64 KiB. Kinds:
 | 7 | `PAY` | relay | credit is running out: buy some (`/libp2p-rtc/metering/1`) |
 | 8 | `JOINED` | relay | to the publisher: a subscriber's PeerId (bytes). Also, for each current subscriber, after a `CREATE` that takes the stream over again |
 | 9 | `LEFT` | relay | to the publisher: that subscription ended |
+| 10 | `HEADER` | publisher, relay | (`/2` only) a sealed header: the relay keeps the latest and sends it to each new subscriber right after `OK` |
 
+- **Versions:** relays serve `/1` and `/2`; publishers and subscribers try `/2` first. `/2` adds
+  `HEADER`, which relays send only to `/2` subscribers. Relays ignore kinds they don't know from
+  a publisher.
 - **Frames:** inside `DATA`, `u64 seq ‖ u32 epoch` (the nonce, in clear) then ChaCha20-Poly1305
-  ciphertext under the ticket's key. `seq` counts from 0 per publication, and `epoch` is
+  ciphertext under the ticket's key. Headers are sealed the same way with the top bit of `seq`
+  set, counting their own sequence. `seq` counts from 0 per publication, and `epoch` is
   random per publication. A subscriber reports the gaps in `seq` as lost frames, and drops
   frames it has seen.
 - **Ownership:** the relay ties an id to the peer that created it; another peer's `CREATE` gets

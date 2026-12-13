@@ -208,7 +208,7 @@ Everything a node speaks besides libp2p's own:
 | `/libp2p-rtc/kad/1` | Kademlia | peer records by id (separate from IPFS's DHT) |
 | `/libp2p-rtc/pex/2` (`/1`) | request-response, CBOR | peer exchange: signed records of 16 peers from the other's book (`/1`: unsigned) |
 | `/libp2p-rtc/metering/1` | request-response | receipts, credit challenges and proofs |
-| `/libp2p-rtc/replicate/1` | stream | replicator streams |
+| `/libp2p-rtc/replicate/2` (`/1`) | stream | replicator streams (`/2`: headers) |
 | `/libp2p-rtc/probe/1` | raw stream | lag probes |
 | app protocols, e.g. `/spore/radio/1` | stream | channels (`messages` or `raw` framing) |
 
@@ -388,7 +388,7 @@ flowchart LR
 
 ## Replicator wire and limits
 
-`/libp2p-rtc/replicate/1`: messages of `u8 kind | u32 len (BE) | payload`, ≤ 64 KiB.
+`/libp2p-rtc/replicate/1` and `/2`: messages of `u8 kind | u32 len (BE) | payload`, ≤ 64 KiB.
 
 | kind | name | from | payload |
 |---|---|---|---|
@@ -400,6 +400,7 @@ flowchart LR
 | 6 | `END` | relay | the publisher closed its stream |
 | 7 | `PAY` | relay | credit running low: buy some |
 | 8, 9 | `JOINED`, `LEFT` | relay | to the publisher: who subscribed, left |
+| 10 | `HEADER` | publisher, relay | `/2`: kept, sent to each new subscriber first |
 
 - The id belongs to the peer that created it; its `CREATE` within **30 s** of a break takes it over again. **60 s** idle ends a stream.
 - Limits: 256 streams, 4 per publisher, 64 subscribers each; queues of 32 frames / 256 KiB per subscriber, **64 MiB in total**.

@@ -357,6 +357,15 @@ export class RtcPublication extends EventTarget {
     return sent;
   }
 
+  /** Sets the header (at most 65508 bytes): relays send it to each new subscriber before any
+   * frame (codec setup, the latest keyframe). Current subscribers don't get it: write it too. */
+  setHeader(data: Uint8Array | string): Promise<void> {
+    if (this.closed) return Promise.reject(new Error(`stream ${this.id} has ended`));
+    const sent = this.wasm.setHeader(toBytes(data));
+    this.writes = sent.catch((e) => this.finish({ code: 'replicate_failed', message: String(e) }));
+    return sent;
+  }
+
   /** Ends the stream once the frames already written are out. */
   close(): void {
     if (this.closed) return;
@@ -396,7 +405,8 @@ export class RtcPublication extends EventTarget {
 
 /**
  * A live stream we listen to. Events: `message` (detail: Uint8Array), `gap` (detail: how many
- * frames were lost before the next one), `eof` (the publisher ended it), `closed` (detail: null
+ * frames were lost before the next one), `header` (detail: Uint8Array, the publisher's header,
+ * first and again after a relay change), `eof` (the publisher ended it), `closed` (detail: null
  * or {code, message}).
  */
 export class RtcSubscription extends EventTarget {
@@ -420,11 +430,12 @@ export class RtcSubscription extends EventTarget {
   private async read() {
     try {
       for (;;) {
-        const next: Uint8Array | number | undefined = await this.wasm.next();
+        const next: Uint8Array | number | { header: Uint8Array } | undefined = await this.wasm.next();
         if (this.closed) return;
         if (next === undefined) break;
         if (typeof next === 'number') this.dispatchEvent(new CustomEvent('gap', { detail: next }));
-        else this.dispatchEvent(new CustomEvent('message', { detail: next }));
+        else if (next instanceof Uint8Array) this.dispatchEvent(new CustomEvent('message', { detail: next }));
+        else this.dispatchEvent(new CustomEvent('header', { detail: next.header }));
       }
       this.dispatchEvent(new Event('eof'));
       this.finish(null);

@@ -162,6 +162,8 @@ enum Ctl {
 
 enum WriteCmd {
     Data(Bytes),
+    /// Publications only: `set_header`.
+    Header(Vec<u8>),
     Close,
     Reset,
 }
@@ -172,6 +174,7 @@ struct ChanEntry {
     reader: AbortHandle,
     /// Raw streams: whether reading and writing are done.
     raw: Option<(bool, bool)>,
+    publication: bool,
     _open: OpenChannel,
     /// The app's `purpose` for the channel, shown on the peer's connections.
     _purpose: Option<libp2p_rtc::Tag>,
@@ -492,6 +495,14 @@ impl Session {
                     let opened = node.subscribe(&ticket).await.map(|s| Opened::Subscription(s, ticket.publisher)).map_err(Into::into);
                     let _ = ctl.send(Ctl::Opened { id, protocol: libp2p_rtc::replicate::PROTOCOL.into(), purpose: None, ident, opened });
                 });
+            }
+            "set_header" => {
+                let ch = request.get("ch").and_then(Value::as_u64).ok_or_else(|| api_error("bad_request", "missing ch"))? as u32;
+                let header = data_encoding::BASE64.decode(str_field("header")?.as_bytes()).map_err(|_| api_error("bad_request", "header must be base64"))?;
+                let entry = self.channels.get(&ch).filter(|e| e.publication).ok_or_else(|| api_error("unknown_channel", format!("{ch} isn't a publication")))?;
+                // After the frames sent before it, like close.
+                entry.tx.try_send(WriteCmd::Header(header)).map_err(|_| api_error("no_credit", "channel queue is full"))?;
+                self.reply(id, json!({})).await;
             }
             "close" | "reset" => {
                 let ch = request.get("ch").and_then(Value::as_u64).ok_or_else(|| api_error("bad_request", "missing ch"))? as u32;
@@ -875,6 +886,7 @@ impl Session {
             }
         }
         let subscription = matches!(opened, Opened::Subscription(..));
+        let publication = matches!(opened, Opened::Publication(..));
         // The window plus room for close and reset.
         let (tx, rx) = mpsc::channel(WINDOW + 2);
         let (out, ctl) = (self.out.clone(), self.ctl.clone());
@@ -904,7 +916,7 @@ impl Session {
         let _purpose = purpose.map(|p| tagger.tag(peer, p));
         // A subscription is receive-only: no credit, so sending on it is a protocol error.
         let credit = if subscription { 0 } else { WINDOW };
-        self.channels.insert(ch, ChanEntry { tx, credit, reader, raw, _open: OpenChannel::new(), _purpose });
+        self.channels.insert(ch, ChanEntry { tx, credit, reader, raw, publication, _open: OpenChannel::new(), _purpose });
         if credit > 0 {
             self.send_json(json!({ "ev": "credit", "ch": ch, "messages": credit })).await;
         }
@@ -1005,6 +1017,7 @@ async fn write_messages(ch: u32, mut writer: libp2p_rtc::ChannelWriter, live: bo
             WriteCmd::Close => {
                 let _ = writer.close().await;
             }
+            WriteCmd::Header(_) => {} // refused for anything but publications
             WriteCmd::Reset => break,
         }
     }
@@ -1033,6 +1046,7 @@ async fn read_messages(
                         return;
                     }
                 }
+                Ok(Some(Frame::Header(_))) => {} // only subscriptions have one
                 Ok(None) => {
                     eof = true;
                     let _ = out.send(event(json!({ "ev": "eof", "ch": ch }))).await;
@@ -1062,6 +1076,7 @@ async fn read_messages(
             Ok(Some(Frame::Gap(lost))) => {
                 let _ = out.send(event(json!({ "ev": "gap", "ch": ch, "lost": lost }))).await;
             }
+            Ok(Some(Frame::Header(_))) => {}
             Ok(None) => {
                 eof = true;
                 let _ = out.send(event(json!({ "ev": "eof", "ch": ch }))).await;
@@ -1086,6 +1101,11 @@ async fn write_publication(ch: u32, mut publication: Publication, mut rx: mpsc::
                     break Some(e.into());
                 }
                 credit.one(rx.is_empty());
+            }
+            Some(WriteCmd::Header(header)) => {
+                if let Err(e) = publication.set_header(&header).await {
+                    break Some(e.into());
+                }
             }
             Some(WriteCmd::Close | WriteCmd::Reset) | None => break None,
         }
@@ -1138,12 +1158,19 @@ async fn write_nothing(ch: u32, mut rx: mpsc::Receiver<WriteCmd>, ctl: mpsc::Unb
     }
 }
 
-/// Frames to the client as binary messages, losses as `gap` events.
+/// Frames to the client as binary messages, losses as `gap` events, the header as a `header`
+/// event and the binary message after it.
 async fn read_subscription(ch: u32, mut subscription: Subscription, out: mpsc::Sender<Message>, ctl: mpsc::UnboundedSender<Ctl>) {
     let error = loop {
         let message = match subscription.next().await {
             Some(Ok(Frame::Data(data))) => frame(ch, &data),
             Some(Ok(Frame::Gap(lost))) => event(json!({ "ev": "gap", "ch": ch, "lost": lost })),
+            Some(Ok(Frame::Header(header))) => {
+                if out.send(event(json!({ "ev": "header", "ch": ch }))).await.is_err() {
+                    return;
+                }
+                frame(ch, &header)
+            }
             Some(Err(e)) => break Some(e.into()),
             None => {
                 let _ = out.send(event(json!({ "ev": "eof", "ch": ch }))).await;
@@ -1168,6 +1195,7 @@ async fn write_raw(ch: u32, mut write: futures::io::WriteHalf<RawStream>, mut rx
                 written
             }
             WriteCmd::Close => write.close().await,
+            WriteCmd::Header(_) => Ok(()), // refused for anything but publications
             WriteCmd::Reset => return, // dropping both halves resets the stream
         };
         match result {

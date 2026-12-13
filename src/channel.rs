@@ -601,7 +601,7 @@ impl ChannelReader {
         loop {
             match self.recv_frame().await? {
                 Some(crate::Frame::Data(message)) => return Ok(Some(message)),
-                Some(crate::Frame::Gap(_)) => {}
+                Some(crate::Frame::Gap(_) | crate::Frame::Header(_)) => {}
                 None => return Ok(None),
             }
         }
