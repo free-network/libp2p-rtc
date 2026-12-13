@@ -462,6 +462,15 @@ The node makes the reachability decisions itself:
   the node has a connection to a public address (IP, DNS name or onion; LAN peers don't count):
   offline, every relay looks dead. Back after more than a minute without one (offline, or not running), it ends every backoff and doesn't count
   the gap.
+- **Too few relays.** While it holds fewer reservations than it wants (2) and knows too few
+  relays to try, the node asks its connected peers for the relays they know (at most once a
+  minute, each peer at most every 10 minutes), and failing relays back off at most 5 minutes
+  instead of an hour. It looks at reservations again at once when it connects to a relay or
+  hears of a new one.
+- **Relay exchange**, `/libp2p-rtc/relay-exchange/1`: request-response with CBOR bodies. The
+  request is `null`; the answer is up to 32 byte strings, signed relay announcements: the
+  responder's own, if it's a relay, and the fresh ones it has heard. Each is checked like one
+  heard on the relay topic.
 - **Discovery**, below.
 
 Bootstrap relays:

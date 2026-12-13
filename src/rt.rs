@@ -73,6 +73,11 @@ pub(crate) fn interval(period: Duration) -> Interval {
 }
 
 impl Interval {
+    /// The next tick comes at once.
+    pub(crate) fn reset_immediately(&mut self) {
+        self.next = Instant::now();
+    }
+
     pub(crate) async fn tick(&mut self) -> Instant {
         sleep_until(self.next).await;
         let now = Instant::now();

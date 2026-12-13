@@ -86,3 +86,46 @@ async fn relays_announce_to_newcomers_arriving_together() {
     }
     assert!(started.elapsed() < Duration::from_secs(29), "waited for the 60 s round: {:?}", started.elapsed());
 }
+
+/// A node that knows one relay and wants two asks its peers for others, instead of waiting for
+/// their next announcement round (60 s).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_short_of_reservations_asks_peers_for_relays() {
+    let relay = |port: u16| {
+        let addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap();
+        let mut c = config();
+        c.listen = vec![addr.clone()];
+        c.external_addrs = vec![addr];
+        c.relay = Some(RelayLimits::default());
+        c.relay_only_when_reachable = false;
+        c
+    };
+    let port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (p1, p2) = (port(), port());
+    let (r1, _e1) = Node::start(relay(p1)).await.unwrap();
+    let (r2, _e2) = Node::start(relay(p2)).await.unwrap();
+    let r1_addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{p1}/p2p/{}", r1.peer_id()).parse().unwrap();
+    // R1 hears R2's announcement now; nobody else is there to hear it.
+    r2.dial(r1.peer_id(), vec![r1_addr.clone()]).await.unwrap();
+    timeout(T, async {
+        while !r1.status().await.unwrap().relays.iter().any(|a| a.relay == r2.peer_id()) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("R1 never heard R2");
+
+    let started = tokio::time::Instant::now();
+    let mut c = config();
+    c.auto_relay = Some(AutoRelay { bootstrap: vec![r1_addr], reservations: 2, ..AutoRelay::default() });
+    let (a, mut events) = Node::start(c).await.unwrap();
+    loop {
+        match timeout(T, events.recv()).await.expect("never reserved on R2").unwrap() {
+            Event::Reserved { relay, .. } if relay == r2.peer_id() => break,
+            _ => {}
+        }
+    }
+    // Asked R1 right after connecting: well before the 10 s upkeep tick or R2's next round.
+    assert!(started.elapsed() < Duration::from_secs(5), "didn't ask, and waited: {:?}", started.elapsed());
+    assert_eq!(a.status().await.unwrap().reservations.len(), 2);
+}

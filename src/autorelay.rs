@@ -35,6 +35,10 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// failure up to `BACKOFF_MAX`.
 const BACKOFF_FIRST: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(60 * 60);
+/// While we hold fewer reservations than we want, failing relays are tried again this soon at the
+/// latest, and connected peers are asked for relays we don't know at most every `ASK_EVERY`.
+const BACKOFF_MAX_SHORT: Duration = Duration::from_secs(5 * 60);
+const ASK_EVERY: Duration = Duration::from_secs(60);
 /// Without a connection to the internet for longer than this (offline, or not running), we count
 /// ourselves as having been offline: see [`RelayBook::online`].
 const OFFLINE_AFTER: Duration = Duration::from_secs(60);
@@ -110,7 +114,11 @@ impl KnownRelay {
     }
 
     fn backing_off(&self, at: u64) -> bool {
-        let backoff = (BACKOFF_FIRST.as_secs() << (self.failures.saturating_sub(1)).min(16)).min(BACKOFF_MAX.as_secs());
+        self.backing_off_at_most(at, BACKOFF_MAX)
+    }
+
+    fn backing_off_at_most(&self, at: u64, max: Duration) -> bool {
+        let backoff = (BACKOFF_FIRST.as_secs() << (self.failures.saturating_sub(1)).min(16)).min(max.as_secs());
         self.failures > 0 && at < self.last_failed + backoff
     }
 }
@@ -179,7 +187,7 @@ pub(crate) fn spawn(
             book.add_bootstrap(addr);
         }
     }
-    let manager = Manager { node, target: config.reservations, busy: Arc::default() };
+    let manager = Manager { node, target: config.reservations, busy: Arc::default(), asked: None };
     crate::rt::spawn(manager.run(events, app));
 }
 
@@ -188,6 +196,8 @@ struct Manager {
     target: usize,
     /// Relays with a dial, reservation or purchase in flight.
     busy: Shared<HashSet<PeerId>>,
+    /// When we last asked peers for relays.
+    asked: Option<crate::rt::Instant>,
 }
 
 impl Manager {
@@ -197,7 +207,10 @@ impl Manager {
             tokio::select! {
                 event = events.recv() => match event {
                     Some(event) => {
-                        self.observe(&event);
+                        // A relay we just reached, or one we hadn't heard of: act on it now.
+                        if self.observe(&event) {
+                            tick.reset_immediately();
+                        }
                         let _ = app.send(event); // the app may not want events
                     }
                     None => return, // the node shut down
@@ -212,22 +225,28 @@ impl Manager {
         }
     }
 
-    fn observe(&mut self, event: &Event) {
+    /// Notes what `event` says about relays; `true` if it's a relay we connected to or hadn't
+    /// heard of, which is worth looking at reservations again for.
+    fn observe(&mut self, event: &Event) -> bool {
         let mut book = lock(&self.node.relay_book);
         match event {
             Event::RelayAnnounced(announced) => {
+                let new = book.relays.get(&announced.relay).is_none_or(|k| k.addrs.is_empty());
                 let entry = book.relays.entry(announced.relay).or_default();
                 entry.addrs.clone_from(&announced.addrs);
                 entry.limits = Some(announced.limits.clone());
                 entry.last_seen = now();
+                new
             }
             // Reachable after all (it may have restarted, or our network changed): end its backoff.
-            Event::Connected { peer, .. } | Event::Reserved { relay: peer, .. } => {
-                if let Some(entry) = book.relays.get_mut(peer) {
+            Event::Connected { peer, .. } | Event::Reserved { relay: peer, .. } => match book.relays.get_mut(peer) {
+                Some(entry) => {
                     entry.succeeded(now());
+                    matches!(event, Event::Connected { .. })
                 }
-            }
-            _ => {}
+                None => false,
+            },
+            _ => false,
         }
     }
 
@@ -253,8 +272,23 @@ impl Manager {
         // Reserve first: reserving dials the relay itself, and a dial of ours racing it makes the
         // relay client give up on the reservation.
         if !reachable && reserved.len() < self.target {
-            let wanted = candidates.iter().filter(|(r, k)| !reserved.contains(r) && self.idle(r) && !k.backing_off(now));
-            for (relay, known) in wanted.take(self.target - reserved.len()).collect::<Vec<_>>() {
+            let missing = self.target - reserved.len();
+            // Short of reservations: failing relays get another chance sooner.
+            let wanted: Vec<_> = candidates
+                .iter()
+                .filter(|(r, k)| !reserved.contains(r) && self.idle(r) && !k.backing_off_at_most(now, BACKOFF_MAX_SHORT))
+                .take(missing)
+                .collect();
+            // Too few relays we could use: ask our peers for ones we don't know.
+            let in_flight = candidates.iter().filter(|(r, _)| !reserved.contains(r) && !self.idle(r)).count();
+            if wanted.len() + in_flight < missing && !connected.is_empty() && self.asked.is_none_or(|at| at.elapsed() >= ASK_EVERY) {
+                let asked = node.ask_for_relays().await?;
+                if asked > 0 {
+                    self.asked = Some(crate::rt::Instant::now());
+                    tracing::debug!(asked, reserved = reserved.len(), "too few relays to reserve on; asked peers for more");
+                }
+            }
+            for (relay, known) in wanted {
                 let known = known.clone();
                 self.attempt(node, *relay, true, |node, relay| async move { reserve(&node, relay, &known).await });
             }
@@ -432,6 +466,8 @@ mod tests {
             flaky.failed(t);
         }
         assert!(flaky.backing_off(t + BACKOFF_MAX.as_secs() - 1) && !flaky.backing_off(t + BACKOFF_MAX.as_secs()));
+        // Short of reservations, it's tried again within 5 minutes.
+        assert!(!flaky.backing_off_at_most(t + BACKOFF_MAX_SHORT.as_secs(), BACKOFF_MAX_SHORT));
 
         // Failing, even with credit, ranks after a healthy relay.
         let (failing, healthy) = (PeerId::random(), PeerId::random());

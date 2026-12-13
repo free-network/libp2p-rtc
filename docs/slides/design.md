@@ -207,6 +207,7 @@ Everything a node speaks besides libp2p's own:
 | `/libp2p-rtc/relays/1` | gossipsub topic | signed relay announcements |
 | `/libp2p-rtc/kad/1` | Kademlia | peer records by id (separate from IPFS's DHT) |
 | `/libp2p-rtc/pex/2` (`/1`) | request-response, CBOR | peer exchange: signed records of 16 peers from the other's book (`/1`: unsigned) |
+| `/libp2p-rtc/relay-exchange/1` | request-response, CBOR | signed relay announcements a peer has heard, on request |
 | `/libp2p-rtc/metering/1` | request-response | receipts, credit challenges and proofs |
 | `/libp2p-rtc/replicate/2` (`/1`) | stream | replicator streams (`/2`: headers) |
 | `/libp2p-rtc/probe/1` | raw stream | lag probes |
@@ -301,7 +302,8 @@ UPnP port mappings make a NATed node directly reachable: a DHT server, and a rel
 - Signed timestamp, **5 min expiry**: a replayed announcement can't keep a dead relay listed.
 - With `auto_relay`, the node keeps a **RelayBook** (seeded with `BOOTSTRAP_RELAYS`, persisted as `relays.json`), stays connected to 3 relays and, while it has no public address, **reserves on 2**:
   not failing → most credit left → lowest RTT.
-- Failed relays back off 30 s → 1 h, are forgotten after a day of failing (bootstrap relays never).
+- Failed relays back off 30 s → 1 h (5 min while short of reservations), are forgotten after a day of failing (bootstrap relays never).
+- Short of reservations and of relays to try: **ask connected peers** for the announcements they've heard (`relay-exchange/1`).
 - No connection to a public address (LAN peers don't count) = offline: nobody is forgotten. Back after > 1 min, every backoff ends and the gap doesn't count.
 
 ---

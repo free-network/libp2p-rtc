@@ -26,6 +26,15 @@ pub(crate) const TTL: Duration = Duration::from_secs(5 * 60);
 /// Tolerated clock skew for records from the future.
 const SKEW: Duration = Duration::from_secs(60);
 
+/// Asks a peer for the relay announcements it has heard (still fresh) and its own: request `()`,
+/// answer the signed announcements, checked like those on the topic. A node that can't hold
+/// enough reservations asks, instead of waiting up to [`INTERVAL`] to hear relays it doesn't know.
+pub(crate) const EXCHANGE_PROTOCOL: libp2p::StreamProtocol = libp2p::StreamProtocol::new("/libp2p-rtc/relay-exchange/1");
+/// Most announcements one answer carries.
+pub(crate) const EXCHANGE_MAX: usize = 32;
+/// How often we ask the same peer.
+pub(crate) const EXCHANGE_AGAIN: Duration = Duration::from_secs(10 * 60);
+
 pub(crate) fn topic() -> gossipsub::IdentTopic {
     gossipsub::IdentTopic::new(TOPIC)
 }
@@ -41,6 +50,9 @@ pub struct Announcement {
     /// Dialable addresses, each ending in `/p2p/<relay>`.
     pub addrs: Vec<Multiaddr>,
     pub limits: RelayLimits,
+    /// The signed envelope it came in, to pass on (relay exchange).
+    #[serde(skip)]
+    pub signed: Vec<u8>,
 }
 
 pub(crate) fn encode(key: &Keypair, addrs: Vec<Multiaddr>, limits: &RelayLimits) -> Option<Vec<u8>> {
@@ -49,7 +61,7 @@ pub(crate) fn encode(key: &Keypair, addrs: Vec<Multiaddr>, limits: &RelayLimits)
     if addrs.is_empty() {
         return None;
     }
-    let announcement = Announcement { seq: now(), addrs, limits: limits.clone() };
+    let announcement = Announcement { seq: now(), addrs, limits: limits.clone(), signed: Vec::new() };
     let payload = serde_json::to_vec(&announcement).expect("announcement serializes");
     match SignedEnvelope::new(key, DOMAIN.into(), PAYLOAD_TYPE.to_vec(), payload) {
         Ok(envelope) => Some(envelope.into_protobuf_encoding()),
@@ -73,6 +85,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<(PeerId, Announcement), String> {
     if announcement.addrs.is_empty() {
         return Err("no dialable addresses".into());
     }
+    announcement.signed = bytes.to_vec();
     Ok((relay, announcement))
 }
 

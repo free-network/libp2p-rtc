@@ -314,6 +314,8 @@ struct Behaviour {
     /// Peer exchange (see `mesh`).
     pex: request_response::cbor::Behaviour<(), mesh::Peers>,
     pex2: request_response::cbor::Behaviour<(), mesh::SignedPeers>,
+    /// Relay announcements on request (see `announce::EXCHANGE_PROTOCOL`).
+    relay_exchange: request_response::cbor::Behaviour<(), Vec<serde_bytes::ByteBuf>>,
     /// Relay announcements and peer records; every node subscribes and forwards. Also speaks
     /// floodsub, which nodes before gossipsub used.
     gossipsub: gossipsub::Behaviour,
@@ -346,6 +348,8 @@ enum Command {
     Close(ConnectionId),
     /// Dials through `via` may be tried again at once (see [`DIAL_BACKOFF`]): we paid it.
     ForgetDialFailures { via: PeerId },
+    /// Asks connected peers (not asked lately) for relay announcements; replies how many.
+    AskForRelays { reply: oneshot::Sender<usize> },
     /// Peers we know addresses of and aren't connected to, and our NAT ([`probe`]).
     ProbeTargets { reply: oneshot::Sender<(probe::Targets, probe::Nat)> },
     /// Our signed peer record, as a hint.
@@ -845,6 +849,14 @@ impl Node {
         }
     }
 
+    /// Asks connected peers (each at most every 10 minutes) for the relays they've heard
+    /// announced; those that answer show up as [`Event::RelayAnnounced`]. Returns how many it asked.
+    pub(crate) async fn ask_for_relays(&self) -> Result<usize> {
+        let (reply, rx) = oneshot::channel();
+        self.command(Command::AskForRelays { reply }).await?;
+        rx.await.map_err(|_| Error::Shutdown)
+    }
+
     /// Closes every connection to `peer`.
     pub async fn disconnect(&self, peer: PeerId) -> Result<()> {
         self.command(Command::Disconnect(peer)).await
@@ -1232,6 +1244,10 @@ fn behaviour(
         ),
         pex: request_response::cbor::Behaviour::new([(mesh::PEX_PROTOCOL, ProtocolSupport::Full)], request_response::Config::default()),
         pex2: request_response::cbor::Behaviour::new([(mesh::PEX2_PROTOCOL, ProtocolSupport::Full)], request_response::Config::default()),
+        relay_exchange: request_response::cbor::Behaviour::new(
+            [(announce::EXCHANGE_PROTOCOL, ProtocolSupport::Full)],
+            request_response::Config::default(),
+        ),
         gossipsub: {
             let config = gossipsub::ConfigBuilder::default()
                 .support_floodsub()
@@ -1428,6 +1444,10 @@ struct EventLoop {
     /// Peers we heard of through peer exchange, at most `mesh::REMEMBER`.
     pex: HashMap<PeerId, Vec<Multiaddr>>,
     last_announced: Option<rt::Instant>,
+    /// Our latest announcement, signed: we hand it out on relay exchange too.
+    own_announcement: Option<Vec<u8>>,
+    /// Peers we asked for relays, and when (see `Command::AskForRelays`).
+    relays_asked: HashMap<PeerId, rt::Instant>,
     /// Relays heard on the relay topic, by relay.
     announced: HashMap<PeerId, announce::Announcement>,
     /// Peer records heard on the peers topic or found in the DHT.
@@ -1484,6 +1504,8 @@ impl EventLoop {
             trusted: Vec::new(),
             relaying_for: HashMap::new(),
             last_announced: None,
+            own_announcement: None,
+            relays_asked: HashMap::new(),
             announced: HashMap::new(),
             peer_records: HashMap::new(),
             published: None,
@@ -1620,6 +1642,17 @@ impl EventLoop {
             }
             Command::Close(id) => {
                 self.swarm.close_connection(id);
+            }
+            Command::AskForRelays { reply } => {
+                let now = rt::Instant::now();
+                self.relays_asked.retain(|_, at| now.duration_since(*at) < announce::EXCHANGE_AGAIN);
+                let peers: Vec<PeerId> = self.swarm.connected_peers().copied().filter(|p| !self.relays_asked.contains_key(p)).collect();
+                for peer in &peers {
+                    // Peers that don't speak it fail the request; that's all.
+                    self.swarm.behaviour_mut().relay_exchange.send_request(peer, ());
+                    self.relays_asked.insert(*peer, now);
+                }
+                let _ = reply.send(peers.len());
             }
             Command::ForgetDialFailures { via } => {
                 self.dial_failures.retain(|_, f| !f.addrs.iter().any(|a| relay_of(a).is_some_and(|(relay, _)| relay == via)));
@@ -1871,6 +1904,7 @@ impl EventLoop {
             BehaviourEvent::Metering(event) => self.on_metering_event(event),
             BehaviourEvent::Pex(event) => self.on_pex_event(event),
             BehaviourEvent::Pex2(event) => self.on_pex2_event(event),
+            BehaviourEvent::RelayExchange(event) => self.on_relay_exchange_event(event),
             BehaviourEvent::Gossipsub(gossipsub::Event::Message { propagation_source, message, .. }) => {
                 if message.topic == discovery::topic().hash() {
                     self.on_peer_record(&message.data);
@@ -2020,6 +2054,28 @@ impl EventLoop {
         }
     }
 
+    fn on_relay_exchange_event(&mut self, event: request_response::Event<(), Vec<serde_bytes::ByteBuf>>) {
+        use request_response::{Event as RrEvent, Message};
+        match event {
+            RrEvent::Message { message: Message::Request { channel, .. }, .. } => {
+                self.announced.retain(|_, a| announce::fresh(a.seq));
+                let heard = self.announced.values().map(|a| a.signed.clone()).filter(|s| !s.is_empty());
+                let own = self.own_announcement.clone().filter(|s| announce::decode(s).is_ok());
+                let answer = own.into_iter().chain(heard).take(announce::EXCHANGE_MAX).map(serde_bytes::ByteBuf::from).collect();
+                let _ = self.swarm.behaviour_mut().relay_exchange.send_response(channel, answer);
+            }
+            RrEvent::Message { peer, message: Message::Response { response, .. }, .. } => {
+                tracing::debug!(%peer, relays = response.len(), "relay exchange");
+                for signed in response.into_iter().take(announce::EXCHANGE_MAX) {
+                    self.on_announcement(peer, &signed);
+                }
+            }
+            RrEvent::OutboundFailure { peer, error, .. } => tracing::debug!(%peer, %error, "relay exchange failed"),
+            RrEvent::InboundFailure { peer, error, .. } => tracing::debug!(%peer, %error, "relay exchange request failed"),
+            RrEvent::ResponseSent { .. } => {}
+        }
+    }
+
     fn on_pex2_event(&mut self, event: request_response::Event<(), mesh::SignedPeers>) {
         use request_response::{Event as RrEvent, Message};
         match event {
@@ -2132,6 +2188,7 @@ impl EventLoop {
             return;
         };
         tracing::debug!("announcing ourselves as a relay");
+        self.own_announcement = Some(bytes.clone());
         self.publish(announce::topic(), bytes);
         self.last_announced = Some(rt::Instant::now());
     }

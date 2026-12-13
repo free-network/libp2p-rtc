@@ -85,6 +85,9 @@ to `reserve` on is up to them, unless they set `Config::auto_relay`. Then the no
 `RelayBook`, seeded with `BOOTSTRAP_RELAYS` and filled from announcements, which apps persist like
 the ledger. With it, the node stays connected to 3 relays. While no public IPv4 or IPv6 address is
 confirmed, it reserves on the best ones: not failing, then most credit left, then lowest RTT.
+Knowing too few relays to hold its reservations, it asks connected peers for the announcements
+they've heard (`/libp2p-rtc/relay-exchange/1`, checked like those on the topic) instead of
+waiting for the next round, and retries failing relays within 5 min.
 Failed relays back off exponentially (30 s to 1 h) and are forgotten after failing for a day,
 even while still announced (bootstrap relays excepted). Without a connection to a public address (LAN peers
 don't count) the node counts itself offline and drops nobody; back online after more than a minute, it retries every relay at
