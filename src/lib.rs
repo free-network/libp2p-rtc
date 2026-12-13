@@ -29,7 +29,7 @@ mod rt;
 mod autorelay;
 mod discovery;
 pub use discovery::decode_hint;
-pub use autorelay::{AutoRelay, KnownRelay, RelayBook, BOOTSTRAP_RELAYS};
+pub use autorelay::{AutoRelay, KnownRelay, RelayBook, RelayScore, Standing, BOOTSTRAP_RELAYS};
 mod mesh;
 mod upgrade;
 pub mod graph;
@@ -914,21 +914,32 @@ impl Node {
         if !lock(&self.ledger).spend_pow(relay, challenge.difficulty, metering::unix_hour()) {
             return Err(Error::Metering(format!("this hour's proof-of-work budget for {relay} is spent")));
         }
-        let nonce = challenge.nonce;
+        let (nonce, promised) = (challenge.nonce, challenge.bytes);
         #[cfg(not(target_arch = "wasm32"))]
         let counter = tokio::task::spawn_blocking(move || challenge.solve())
             .await
             .map_err(|e| Error::Metering(format!("proof-of-work task: {e}")))?;
         #[cfg(target_arch = "wasm32")]
         let counter = solve_in_browser(&challenge).await;
-        match self.metering(relay, metering::Request::Solution { nonce, counter }).await? {
-            metering::Response::Credited { bytes } => {
+        // A valid solution to the relay's own challenge: anything short of what it promised is on it.
+        let cheated = || lock(&self.relay_book).record(&relay, Err(autorelay::Bad::Cheated));
+        match self.metering(relay, metering::Request::Solution { nonce, counter }).await {
+            Ok(metering::Response::Credited { bytes }) => {
                 lock(&self.ledger).record_paid(relay, bytes);
+                lock(&self.relay_book).record(&relay, if bytes >= promised { Ok(()) } else { Err(autorelay::Bad::Cheated) });
                 // It may have refused circuits for our debt: those dials may go again at once.
                 self.command(Command::ForgetDialFailures { via: relay }).await?;
                 Ok(bytes)
             }
-            other => Err(Error::Metering(format!("solution not accepted: {other:?}"))),
+            Ok(other) => {
+                cheated();
+                Err(Error::Metering(format!("solution not accepted: {other:?}")))
+            }
+            Err(Error::Metering(why)) => {
+                cheated();
+                Err(Error::Metering(format!("solution not accepted: {why}")))
+            }
+            Err(e) => Err(e),
         }
     }
 

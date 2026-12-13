@@ -224,6 +224,18 @@ async fn apps_talk_through_two_nodes_and_admin_turns_on_relaying() {
     wb.send(live_b, b"now").await;
     assert_eq!(wa.data(live_a).await, b"now");
 
+    // Blocking a relay from the admin API: it shows in the relay book, and unblocking undoes it.
+    let some_relay = libp2p_rtc::PeerId::random().to_string();
+    let some_relay = some_relay.as_str();
+    assert_eq!(http(a.ws, "POST", &format!("/admin/relays/{some_relay}/block"), None).await.0, 204);
+    let book = http(a.ws, "GET", "/admin", None).await.1["relayBook"].clone();
+    let entry = book.as_array().unwrap().iter().find(|r| r["id"] == some_relay).expect("in the book").clone();
+    assert_eq!((entry["blocked"].clone(), entry["standing"].clone()), (json!(true), json!("blocked")));
+    assert_eq!(http(a.ws, "DELETE", &format!("/admin/relays/{some_relay}/block"), None).await.0, 204);
+    let book = http(a.ws, "GET", "/admin", None).await.1["relayBook"].clone();
+    assert!(book.as_array().unwrap().iter().any(|r| r["id"] == some_relay && r["blocked"] == false));
+    assert_eq!(http(a.ws, "POST", "/admin/relays/nonsense/block", None).await.0, 400);
+
     // Anything before hello ends the session.
     let mut rude = Client::new(a.ws, "").await;
     rude.ws.send(Message::Text(json!({ "id": 1, "op": "status" }).to_string().into())).await.unwrap();

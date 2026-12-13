@@ -134,7 +134,11 @@ envelopes attached. Those flags count for everyone, trusted or not.
 
 ## Phases
 
-1. **Local flags and manual blocks.** No network changes. Useful alone.
+1. **Local flags and manual blocks (built).** No network changes. Useful alone. It scores what
+   can be pinned on a relay: reservations accepted or refused while connected, replicate streams
+   taken, refused (`full`/`off`) or cut while the connection stays up, and proof-of-work
+   credited, short-changed or rejected. Circuits failing and replicator frames dropped aren't
+   scored yet: from one node they look the same as an offline peer or a slow reader.
 2. **Trust edges** in rtc-node's admin UI and config, the trust exchange, transitive weights.
 3. **Shared flags** on the topic, counted by trust; the provable contradiction flag.
 

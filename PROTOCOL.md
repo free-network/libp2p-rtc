@@ -467,6 +467,15 @@ The node makes the reachability decisions itself:
   minute, each peer at most every 10 minutes), and failing relays back off at most 5 minutes
   instead of an hour. It looks at reservations again at once when it connects to a relay or
   hears of a new one.
+- **Relay scores.** The node scores how each relay treats it: a reservation accepted, a stream
+  taken, proof-of-work credited in full count as good; a reservation refused while connected
+  (0.5), a replicate stream cut while the connection stays up (1), and proof-of-work rejected or
+  credited short (3) count as bad. The score is (good + 1) / (good + bad + 2), every event's
+  weight halving after 3 days. Below 0.5 with 10 events' weight of evidence a relay is
+  **demoted** (ranks last); below 0.2 with 20, the bad events spread over an hour or more, it's
+  **flagged** and not used for reservations or publishing until it recovers. The user can
+  **block** a relay (admin API, `Node::block_relay`): never used, never forgotten. Relays an app
+  names in `publish`'s `via` are used regardless. Design: `plans/trust.md`.
 - **Relay exchange**, `/libp2p-rtc/relay-exchange/1`: request-response with CBOR bodies. The
   request is `null`; the answer is up to 32 byte strings, signed relay announcements: the
   responder's own, if it's a relay, and the fresh ones it has heard. Each is checked like one
@@ -532,7 +541,9 @@ that, the node's own pages count as same-origin, but only when loaded from an IP
 
 - `GET /admin` returns the config path, the config file's settings, the flags, the effective
   settings, `status`, credit `balances` per peer, the bootstrap relays, addresses, the hint, and
-  the counts of sessions and open channels (`channels`).
+  the counts of sessions and open channels (`channels`), and `relayBook`: every relay the node
+  knows, with its `standing` (`good`, `demoted`, `flagged`, `blocked`), `score` and `evidence`
+  (see *Node behaviour*, "Relay scores").
 - `GET /` is the admin web UI: an overview, the connection graph, peers, known relays,
   addresses and the hint, a relaying switch, and a form for every setting. It's plain HTML and
   JavaScript (`src/bin/rtc-node/ui/`) on top of the endpoints here. It asks for the admin token
@@ -542,6 +553,8 @@ that, the node's own pages count as same-origin, but only when loaded from an IP
 - `GET /admin/graph.svg` is the connection graph (the `graph` op's SVG), with reserved slots,
   credit and traffic. `GET /admin/graph` is a page that polls it; with an admin token, open it as
   `/admin/graph?token=<admin-token>`.
+- `POST /admin/relays/<id>/block` blocks a relay, `DELETE` unblocks it (`204`); saved to
+  `relays.json` at once. Blocking disconnects it.
 - `PATCH /admin/config` takes a JSON object of settings to change (`null` removes a key). They're
   validated and written to the config file, then the node restarts with them: sessions close
   with `1012` and reconnect. The reply lists keys that flags override, since those don't change.
@@ -597,7 +610,7 @@ websockets and reached through relay circuits. Its default bootstrap relay is th
 | `config.json` | settings (see *Configuration*), also written by the admin API |
 | `identity.key` | protobuf-encoded libp2p keypair |
 | `ledger.json` | credit balances (`Ledger`), saved on change and on shutdown |
-| `relays.json` | known relays: addrs, limits, last seen, last reachable, recent failures; when we last had a connection to a public address |
+| `relays.json` | known relays: addrs, limits, last seen, last reachable, recent failures, score, blocked; when we last had a connection to a public address |
 | `nodetrust/` | the nodetrust certificate (`cert.json`) and its key (`tls.key`) |
 | `peers.json` | the last 64 peers we were connected to and their addresses (`PeerBook`), to rejoin through |
 | `addrs` | with public addresses: dialable addresses, one per line (for relay operators) |

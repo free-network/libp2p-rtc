@@ -970,7 +970,9 @@ impl Node {
         let mut out: Vec<(PeerId, Vec<Multiaddr>)> = Vec::new();
         let mut add = |relay: PeerId, addrs: &[Multiaddr]| {
             let addrs: Vec<Multiaddr> = addrs.iter().filter(|a| !a.iter().any(|p| p == Protocol::P2pCircuit)).map(|a| with_p2p(a, relay)).collect();
-            if !addrs.is_empty() && relay != self.peer_id && !out.iter().any(|(r, _)| *r == relay) {
+            // Flagged or blocked relays aren't used unless the app names them (`via`).
+            let avoided = book.get(&relay).is_some_and(crate::autorelay::KnownRelay::avoided);
+            if !addrs.is_empty() && relay != self.peer_id && !avoided && !out.iter().any(|(r, _)| *r == relay) {
                 out.push((relay, addrs));
             }
         };
@@ -1047,7 +1049,16 @@ impl Node {
             return Err(Error::Replicate(format!("{relay} doesn't speak {PROTOCOL_2}")));
         }
         write_msg(&mut w, kind, payload).await?;
-        match read_msg(&mut r).await? {
+        let answer = read_msg(&mut r).await?;
+        // Scored: a relay taking the stream, or refusing one it has room for by its own word.
+        match &answer {
+            Some((OK, _)) => lock(&self.relay_book).record(&relay, Ok(())),
+            Some((ERROR, why)) if kind != SUBSCRIBE && (why == b"full" || why == b"off") => {
+                lock(&self.relay_book).record(&relay, Err(crate::autorelay::Bad::Refused));
+            }
+            _ => {}
+        }
+        match answer {
             Some((OK, _)) => Ok((r, w, v2)),
             Some((ERROR, why)) => Err(Error::Replicate(format!("{relay}: {}", String::from_utf8_lossy(&why)))),
             _ => Err(Error::Replicate(format!("{relay} closed the stream"))),
@@ -1079,6 +1090,16 @@ async fn add_mirrors(node: &Node, id: Id, links: &mut Vec<Link>, candidates: Vec
             }
             Err(e) => tracing::debug!(%relay, error = %e, "relay didn't mirror the stream"),
         }
+    }
+}
+
+/// A replicate stream with `relay` broke without `END`: if we're still connected to it, the relay
+/// cut it, which counts against it (a broken connection doesn't).
+async fn cut_off(node: &Node, relay: PeerId) {
+    // The connection may be closing too: give it a moment to show.
+    rt::sleep(Duration::from_millis(500)).await;
+    if node.status().await.is_ok_and(|s| s.connections.iter().any(|c| c.peer == relay)) {
+        lock(&node.relay_book).record(&relay, Err(crate::autorelay::Bad::Failed));
     }
 }
 
@@ -1142,7 +1163,12 @@ impl PublishTask {
                     }
                 }
                 Some(event) = self.events_rx.recv() => match event {
-                    LinkEvent::Broken(relay) => self.drop_link(relay),
+                    LinkEvent::Broken(relay) => {
+                        if let Some(node) = self.node.upgrade() {
+                            cut_off(&node, relay).await;
+                        }
+                        self.drop_link(relay);
+                    }
                     // Our mirrors subscribe to our relays: they aren't listeners.
                     LinkEvent::Joined { peer, .. } | LinkEvent::Left { peer, .. } if self.links.iter().any(|l| l.relay == peer) => {}
                     LinkEvent::Joined { relay, peer } => {
@@ -1311,7 +1337,11 @@ impl SubscribeTask {
             let relay = self.relays[at].0;
             match self.read(relay, &mut r).await {
                 Some(Outcome::Ended) | None => return,
-                Some(Outcome::Broken) => {}
+                Some(Outcome::Broken) => {
+                    if let Some(node) = self.node.upgrade() {
+                        cut_off(&node, relay).await;
+                    }
+                }
             }
             let _ = w.close().await;
             tracing::debug!(%relay, "replicate subscription broke; subscribing again");

@@ -380,6 +380,7 @@ async fn serve(
         .route("/admin/graph.svg", get(admin::graph_svg))
         .route("/admin/probes", get(admin::probes))
         .route("/admin/config", patch(admin::change))
+        .route("/admin/relays/{id}/block", axum::routing::post(admin::block_relay).delete(admin::block_relay))
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(effective.ws_listen()).await.map_err(|e| format!("{}: {e}", effective.ws_listen()))?;
     tracing::info!(addr = %listener.local_addr()?, "WebSocket and admin API listening");

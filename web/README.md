@@ -13,32 +13,58 @@ const channel = await node.open(peerId, '/chat/1', { hint });
 await channel.write('hello');
 ```
 
-`RtcNode.start({ bootstrap, meshPeers, storage, key, wasm })`; `node.peerId`, `node.hint`
-(event `hint`), `node.status()`, `node.graph()` (an SVG), `node.buyCredit(relay, bytes)`,
-`node.close()`, and node events as `node` events.
+## API
 
-Live streams to many listeners go through a relay, which copies one upload to every subscriber
-(PROTOCOL.md, *Replicator streams*):
-- `node.publish({ relays, via, mirrors })` (`mirrors`: relays that copy the stream from the
-  ones we upload to, for more listeners) gives an `RtcPublication`: share its `ticket` (event `ticket`
-  when it changes), send frames with `write`, set the header new subscribers get first with
-  `setHeader`, end the stream with `close`. Events `subscribed`
-  and `unsubscribed` (detail: the PeerId) and the `subscribers` set say who listens.
-- `node.subscribe(ticket)` gives an `RtcSubscription`, with events `message`, `gap` (frames
-  lost), `header`, `eof` and `closed`, and `close()`.
+**`RtcNode`**
+- `RtcNode.start({ bootstrap, meshPeers, storage, key, wasm })`: starts the node in the page.
+  Its identity, known peers and relays persist in localStorage under `storage`.
+- `node.peerId`; `node.hint`, with a `hint` event when it changes.
+- `node.register(protocol, onChannel)`: accepts channels peers open on `protocol`.
+- `node.open(peer, protocol, { hint })`: opens a channel to `peer`.
+- `node.status()`: connections, reservations, traffic and known relays.
+- `node.graph()`: the connection graph as an SVG document.
+- `node.close()`.
+- Events: `hint`, `node` (the node's own events), `close`.
 
-Relay credit is bought with proof-of-work, in a Web Worker (`dist/pow-worker.js`, next to
-`index.js`), so the page never stalls while it's paid. Where a worker can't start, for example
-under a Content Security Policy without `worker-src 'self'`, or with the SDK loaded from another
-origin, the node hashes on the page's thread in short slices and logs a warning. Channels: `send` (drops the new message without credit), `sendLatest` (never waits: drops the
-oldest unsent while the peer is behind, for live media), `write`, `close`, `reset`, `credit`,
-events `message`, `gap` (messages the peer dropped), `eof`, `stalled`, `resumed`, `credit`, `closed`.
+**`RtcChannel`**
+- `send(data)`: sends now if there's credit, else drops the message and returns `false`.
+- `sendLatest(data)`: never waits. While the peer is behind, the oldest unsent messages are
+  dropped (live media), and the peer gets a `gap` event.
+- `write(data)`: sends in order once credit allows.
+- `close()`, `reset()`, `credit`.
+- Events: `message`, `gap` (messages the peer dropped), `eof`, `stalled`, `resumed`, `credit`,
+  `closed`.
 
-Browsers have no Tor. The options of rtc-node's protocol v2 are accepted as far as that goes:
-`start({ regular: { tor: false } })` and `open(peer, protocol, { tor: 'never' | 'auto' })` work;
-`regular: { tor: true }`, `onionOnly: true` and `tor: 'only'` fail with `tor_unavailable`.
+**Live streams to many listeners** go through a relay, which copies one upload to every
+subscriber (PROTOCOL.md, *Replicator streams*):
+- `node.publish({ relays, via, mirrors })` gives an `RtcPublication`. `mirrors`: relays that
+  copy the stream from the ones we upload to, for more listeners.
+  - `ticket`: share it with listeners; a `ticket` event says when it changes.
+  - `write(frame)`: sends a frame; `setHeader(header)`: the header new subscribers get first;
+    `close()`: ends the stream.
+  - `subscribers`, with `subscribed` and `unsubscribed` events (detail: the PeerId).
+- `node.subscribe(ticket)` gives an `RtcSubscription`.
+  - Events: `message`, `gap` (frames lost), `header`, `eof`, `closed`.
+  - `close()`.
 
-Build: `nix build .#web` (`result/` is the package), or by hand:
+**Relays**
+- `node.relays()`: the relays the node knows, with how they've treated it (`standing`: good,
+  demoted, flagged, blocked).
+- `node.blockRelay(id, blocked)`: blocks or unblocks one, when the user asks to.
+- `node.buyCredit(relay, bytes)`: buys relay credit ahead; the node pays its debts by itself.
+  Proof-of-work runs in a Web Worker (`dist/pow-worker.js`, next to `index.js`), so the page
+  never stalls. Where a worker can't start (a Content Security Policy without
+  `worker-src 'self'`, or the SDK loaded from another origin), the node hashes on the page's
+  thread in short slices and logs a warning.
+
+**Tor:** browsers have none. The options of rtc-node's protocol v2 are accepted as far as that
+goes:
+- `start({ regular: { tor: false } })` and `open(peer, protocol, { tor: 'never' | 'auto' })` work;
+- `regular: { tor: true }`, `onionOnly: true` and `tor: 'only'` fail with `tor_unavailable`.
+
+## Build
+
+`nix build .#web` (`result/` is the package), or by hand:
 
 ```sh
 cargo build --release --target wasm32-unknown-unknown -p libp2p-rtc-web

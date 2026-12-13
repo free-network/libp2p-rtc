@@ -177,6 +177,19 @@ export class RtcNode extends EventTarget {
     return this.wasm.buyCredit(relay, bytes);
   }
 
+  /** Every relay the node knows, with how it has treated us: `standing` is `good`, `demoted`
+   * (ranked last), `flagged` (not used until it recovers) or `blocked`. */
+  relays(): { id: string; addrs: string[]; standing: string; score: number; evidence: number; blocked: boolean; bootstrap: boolean }[] {
+    return this.wasm.relays();
+  }
+
+  /** Blocks a relay (never used, and disconnected now), or unblocks it; kept in storage. Call it
+   * when the user asks to, e.g. from a button. */
+  async blockRelay(relay: string, blocked = true): Promise<void> {
+    await this.wasm.blockRelay(relay, blocked);
+    this.save();
+  }
+
   /** The connection graph as an SVG document, e.g. for `element.innerHTML`. */
   graph(): Promise<string> {
     return this.wasm.graph();

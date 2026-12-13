@@ -195,6 +195,39 @@ impl WasmNode {
         future_to_promise(async move { Ok(node.graph().await.map_err(js_err)?.into()) })
     }
 
+    /// Every relay the node knows, with how it has treated us: `[{ id, addrs, standing, score,
+    /// evidence, blocked, bootstrap }]` (standing: good, demoted, flagged or blocked).
+    pub fn relays(&self) -> Result<JsValue, JsValue> {
+        let relays: Vec<serde_json::Value> = self
+            .node
+            .relay_book()
+            .relays
+            .iter()
+            .map(|(id, r)| {
+                serde_json::json!({
+                    "id": id.to_string(),
+                    "addrs": r.addrs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    "standing": r.standing(),
+                    "score": r.score.value(),
+                    "evidence": r.score.evidence(),
+                    "blocked": r.blocked,
+                    "bootstrap": r.bootstrap,
+                })
+            })
+            .collect();
+        js_sys::JSON::parse(&serde_json::to_string(&relays).map_err(js_err)?)
+    }
+
+    /// Blocks `relay` (never used, and disconnected now), or unblocks it.
+    #[wasm_bindgen(js_name = blockRelay)]
+    pub fn block_relay(&self, relay: String, blocked: bool) -> Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            node.block_relay(relay.parse().map_err(js_err)?, blocked).await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
     /// Known peers and relays, to pass back as `options.state` next time.
     pub fn state(&self) -> Result<JsValue, JsValue> {
         let saved = Saved { peers: self.node.peer_book(), relays: self.node.relay_book() };

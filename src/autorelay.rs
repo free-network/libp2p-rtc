@@ -96,9 +96,121 @@ pub struct KnownRelay {
     pub last_failed: u64,
     #[serde(default)]
     pub failing_since: u64,
+    /// How the relay has treated us (see [`RelayScore`]).
+    #[serde(default)]
+    pub score: RelayScore,
+    /// Blocked by the user ([`Node::block_relay`]): never used, never forgotten.
+    #[serde(default)]
+    pub blocked: bool,
+}
+
+/// What a relay did to us, scored (plans/trust.md, layer 1): good and bad events, each weighing
+/// half as much after [`SCORE_HALF_LIFE`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RelayScore {
+    pub good: f64,
+    pub bad: f64,
+    /// Unix seconds the weights were last brought up to date.
+    pub updated: u64,
+    /// Unix seconds of the first bad event since the score was last at least 0.5: a relay is
+    /// flagged only for misbehaviour spread over [`FLAG_SPREAD`].
+    pub bad_since: u64,
+}
+
+/// How much a bad event weighs, by kind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Bad {
+    /// Refused while we could reach it: could be load.
+    Refused,
+    /// Failed while we could reach it.
+    Failed,
+    /// Took something without giving what it promised (proof-of-work not credited).
+    Cheated,
+}
+
+impl Bad {
+    fn weight(self) -> f64 {
+        match self {
+            Bad::Refused => 0.5,
+            Bad::Failed => 1.0,
+            Bad::Cheated => 3.0,
+        }
+    }
+}
+
+/// Where a relay stands with us.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Standing {
+    Good,
+    /// Ranks after every other relay.
+    Demoted,
+    /// Not used until its score recovers.
+    Flagged,
+    /// Blocked by the user.
+    Blocked,
+}
+
+const SCORE_HALF_LIFE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+const FLAG_SPREAD: Duration = Duration::from_secs(60 * 60);
+/// Below this score, with at least this much evidence, a relay is demoted; below the second pair,
+/// flagged.
+const DEMOTE_BELOW: (f64, f64) = (0.5, 10.0);
+const FLAG_BELOW: (f64, f64) = (0.2, 20.0);
+
+impl RelayScore {
+    fn decay(&mut self, now: u64) {
+        let factor = 0.5f64.powf(now.saturating_sub(self.updated) as f64 / SCORE_HALF_LIFE.as_secs_f64());
+        (self.good, self.bad, self.updated) = (self.good * factor, self.bad * factor, now);
+    }
+
+    fn record(&mut self, now: u64, good: f64, bad: f64) {
+        self.decay(now);
+        (self.good, self.bad) = (self.good + good, self.bad + bad);
+        if bad > 0.0 && self.bad_since == 0 {
+            self.bad_since = now;
+        }
+        if self.value() >= 0.5 {
+            self.bad_since = 0;
+        }
+    }
+
+    /// Between 0 (bad) and 1 (good); 0.5 for a relay we know nothing about.
+    pub fn value(&self) -> f64 {
+        (self.good + 1.0) / (self.good + self.bad + 2.0)
+    }
+
+    /// How much there is to go on, in events' weight.
+    pub fn evidence(&self) -> f64 {
+        self.good + self.bad
+    }
+
+    fn standing(&self, now: u64) -> Standing {
+        let mut current = self.clone();
+        current.decay(now);
+        let (value, evidence) = (current.value(), current.evidence());
+        let spread = current.bad_since > 0 && now >= current.bad_since + FLAG_SPREAD.as_secs();
+        if value < FLAG_BELOW.0 && evidence >= FLAG_BELOW.1 && spread {
+            Standing::Flagged
+        } else if value < DEMOTE_BELOW.0 && evidence >= DEMOTE_BELOW.1 {
+            Standing::Demoted
+        } else {
+            Standing::Good
+        }
+    }
 }
 
 impl KnownRelay {
+    /// Where the relay stands with us now.
+    pub fn standing(&self) -> Standing {
+        if self.blocked { Standing::Blocked } else { self.score.standing(now()) }
+    }
+
+    /// Flagged or blocked: we don't reserve on it or publish through it.
+    pub fn avoided(&self) -> bool {
+        matches!(self.standing(), Standing::Flagged | Standing::Blocked)
+    }
+
     fn failed(&mut self, at: u64) {
         if self.failures == 0 {
             self.failing_since = at;
@@ -128,6 +240,20 @@ fn now() -> u64 {
 }
 
 impl RelayBook {
+    /// Scores something `relay` did to us, if it's a relay we know.
+    pub(crate) fn record(&mut self, relay: &PeerId, outcome: Result<(), Bad>) {
+        if let Some(known) = self.relays.get_mut(relay) {
+            let (good, bad) = match outcome {
+                Ok(()) => (1.0, 0.0),
+                Err(bad) => (0.0, bad.weight()),
+            };
+            known.score.record(now(), good, bad);
+            if known.standing() == Standing::Flagged {
+                tracing::warn!(%relay, score = known.score.value(), "flagging a relay that keeps failing us");
+            }
+        }
+    }
+
     fn add_bootstrap(&mut self, addr: &Multiaddr) {
         let Some(Protocol::P2p(relay)) = addr.iter().last() else {
             tracing::warn!(%addr, "ignoring a bootstrap relay without /p2p/<id>");
@@ -160,7 +286,7 @@ impl RelayBook {
         let now = now();
         let (cutoff, give_up) = (now.saturating_sub(FORGET_AFTER.as_secs()), now.saturating_sub(GIVE_UP_AFTER.as_secs()));
         self.relays.retain(|_, r| {
-            r.bootstrap || (r.last_seen.max(r.last_reachable) >= cutoff && !(r.failures > 0 && r.failing_since <= give_up))
+            r.bootstrap || r.blocked || (r.last_seen.max(r.last_reachable) >= cutoff && !(r.failures > 0 && r.failing_since <= give_up))
         });
     }
 }
@@ -170,6 +296,16 @@ impl Node {
     /// Empty without [`crate::Config::auto_relay`].
     pub fn relay_book(&self) -> RelayBook {
         lock(&self.relay_book).clone()
+    }
+
+    /// Blocks `relay` (never reserved on or published through, and disconnected now), or unblocks
+    /// it. Kept in the [`RelayBook`], so persist that.
+    pub async fn block_relay(&self, relay: PeerId, blocked: bool) -> crate::Result<()> {
+        lock(&self.relay_book).relays.entry(relay).or_default().blocked = blocked;
+        if blocked {
+            self.disconnect(relay).await?;
+        }
+        Ok(())
     }
 }
 
@@ -364,18 +500,35 @@ fn online(connections: &[crate::ConnectionInfo]) -> bool {
 /// this hour), then most credit left, then lowest RTT,
 /// then most recently reachable.
 fn rank(book: &RelayBook, ledger: &crate::metering::Ledger, rtt: &HashMap<PeerId, u64>, us: PeerId) -> Vec<(PeerId, KnownRelay)> {
-    let mut ranked: Vec<_> = book.relays.iter().filter(|(r, k)| **r != us && !k.addrs.is_empty()).map(|(r, k)| (*r, k.clone())).collect();
+    let mut ranked: Vec<_> =
+        book.relays.iter().filter(|(r, k)| **r != us && !k.addrs.is_empty() && !k.avoided()).map(|(r, k)| (*r, k.clone())).collect();
     ranked.sort_by_key(|(relay, known)| {
         let credit = known.limits.as_ref().map_or(0, |l| ledger.credit_left(relay, &l.terms));
         let broke = ledger.pow_budget_spent(relay, crate::metering::unix_hour());
-        (known.failures > 0 || broke, std::cmp::Reverse(credit), rtt.get(relay).copied().unwrap_or(u64::MAX), std::cmp::Reverse(known.last_reachable))
+        let demoted = known.standing() == Standing::Demoted;
+        (known.failures > 0 || broke || demoted, std::cmp::Reverse(credit), rtt.get(relay).copied().unwrap_or(u64::MAX), std::cmp::Reverse(known.last_reachable))
     });
     ranked
 }
 
+/// Reserves on `relay` ([`try_reserve`]) and scores how it went: accepted is good; failing while
+/// we're connected to it is a refusal (a failure to reach it isn't its fault, or not provably).
+async fn reserve(node: &Node, relay: PeerId, known: &KnownRelay) -> crate::Result<()> {
+    let result = try_reserve(node, relay, known).await;
+    let outcome = match &result {
+        Ok(()) => Some(Ok(())),
+        Err(_) if node.status().await?.connections.iter().any(|c| c.peer == relay) => Some(Err(Bad::Refused)),
+        Err(_) => None,
+    };
+    if let Some(outcome) = outcome {
+        lock(&node.relay_book).record(&relay, outcome);
+    }
+    result
+}
+
 /// Reserves on `relay`, trying its addresses in turn. If it refuses and charges, we may owe it:
 /// pay with proof-of-work and try once more.
-async fn reserve(node: &Node, relay: PeerId, known: &KnownRelay) -> crate::Result<()> {
+async fn try_reserve(node: &Node, relay: PeerId, known: &KnownRelay) -> crate::Result<()> {
     let try_all = || async {
         let mut last = crate::Error::Reservation("no addresses".into());
         for addr in &known.addrs {
@@ -515,5 +668,42 @@ mod tests {
         assert_eq!(ledger.debt(&relay), 80);
         ledger.record_paid(relay, 100);
         assert_eq!(ledger.debt(&relay), 0, "overpaid is credit, not negative debt");
+    }
+
+    #[test]
+    fn scores_demote_flag_recover_and_blocks_stick() {
+        let t = now();
+        let mut score = RelayScore::default();
+        assert_eq!(score.standing(t), Standing::Good);
+        for _ in 0..12 {
+            score.record(t, 0.0, Bad::Failed.weight());
+        }
+        assert_eq!(score.standing(t), Standing::Demoted, "bad, but all within the hour");
+        for _ in 0..10 {
+            score.record(t, 0.0, Bad::Failed.weight());
+        }
+        assert_eq!(score.standing(t + FLAG_SPREAD.as_secs()), Standing::Flagged, "spread over an hour: flagged");
+        // Evidence fades: after a few half-lives there's too little to hold it against the relay.
+        assert_eq!(score.standing(t + 4 * SCORE_HALF_LIFE.as_secs()), Standing::Good);
+        // Good events lift it back.
+        let mut mixed = score.clone();
+        for _ in 0..40 {
+            mixed.record(t + FLAG_SPREAD.as_secs(), 1.0, 0.0);
+        }
+        assert_eq!(mixed.standing(t + FLAG_SPREAD.as_secs()), Standing::Good);
+        // A few failures can't demote a new relay; cheating weighs more.
+        let mut new = RelayScore::default();
+        for _ in 0..4 {
+            new.record(t, 0.0, Bad::Cheated.weight());
+        }
+        assert_eq!(new.standing(t), Standing::Demoted);
+
+        let mut book = RelayBook::default();
+        let relay = PeerId::random();
+        book.relays.insert(relay, KnownRelay { addrs: vec!["/ip4/1.2.3.4/tcp/1".parse().unwrap()], blocked: true, ..KnownRelay::default() });
+        assert!(book.relays[&relay].avoided());
+        assert!(rank(&book, &Ledger::default(), &HashMap::new(), PeerId::random()).is_empty(), "blocked relays aren't candidates");
+        book.forget_stale();
+        assert!(book.relays.contains_key(&relay), "a block is never forgotten");
     }
 }
