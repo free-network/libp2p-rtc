@@ -49,7 +49,8 @@ subscriber (PROTOCOL.md, *Replicator streams*):
 
 **Relays**
 - `node.relays()`: the relays the node knows, with how they've treated it (`standing`: good,
-  demoted, flagged, blocked).
+  demoted, flagged, avoided, blocked). Browsers have no trust edges, so `avoided` comes only from
+  a relay proven to sign contradicting announcements.
 - `node.blockRelay(id, blocked)`: blocks or unblocks one, when the user asks to.
 - `node.buyCredit(relay, bytes)`: buys relay credit ahead; the node pays its debts by itself.
   Proof-of-work runs in a Web Worker (`dist/pow-worker.js`, next to `index.js`), so the page

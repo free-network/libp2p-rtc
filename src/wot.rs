@@ -6,6 +6,10 @@
 //! them on [`EXCHANGE_PROTOCOL`]. A peer shows its edges only to a peer that proves it trusts it:
 //! the request carries the asker's signed edge to the responder. So a user's graph is visible to
 //! the people who chose to trust them, and the walk still reaches 2 hops.
+//!
+//! Flags (layer 3) are nodes' signed opinions of relays, spread on [`FLAGS_TOPIC`]. A node keeps
+//! and counts only flags from peers in its trust set, weighted by their trust; the one exception
+//! is a [`FlagKind::Contradiction`], which carries its proof and counts for everyone.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -34,6 +38,103 @@ const SECOND_HOP: f64 = 0.5;
 const MAX_EDGES: usize = 256;
 /// Most a weight can be.
 pub const MAX_WEIGHT: u8 = 100;
+
+/// Where flags spread; every node forwards them, whoever it trusts.
+pub(crate) const FLAGS_TOPIC: &str = "/libp2p-rtc/relay-flags/1";
+const FLAG_DOMAIN: &str = "libp2p-rtc-relay-flag";
+const FLAG_PAYLOAD_TYPE: &[u8] = b"/libp2p-rtc/relay-flag/1";
+/// A flag holds this long; we publish ours again every [`FLAG_REPUBLISH`] while it stands.
+const FLAG_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+pub(crate) const FLAG_REPUBLISH: Duration = Duration::from_secs(30 * 60);
+/// Most flaggers we keep per relay, and relays we keep flags for.
+const MAX_FLAGGERS: usize = 64;
+const MAX_FLAGGED: usize = 1024;
+
+pub(crate) fn flags_topic() -> libp2p::gossipsub::IdentTopic {
+    libp2p::gossipsub::IdentTopic::new(FLAGS_TOPIC)
+}
+
+/// What a flag says about a relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlagKind {
+    /// It treated the flagger badly enough to be flagged by its measurements.
+    Scored,
+    /// The flagger's user blocked it.
+    Blocked,
+    /// The flagger takes back its earlier flag.
+    Cleared,
+    /// It signed two announcements with the same timestamp and different limits: `proof` holds
+    /// both. Counts for everyone, trusted or not.
+    Contradiction,
+}
+
+/// "`flagger` thinks `relay` is bad (or no longer)", signed by `flagger`, with what it measured.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Flag {
+    pub flagger: PeerId,
+    pub relay: PeerId,
+    pub kind: FlagKind,
+    /// The flagger's local score for the relay, and the evidence behind it (plans/trust.md).
+    pub score: f64,
+    pub evidence: f64,
+    pub issued: u64,
+    pub expires: u64,
+    /// For a contradiction: the two announcements.
+    #[serde(default)]
+    pub proof: Vec<serde_bytes::ByteBuf>,
+}
+
+impl Flag {
+    /// It stands against the relay (not cleared).
+    pub fn against(&self) -> bool {
+        self.kind != FlagKind::Cleared
+    }
+}
+
+pub(crate) fn sign_flag(key: &Keypair, relay: PeerId, kind: FlagKind, score: f64, evidence: f64, proof: Vec<Vec<u8>>) -> Vec<u8> {
+    let issued = now();
+    let flag = Flag {
+        flagger: key.public().to_peer_id(),
+        relay,
+        kind,
+        score,
+        evidence,
+        issued,
+        expires: issued + FLAG_LIFETIME.as_secs(),
+        proof: proof.into_iter().map(serde_bytes::ByteBuf::from).collect(),
+    };
+    let payload = serde_json::to_vec(&flag).expect("flags serialize");
+    SignedEnvelope::new(key, FLAG_DOMAIN.into(), FLAG_PAYLOAD_TYPE.to_vec(), payload).expect("ed25519 keys sign").into_protobuf_encoding()
+}
+
+/// A valid flag: signed by its flagger, not expired, not from the future; a contradiction's proof
+/// checks out.
+pub(crate) fn verify_flag(bytes: &[u8]) -> Result<Flag, String> {
+    let envelope = SignedEnvelope::from_protobuf_encoding(bytes).map_err(|e| e.to_string())?;
+    let (payload, key) = envelope.payload_and_signing_key(FLAG_DOMAIN.into(), FLAG_PAYLOAD_TYPE).map_err(|e| e.to_string())?;
+    let flag: Flag = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+    let now = now();
+    if key.to_peer_id() != flag.flagger || flag.flagger == flag.relay {
+        return Err("not signed by its flagger, or flagging itself".into());
+    }
+    if flag.expires < now || flag.issued > now + SKEW.as_secs() {
+        return Err("expired, or from the future".into());
+    }
+    if flag.kind == FlagKind::Contradiction && !contradicts(flag.relay, &flag.proof) {
+        return Err("a contradiction without proof".into());
+    }
+    Ok(flag)
+}
+
+/// Two announcements signed by `relay`, with the same timestamp and different limits.
+fn contradicts(relay: PeerId, proof: &[serde_bytes::ByteBuf]) -> bool {
+    let [a, b] = proof else { return false };
+    match (crate::announce::decode_any_age(a), crate::announce::decode_any_age(b)) {
+        (Ok((ra, a)), Ok((rb, b))) => ra == relay && rb == relay && a.seq == b.seq && a.limits != b.limits,
+        _ => false,
+    }
+}
 
 /// "`truster` trusts `trusted` to judge relays, `weight` out of [`MAX_WEIGHT`]", signed by `truster`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +197,10 @@ pub(crate) struct Wot {
     signed: HashMap<PeerId, Vec<u8>>,
     /// The edges of each peer we trust, as it last answered.
     learned: HashMap<PeerId, Vec<TrustEdge>>,
+    /// Flags we keep: from peers we trust, and contradictions; by relay, then flagger.
+    flags: HashMap<PeerId, HashMap<PeerId, Flag>>,
+    /// Our own flags, signed, and when we last published each.
+    own_flags: HashMap<PeerId, (FlagKind, Vec<u8>, u64)>,
 }
 
 impl Wot {
@@ -171,6 +276,75 @@ impl Wot {
         weights
     }
 
+    /// A flag heard on the topic: kept if its flagger is in our trust set (or it's a
+    /// contradiction), replacing that flagger's older flag for the relay.
+    pub(crate) fn hear_flag(&mut self, bytes: &[u8]) {
+        let Ok(flag) = verify_flag(bytes) else { return };
+        if Some(flag.flagger) == self.us() {
+            return;
+        }
+        if flag.kind != FlagKind::Contradiction && !self.weights().contains_key(&flag.flagger) {
+            return;
+        }
+        if !self.flags.contains_key(&flag.relay) && self.flags.len() >= MAX_FLAGGED {
+            return;
+        }
+        let flaggers = self.flags.entry(flag.relay).or_default();
+        if flaggers.get(&flag.flagger).is_some_and(|known| known.issued >= flag.issued) {
+            return; // a replay, or older
+        }
+        if flaggers.contains_key(&flag.flagger) || flaggers.len() < MAX_FLAGGERS {
+            flaggers.insert(flag.flagger, flag);
+        }
+    }
+
+    /// The flags standing against `relay` that count for us, with each flagger's weight:
+    /// contradictions count 1 whoever signed them.
+    pub(crate) fn flags_against(&self, relay: &PeerId) -> Vec<(Flag, f64)> {
+        let (weights, now) = (self.weights(), now());
+        let Some(flaggers) = self.flags.get(relay) else { return Vec::new() };
+        flaggers
+            .values()
+            .filter(|f| f.against() && f.expires >= now)
+            .filter_map(|f| match f.kind {
+                FlagKind::Contradiction => Some((f.clone(), 1.0)),
+                _ => weights.get(&f.flagger).map(|w| (f.clone(), *w)),
+            })
+            .collect()
+    }
+
+    /// Our flag for `relay` should be `kind` (`None`: no flag, clearing one we published). The
+    /// signed flag to publish, if that's news or it's time to publish it again.
+    pub(crate) fn own_flag(&mut self, relay: PeerId, kind: Option<FlagKind>, score: f64, evidence: f64, proof: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+        let key = self.key.as_ref()?;
+        let now = now();
+        // A proven contradiction stands: published again as signed, proof and all.
+        if let Some((FlagKind::Contradiction, signed, at)) = self.own_flags.get(&relay) {
+            if now < at + FLAG_REPUBLISH.as_secs() {
+                return None;
+            }
+            let signed = signed.clone();
+            self.own_flags.insert(relay, (FlagKind::Contradiction, signed.clone(), now));
+            return Some(signed);
+        }
+        match (kind, self.own_flags.get(&relay)) {
+            (None, None) => None,
+            (None, Some((FlagKind::Cleared, _, _))) => None,
+            (Some(kind), Some((known, _, at))) if *known == kind && now < at + FLAG_REPUBLISH.as_secs() => None,
+            (Some(kind), Some((known, signed, _))) if *known == kind => {
+                let signed = signed.clone();
+                self.own_flags.insert(relay, (kind, signed.clone(), now));
+                Some(signed)
+            }
+            (kind, _) => {
+                let kind = kind.unwrap_or(FlagKind::Cleared);
+                let signed = sign_flag(key, relay, kind, score, evidence, proof);
+                self.own_flags.insert(relay, (kind, signed.clone(), now));
+                Some(signed)
+            }
+        }
+    }
+
     pub(crate) fn graph(&self) -> TrustGraph {
         let ours = self.signed.values().filter_map(|b| verify(b).ok());
         let theirs = self.learned.values().flatten().cloned();
@@ -212,5 +386,32 @@ mod tests {
         friends.set(stranger_id, Some(0));
         assert_eq!(friends.trusted(), vec![us.public().to_peer_id()], "weight 0 removes");
         assert!(verify(&sign(&us, us.public().to_peer_id(), 50)).is_err(), "trusting itself");
+    }
+
+    #[test]
+    fn flags_count_only_from_trusted_peers_and_clear() {
+        let (us, friend, stranger) = (Keypair::generate_ed25519(), Keypair::generate_ed25519(), Keypair::generate_ed25519());
+        let (friend_id, relay) = (friend.public().to_peer_id(), PeerId::random());
+        let mut wot = Wot::new(us, BTreeMap::from([(friend_id, 60)]));
+        wot.hear_flag(&sign_flag(&stranger, relay, FlagKind::Scored, 0.1, 30.0, vec![]));
+        assert!(wot.flags_against(&relay).is_empty(), "a stranger's flag counts for nothing");
+        wot.hear_flag(&sign_flag(&friend, relay, FlagKind::Blocked, 0.5, 0.0, vec![]));
+        let against = wot.flags_against(&relay);
+        assert_eq!(against.len(), 1);
+        assert!((against[0].1 - 0.6).abs() < 1e-9);
+        // A contradiction without proof is refused.
+        assert!(verify_flag(&sign_flag(&stranger, relay, FlagKind::Contradiction, 0.5, 0.0, vec![])).is_err());
+        // Clearing takes it back (a newer flag replaces the older one).
+        std::thread::sleep(Duration::from_millis(1100));
+        wot.hear_flag(&sign_flag(&friend, relay, FlagKind::Cleared, 0.9, 25.0, vec![]));
+        assert!(wot.flags_against(&relay).is_empty());
+
+        // Our own flags: published when news, not again until it's time; clearing once.
+        let mut ours = Wot::new(Keypair::generate_ed25519(), BTreeMap::new());
+        assert!(ours.own_flag(relay, None, 0.5, 0.0, vec![]).is_none(), "nothing to clear");
+        assert!(ours.own_flag(relay, Some(FlagKind::Scored), 0.1, 30.0, vec![]).is_some());
+        assert!(ours.own_flag(relay, Some(FlagKind::Scored), 0.1, 30.0, vec![]).is_none(), "not news");
+        assert!(ours.own_flag(relay, None, 0.6, 30.0, vec![]).is_some(), "cleared");
+        assert!(ours.own_flag(relay, None, 0.6, 30.0, vec![]).is_none());
     }
 }

@@ -129,3 +129,50 @@ async fn a_node_short_of_reservations_asks_peers_for_relays() {
     assert!(started.elapsed() < Duration::from_secs(5), "didn't ask, and waited: {:?}", started.elapsed());
     assert_eq!(a.status().await.unwrap().reservations.len(), 2);
 }
+
+/// A peer we trust blocks a relay: its flag reaches us, and we avoid the relay too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trusted_peers_flag_makes_us_avoid_a_relay() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap();
+    let mut relay_config = config();
+    relay_config.listen = vec![addr.clone()];
+    relay_config.external_addrs = vec![addr.clone()];
+    relay_config.relay = Some(RelayLimits::default());
+    relay_config.relay_only_when_reachable = false;
+    let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
+    let relay_addr = addr.with(libp2p::multiaddr::Protocol::P2p(relay.peer_id()));
+
+    let with_relay = || {
+        let mut c = config();
+        c.auto_relay = Some(AutoRelay { bootstrap: vec![relay_addr.clone()], reservations: 1, ..AutoRelay::default() });
+        c
+    };
+    let (b, _b_events) = Node::start(with_relay()).await.unwrap();
+    let mut a_config = with_relay();
+    a_config.trust.insert(b.peer_id(), 100);
+    let (a, _a_events) = Node::start(a_config).await.unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await; // gossipsub learns who's subscribed
+
+    b.block_relay(relay.peer_id(), true).await.unwrap();
+    timeout(T, async {
+        while a.relay_book().relays.get(&relay.peer_id()).map(|r| r.standing()) != Some(libp2p_rtc::Standing::Avoided) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("A never heard B's flag");
+    let flags = a.flags_against(&relay.peer_id());
+    assert_eq!((flags.len(), flags[0].0.flagger, flags[0].0.kind), (1, b.peer_id(), libp2p_rtc::FlagKind::Blocked));
+
+    // B unblocks: its flag is cleared, and A stops avoiding the relay.
+    b.block_relay(relay.peer_id(), false).await.unwrap();
+    timeout(T, async {
+        while a.relay_book().relays.get(&relay.peer_id()).map(|r| r.standing()) == Some(libp2p_rtc::Standing::Avoided) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("A never heard B take it back");
+}

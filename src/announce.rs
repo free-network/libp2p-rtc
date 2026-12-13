@@ -72,6 +72,14 @@ pub(crate) fn encode(key: &Keypair, addrs: Vec<Multiaddr>, limits: &RelayLimits)
     }
 }
 
+/// A verified announcement and the relay that signed it, however old (contradiction proofs).
+pub(crate) fn decode_any_age(bytes: &[u8]) -> Result<(PeerId, Announcement), String> {
+    let envelope = SignedEnvelope::from_protobuf_encoding(bytes).map_err(|e| e.to_string())?;
+    let (payload, key) = envelope.payload_and_signing_key(DOMAIN.into(), PAYLOAD_TYPE).map_err(|e| e.to_string())?;
+    let announcement: Announcement = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+    Ok((key.to_peer_id(), announcement))
+}
+
 /// A verified, fresh announcement and the relay that signed it.
 pub(crate) fn decode(bytes: &[u8]) -> Result<(PeerId, Announcement), String> {
     let envelope = SignedEnvelope::from_protobuf_encoding(bytes).map_err(|e| e.to_string())?;

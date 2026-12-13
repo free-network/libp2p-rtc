@@ -29,7 +29,7 @@ mod rt;
 mod autorelay;
 mod discovery;
 pub use discovery::decode_hint;
-pub use wot::{TrustEdge, TrustGraph};
+pub use wot::{Flag, FlagKind, TrustEdge, TrustGraph};
 pub use autorelay::{AutoRelay, KnownRelay, RelayBook, RelayScore, Standing, BOOTSTRAP_RELAYS};
 mod mesh;
 mod wot;
@@ -360,6 +360,8 @@ enum Command {
     AskForRelays { reply: oneshot::Sender<usize> },
     /// Asks `peer`, which we trust, for its trust edges.
     FetchTrust { peer: PeerId },
+    /// Publishes one of our signed relay flags.
+    PublishFlag(Vec<u8>),
     /// Peers we know addresses of and aren't connected to, and our NAT ([`probe`]).
     ProbeTargets { reply: oneshot::Sender<(probe::Targets, probe::Nat)> },
     /// Our signed peer record, as a hint.
@@ -907,6 +909,12 @@ impl Node {
         }
     }
 
+    /// The flags standing against `relay` that count for us, with each flagger's weight
+    /// (plans/trust.md, layer 3).
+    pub fn flags_against(&self, relay: &PeerId) -> Vec<(Flag, f64)> {
+        lock(&self.wot).flags_against(relay)
+    }
+
     /// Closes every connection to `peer`.
     pub async fn disconnect(&self, peer: PeerId) -> Result<()> {
         self.command(Command::Disconnect(peer)).await
@@ -1323,7 +1331,7 @@ fn behaviour(
                 .expect("valid gossipsub config");
             let mut gossipsub = gossipsub::Behaviour::new(gossipsub::MessageAuthenticity::Signed(key.clone()), config)
                 .expect("signed gossipsub with a keypair");
-            for topic in [announce::topic(), discovery::topic()] {
+            for topic in [announce::topic(), discovery::topic(), wot::flags_topic()] {
                 gossipsub.subscribe(&topic).expect("subscribing to a valid topic");
             }
             // nodetrust's announcements: `/tls/ws` addresses of peers with certificates.
@@ -1711,6 +1719,7 @@ impl EventLoop {
             Command::Close(id) => {
                 self.swarm.close_connection(id);
             }
+            Command::PublishFlag(signed) => self.publish(wot::flags_topic(), signed),
             Command::FetchTrust { peer } => {
                 let proof = lock(&self.wot).edge_to(&peer);
                 if let Some(proof) = proof {
@@ -1990,6 +1999,8 @@ impl EventLoop {
                     self.on_peer_record(&message.data);
                 } else if message.topic == announce::topic().hash() {
                     self.on_announcement(propagation_source, &message.data);
+                } else if message.topic == wot::flags_topic().hash() {
+                    lock(&self.wot).hear_flag(&message.data);
                 }
                 #[cfg(feature = "nodetrust")]
                 if message.topic == nodetrust::discovery::topic().hash()
@@ -2310,6 +2321,17 @@ impl EventLoop {
             return;
         }
         let changed = match self.announced.get(&relay) {
+            // Two different limits signed for the same moment: provable, and flagged for everyone.
+            Some(known) if known.seq == announcement.seq && known.limits != announcement.limits => {
+                tracing::warn!(%relay, "relay signed contradicting announcements; flagging it");
+                let proof = vec![known.signed.clone(), announcement.signed.clone()];
+                let flag = lock(&self.wot).own_flag(relay, Some(wot::FlagKind::Contradiction), 0.0, 0.0, proof);
+                if let Some(flag) = flag {
+                    lock(&self.wot).hear_flag(&flag); // counts for us too
+                    self.publish(wot::flags_topic(), flag);
+                }
+                return;
+            }
             Some(known) if known.seq >= announcement.seq => return, // a replay or reordering
             Some(known) => known.addrs != announcement.addrs || known.limits != announcement.limits,
             None => true,

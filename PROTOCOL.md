@@ -487,6 +487,18 @@ The node makes the reachability decisions itself:
   otherwise with nothing; its answer replaces what it said before. A peer counts its weight / 100
   if trusted directly, and half the product of the weights on a second hop; nothing beyond 2
   hops counts. Design: `plans/trust.md`.
+- **Relay flags**, gossipsub topic `/libp2p-rtc/relay-flags/1`: a node's signed opinion of a
+  relay (domain `libp2p-rtc-relay-flag`, payload type `/libp2p-rtc/relay-flag/1`, JSON
+  `{flagger, relay, kind, score, evidence, issued, expires, proof}`). `kind` is `scored` (its
+  relay score flagged the relay), `blocked` (its user blocked it), `cleared` (it takes an earlier
+  flag back) or `contradiction` (`proof` holds two announcements the relay signed with the same
+  timestamp and different limits). A node publishes its flags when they change and every 30
+  minutes while they stand; they expire after a week. It never passes on others' flags as its
+  own. Every node forwards flags; each keeps only those from peers in its trust set (and
+  contradictions, which it checks), the newest per flagger. Counting: any flag that counts
+  **demotes** the relay; flags weighing 1 or more in total (one fully trusted peer, or two a hop
+  further) make the node **avoid** it, unless its own score for the relay is above 0.8 with 20
+  events' weight; a contradiction weighs 1 for everyone.
 - **Relay exchange**, `/libp2p-rtc/relay-exchange/1`: request-response with CBOR bodies. The
   request is `null`; the answer is up to 32 byte strings, signed relay announcements: the
   responder's own, if it's a relay, and the fresh ones it has heard. Each is checked like one
@@ -553,7 +565,8 @@ that, the node's own pages count as same-origin, but only when loaded from an IP
 - `GET /admin` returns the config path, the config file's settings, the flags, the effective
   settings, `status`, credit `balances` per peer, the bootstrap relays, addresses, the hint, and
   the counts of sessions and open channels (`channels`), and `relayBook`: every relay the node
-  knows, with its `standing` (`good`, `demoted`, `flagged`, `blocked`), `score` and `evidence`
+  knows, with its `standing` (`good`, `demoted`, `flagged`, `avoided`, `blocked`), `score`,
+  `evidence` and `flags` (the flags against it that count for us: flagger, kind, weight)
   (see *Node behaviour*, "Relay scores"), and `trust`: `trusted` (peer → weight), `weights`
   (how much each peer within 2 hops counts, 0 to 1) and `edges` (see "Web of trust").
 - `GET /` is the admin web UI: an overview, the connection graph, peers, known relays,

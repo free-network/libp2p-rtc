@@ -102,6 +102,10 @@ pub struct KnownRelay {
     /// Blocked by the user ([`Node::block_relay`]): never used, never forgotten.
     #[serde(default)]
     pub blocked: bool,
+    /// The total weight of the flags against it from peers we trust (plans/trust.md, layer 3),
+    /// brought up to date every upkeep tick.
+    #[serde(skip)]
+    pub flagged_by: f64,
 }
 
 /// What a relay did to us, scored (plans/trust.md, layer 1): good and bad events, each weighing
@@ -147,6 +151,9 @@ pub enum Standing {
     Demoted,
     /// Not used until its score recovers.
     Flagged,
+    /// Peers we trust flagged it, with a total weight of at least 1: not used, unless our own
+    /// experience with it is clearly good.
+    Avoided,
     /// Blocked by the user.
     Blocked,
 }
@@ -157,6 +164,9 @@ const FLAG_SPREAD: Duration = Duration::from_secs(60 * 60);
 /// flagged.
 const DEMOTE_BELOW: (f64, f64) = (0.5, 10.0);
 const FLAG_BELOW: (f64, f64) = (0.2, 20.0);
+/// Our own experience with a relay this good (score, evidence) outweighs trusted peers' flags:
+/// they only demote it.
+const CLEARLY_GOOD: (f64, f64) = (0.8, 20.0);
 
 impl RelayScore {
     fn decay(&mut self, now: u64) {
@@ -185,6 +195,12 @@ impl RelayScore {
         self.good + self.bad
     }
 
+    fn clearly_good(&self, now: u64) -> bool {
+        let mut current = self.clone();
+        current.decay(now);
+        current.value() > CLEARLY_GOOD.0 && current.evidence() >= CLEARLY_GOOD.1
+    }
+
     fn standing(&self, now: u64) -> Standing {
         let mut current = self.clone();
         current.decay(now);
@@ -201,14 +217,35 @@ impl RelayScore {
 }
 
 impl KnownRelay {
-    /// Where the relay stands with us now.
+    /// Where the relay stands with us now: our own measurements, then the flags of peers we
+    /// trust (any demotes; a total weight of 1 avoids, unless we know it clearly good).
     pub fn standing(&self) -> Standing {
-        if self.blocked { Standing::Blocked } else { self.score.standing(now()) }
+        let now = now();
+        match self.score.standing(now) {
+            _ if self.blocked => Standing::Blocked,
+            Standing::Flagged => Standing::Flagged,
+            _ if self.flagged_by >= 1.0 && !self.score.clearly_good(now) => Standing::Avoided,
+            Standing::Demoted => Standing::Demoted,
+            _ if self.flagged_by > 0.0 => Standing::Demoted,
+            standing => standing,
+        }
     }
 
-    /// Flagged or blocked: we don't reserve on it or publish through it.
+    /// Flagged, avoided or blocked: we don't reserve on it or publish through it.
     pub fn avoided(&self) -> bool {
-        matches!(self.standing(), Standing::Flagged | Standing::Blocked)
+        matches!(self.standing(), Standing::Flagged | Standing::Avoided | Standing::Blocked)
+    }
+
+    /// The flag we publish about it, from our own measurements and blocks only (never passing
+    /// on others' flags): `None` if it's in good standing with us.
+    fn own_flag(&self) -> Option<crate::FlagKind> {
+        if self.blocked {
+            Some(crate::FlagKind::Blocked)
+        } else if self.score.standing(now()) == Standing::Flagged {
+            Some(crate::FlagKind::Scored)
+        } else {
+            None
+        }
     }
 
     fn failed(&mut self, at: u64) {
@@ -395,6 +432,24 @@ impl Manager {
         let online = online(&status.connections);
         let reserved: HashSet<PeerId> = status.reservations.iter().copied().collect();
         let now = now();
+        // Trusted peers' flags into the book; our own flags out to the network.
+        let flags: Vec<Vec<u8>> = {
+            let mut book = lock(&self.node.relay_book);
+            let mut wot = lock(&self.node.wot);
+            let mut flags = Vec::new();
+            for (relay, known) in book.relays.iter_mut() {
+                known.flagged_by = wot.flags_against(relay).iter().map(|(_, w)| w).sum();
+                let mut score = known.score.clone();
+                score.decay(now);
+                if let Some(flag) = wot.own_flag(*relay, known.own_flag(), score.value(), score.evidence(), Vec::new()) {
+                    flags.push(flag);
+                }
+            }
+            flags
+        };
+        for flag in flags {
+            node.command(crate::Command::PublishFlag(flag)).await?;
+        }
         let candidates = {
             let mut book = lock(&self.node.relay_book);
             // Offline, every relay looks dead: judge them only while we reach the internet.

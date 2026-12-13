@@ -142,7 +142,11 @@ envelopes attached. Those flags count for everyone, trusted or not.
 2. **Trust edges (built)** in rtc-node's admin UI (with a graph of the web of trust) and
    `trust.json`, the trust exchange, transitive weights. A node fetches a trusted peer's edges
    when it connects to it and every 10 minutes, connecting if need be.
-3. **Shared flags** on the topic, counted by trust; the provable contradiction flag.
+3. **Shared flags (built)** on the topic, counted by trust; the provable contradiction flag.
+   Flags carry the flagger's score and evidence instead of a detailed kind: `scored`,
+   `blocked`, `cleared` and `contradiction`. A contradiction is two announcements with the same
+   timestamp and different *limits*: addresses can change twice within a second for real.
+   Browsers have no trust edges, so of the flags they hear only contradictions count.
 
 ## Browsers
 
