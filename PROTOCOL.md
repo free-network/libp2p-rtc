@@ -550,6 +550,7 @@ Bootstrap relays:
 
 ```
 /ip4/65.21.82.174/udp/4001/quic-v1/p2p/12D3KooWSmjaPQihdewZJfqxdDP2GMBmgSZrWw3SVwX2yKdy7USt
+/ip4/164.132.57.192/udp/4001/quic-v1/p2p/12D3KooWLu2ouvLe4qD3mLVod4JnY1Uxa2D2ZWimxt7wKoiQBFuB
 ```
 
 ## Discovery

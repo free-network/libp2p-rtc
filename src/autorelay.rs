@@ -15,11 +15,13 @@ use tokio::sync::mpsc;
 
 use crate::{lock, Event, Load, Node, RelayLimits, Shared, WeakNode};
 
-/// Relays the node starts from: the free-network public relay (freenet-prod-mkg). Its identity is
-/// persistent, so the address is stable. Kept in every [`RelayBook`] for good.
+/// Relays the node starts from: the free-network public relays. Their identities are persistent,
+/// so the addresses are stable. Kept in every [`RelayBook`] for good.
 #[cfg(not(target_arch = "wasm32"))]
-pub const BOOTSTRAP_RELAYS: &[&str] =
-    &["/ip4/65.21.82.174/udp/4001/quic-v1/p2p/12D3KooWSmjaPQihdewZJfqxdDP2GMBmgSZrWw3SVwX2yKdy7USt"];
+pub const BOOTSTRAP_RELAYS: &[&str] = &[
+    "/ip4/65.21.82.174/udp/4001/quic-v1/p2p/12D3KooWSmjaPQihdewZJfqxdDP2GMBmgSZrWw3SVwX2yKdy7USt",
+    "/ip4/164.132.57.192/udp/4001/quic-v1/p2p/12D3KooWLu2ouvLe4qD3mLVod4JnY1Uxa2D2ZWimxt7wKoiQBFuB",
+];
 /// Browsers reach the same relay over secure websockets, on its nodetrust name and certificate.
 #[cfg(target_arch = "wasm32")]
 pub const BOOTSTRAP_RELAYS: &[&str] = &[
