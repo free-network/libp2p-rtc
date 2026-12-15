@@ -183,6 +183,32 @@ kept for a 10-minute trial; if the new one crashes, or is killed and started aga
 the old one is put back and that release skipped (`src/bin/rtc-node/update.rs`). Docker images
 come as `nightly` (self-updating) and `immutable`/`<commit>` (pinned).
 
+### The Android app
+
+`android/` runs rtc-node on Android. An app targeting a current Android may not exec a file it
+downloaded, but it may load one as a library. So the same program is also built as a shared
+library: the `rtc-node-jni` example (`src/bin/rtc-node/jni.rs`, with `main.rs` and it both
+`include!`ing `node.rs`). CI builds it for aarch64 and x86_64 with the NDK, and the nightly release
+carries it as `rtc-node-android-<arch>.so.gz`. The app downloads it, checks it against
+`SHA256SUMS`, makes it read-only (Android 14+ loads no writable code) and `System.load`s it in its
+own `:node` process. The flags come from `RTC_NODE_ARGS`, and the log goes to the file
+`RTC_NODE_LOG` names.
+
+- **Restarts end the process.** A loaded library can't be unloaded. A crash, the Restart action
+  and an update all end the `:node` process, and the `START_STICKY` foreground service comes back
+  in a fresh one. Only a stop the user asked for ends it for good.
+- **Updates are done by the app.** rtc-node's own self-update is off there. The app runs the same
+  check: hourly against `SHA256SUMS`, restarting once no channel is open, with a 10-minute trial
+  and rollback.
+- **DNS:** Android has no `/etc/resolv.conf`, so the app writes the network's resolvers into
+  `dns-server` and updates them through `PATCH /admin/config` when the network changes.
+- **Dashboard:** a WebView on the admin UI, with an admin token the app generates. Without the
+  token, any app on the device could use the admin API over loopback.
+- **Access for other apps:** another app may start and stop the node only with the
+  `CONTROL_NODE` permission and the user's per-app yes. Grants are kept by package name and
+  signing certificate, and can be revoked. Requests go over a Messenger service, which names the
+  caller's uid. See [android/README.md](android/README.md).
+
 ### Relays and metering
 
 Relay v2's defaults are sized for hole-punch coordination only (2 min, 128 KiB per circuit).

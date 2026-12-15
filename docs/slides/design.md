@@ -90,7 +90,7 @@ Rebuild with docs/slides/build.sh. Keep it current with the code (AGENTS.md rule
 8. Channels and resumption
 9. Tor, always on
 10. rtc-node and its client protocol (v1–v3)
-11. Self-update and rollback
+11. Self-update and rollback; the Android app
 12. Browsers: wasm and nodetrust
 13. Lag watching
 14. Tests, CI and releases
@@ -161,10 +161,11 @@ First consumer: **Spore** (its radio and data channels).
 | `src/trust.rs` | nodetrust certificates for `/tls/ws` |
 | `src/probe.rs` | lag probes |
 | `src/rt.rs`, `src/platform.rs` | tokio natively, the page's event loop in wasm; native-only no-ops |
-| `src/bin/rtc-node/` | the WebSocket server, sessions, auth (v3), admin UI, self-update |
+| `src/bin/rtc-node/` | the WebSocket server, sessions, auth (v3), admin UI, self-update; `jni.rs`: the same program as the Android app's library |
 | `src/bin/rtc-demo.rs` | signalling server and echo peers for the NixOS VM test |
 | `web/` | wasm bindings and the TypeScript SDK |
 | `collector/` | the lag collector (`rtc-collector`) |
+| `android/` | the Android app: rtc-node in the background, dashboard, access for other apps |
 | `nix/` | NixOS modules (relay, collector), the NAT VM test, a private Tor network |
 | `examples/` | the video call app, Docker Compose files |
 | `vendor/` | a patched `libp2p-stream` (open a stream on a chosen connection) |
@@ -624,6 +625,29 @@ flowchart LR
 
 ---
 
+<!-- _class: small -->
+
+## The Android app
+
+`android/`; DESIGN.md "The Android app". Android won't exec a downloaded file, but it loads libraries.
+
+```mermaid
+flowchart LR
+  r["nightly release<br/>rtc-node-android-&lt;arch&gt;.so.gz"] -->|"hourly, SHA256SUMS,<br/>10 min trial"| s["NodeService<br/>(:node process, foreground)"]
+  s -->|"System.load,<br/>NodeLib.run()"| n["rtc-node<br/>(src/bin/rtc-node/jni.rs)"]
+  w["MainActivity<br/>WebView: admin UI"] -->|"127.0.0.1:7700,<br/>admin token"| n
+  o["other apps<br/>(CONTROL_NODE + user's yes)"] -->|Messenger| c["ControlService"] --> s
+```
+
+<style scoped>img[alt="diagram"] { --dh: 200px; }</style>
+
+- **One run per process:** a crash, Restart or an update ends `:node`; `START_STICKY` brings it back fresh.
+- **The app updates the library**, not rtc-node (its self-update is off): same check, trial and rollback.
+- **DNS:** no `/etc/resolv.conf`, so the app sets `dns-server` from the network and `PATCH`es it on changes.
+- **Grants** by package and signing certificate, revocable; boot and app updates restart a wanted node.
+
+---
+
 <!-- _class: divider -->
 
 # Browsers
@@ -714,7 +738,10 @@ flowchart LR
   t["test<br/>(cargo test --locked)"] --> z["zigbuild<br/>linux x86_64/aarch64 musl,<br/>windows x86_64, macOS aarch64"]
   z --> n["nightly release<br/>(binaries + SHA256SUMS)"]
   z --> d["docker<br/>ghcr.io/…:nightly, :immutable, :&lt;commit&gt;"]
+  t --> a["android<br/>rtc-node-jni .so.gz,<br/>aarch64/x86_64 (NDK)"]
+  a --> n
   t --> p["pages<br/>site, PROTOCOL.md, SDK docs, call example"]
+  k["apk<br/>(build, unit tests, lint)"]
 ```
 
 <style scoped>img[alt="diagram"] { --dh: 260px; }</style>

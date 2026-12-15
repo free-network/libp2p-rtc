@@ -2,19 +2,37 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- Lets other apps ask to start and stop the node (see ControlService). Install-time: the
+         consent that matters is ours, per app, in RequestAccessActivity. -->
+    <permission
+        android:name="net.mkg20001.libp2p_rtc.permission.CONTROL_NODE"
+        android:description="@string/permission_control_description"
+        android:label="@string/permission_control_label"
+        android:protectionLevel="normal" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
     <application
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.Libp2prtc">
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:label="@string/app_name"
+            android:launchMode="singleTask"
             android:theme="@style/Theme.Libp2prtc"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
@@ -23,6 +41,48 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".RequestAccessActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:permission="net.mkg20001.libp2p_rtc.permission.CONTROL_NODE"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="net.mkg20001.libp2p_rtc.action.REQUEST_CONTROL" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- Its own process: a loaded library can't be unloaded, so the node restarts (crash,
+             update) by ending the process; START_STICKY brings the service back. -->
+        <service
+            android:name=".NodeService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:process=":node">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Runs a peer-to-peer network node (libp2p-rtc) that other apps and peers connect through." />
+        </service>
+
+        <service
+            android:name=".ControlService"
+            android:exported="true"
+            android:permission="net.mkg20001.libp2p_rtc.permission.CONTROL_NODE">
+            <intent-filter>
+                <action android:name="net.mkg20001.libp2p_rtc.action.CONTROL" />
+            </intent-filter>
+        </service>
+
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

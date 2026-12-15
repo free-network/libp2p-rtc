@@ -88,10 +88,75 @@ jobs:
           name: ${{ matrix.name }}
           path: dist/${{ matrix.name }}
 
+  # rtc-node as the library the Android app (android/) downloads and loads: bionic builds with the
+  # NDK of the flake's `android` shell (src/bin/rtc-node/jni.rs), stripped and gzipped. Release
+  # assets rtc-node-android-{aarch64,x86_64}.so.gz.
+  android:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v32
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+
+      - name: Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: android-${{ hashFiles('Cargo.lock') }}
+          restore-keys: android-
+
+      - name: Build
+        run: |
+          nix develop .#android -c sh -euc '
+            cargo ndk -t arm64-v8a -t x86_64 -P 29 build --locked --release --example rtc-node-jni --features jni
+            strip=$(echo "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-strip)
+            mkdir -p dist
+            for arch in aarch64 x86_64; do
+              "$strip" -o dist/rtc-node-android-$arch.so target/$arch-linux-android/release/examples/librtc_node_jni.so
+              gzip -9n dist/rtc-node-android-$arch.so
+            done'
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: rtc-node-android
+          path: dist/*
+
+  # The Android app: builds, unit tests and lint. Not released: a debug-signed APK from a
+  # runner couldn't update the one before it.
+  apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build
+        run: ./gradlew --no-daemon assembleDebug testDebugUnitTest lintDebug
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: libp2p-rtc-debug.apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+
   # Rolling release: every push to the default branch moves the `nightly` tag to that commit and
   # replaces the release's binaries.
   nightly:
-    needs: zigbuild
+    needs: [zigbuild, android]
     if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     permissions:
@@ -104,6 +169,8 @@ jobs:
       - name: Download binaries
         uses: actions/download-artifact@v8
         with:
+          # Not the APK.
+          pattern: rtc-node-*
           path: dist
           merge-multiple: true
 

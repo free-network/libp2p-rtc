@@ -1,3 +1,19 @@
 <resources>
     <string name="app_name">libp2p-rtc</string>
+    <string name="permission_control_label">control the libp2p-rtc node</string>
+    <string name="permission_control_description">Lets the app ask to start and stop the libp2p-rtc node. The node app asks you before it allows it.</string>
+    <string name="channel_name">Node</string>
+    <string name="stop">Stop</string>
+    <string name="restart">Restart</string>
+    <string name="request_title">Allow %1$s to start and stop the node?</string>
+    <string name="request_message">%1$s (%2$s) wants to start and stop your libp2p-rtc node. You can take this back under \u22ee → Apps with access.</string>
+    <string name="allow">Allow</string>
+    <string name="deny">Deny</string>
+    <string name="apps_with_access">Apps with access</string>
+    <string name="no_apps">No app may start or stop the node.</string>
+    <string name="revoke">Revoke</string>
+    <string name="close">Close</string>
+    <string name="battery">Run in the background</string>
+    <string name="log">Log</string>
+    <string name="reload">Reload</string>
 </resources>
