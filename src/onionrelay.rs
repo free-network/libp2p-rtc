@@ -318,7 +318,7 @@ mod relay {
             if n == 0 {
                 return to.close().await;
             }
-            if left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |l| l.checked_sub(n as u64)).is_err() {
+            if left.try_update(Ordering::Relaxed, Ordering::Relaxed, |l| l.checked_sub(n as u64)).is_err() {
                 return Err(std::io::Error::other("pipe reached its byte limit"));
             }
             to.write_all(&buf[..n]).await?;
