@@ -65,6 +65,9 @@ class MainActivity : ComponentActivity() {
         if (!Node.configured(this)) {
             askBatteryExemption()
             Node.start(this)
+        } else if (Node.wanted(this)) {
+            // Back if something (a force stop) ended it; a no-op while it runs.
+            Node.start(this)
         }
         setContent { Libp2prtcTheme { Screen(::askBatteryExemption) } }
     }
@@ -126,6 +129,11 @@ private fun Screen(askBatteryExemption: () -> Unit) {
             webView = null
             Column(modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(status, style = MaterialTheme.typography.titleMedium)
+                if (status.endsWith(NodeService.NO_NETWORK_PERMISSION)) {
+                    TextButton(onClick = {
+                        context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${context.packageName}".toUri()))
+                    }) { Text(stringResource(R.string.open_permissions)) }
+                }
                 LogTail(Modifier.fillMaxWidth())
             }
         }

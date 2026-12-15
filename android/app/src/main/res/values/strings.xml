@@ -16,4 +16,5 @@
     <string name="battery">Run in the background</string>
     <string name="log">Log</string>
     <string name="reload">Reload</string>
+    <string name="open_permissions">Allow Network in the app\'s permissions</string>
 </resources>

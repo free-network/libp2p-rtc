@@ -15,16 +15,22 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.Process
+import android.system.ErrnoException
 import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import java.io.File
+import java.io.IOException
 import java.net.Inet6Address
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 import org.json.JSONObject
 
 /** rtc-node's library (src/bin/rtc-node/jni.rs). */
 object NodeLib {
-    @JvmStatic external fun run(): Int
+    /** `context`: the application's; Rust's resolver asks it for the network's DNS servers. */
+    @JvmStatic external fun run(context: Context): Int
     @JvmStatic external fun stop()
 }
 
@@ -86,6 +92,7 @@ class NodeService : Service() {
         var prepared = false
         while (ending == null) {
             try {
+                if (!networkAllowed()) throw IOException(NO_NETWORK_PERMISSION)
                 updater.ensure { status("downloading") }
                 if (ending != null) break
                 status("starting")
@@ -96,7 +103,7 @@ class NodeService : Service() {
                 System.load(updater.lib.absolutePath)
                 loaded = true
                 Thread(::watch, "rtc-node-watch").apply { isDaemon = true }.start()
-                val code = NodeLib.run()
+                val code = NodeLib.run(applicationContext)
                 log("rtc-node exited with $code")
                 finish(code)
                 return
@@ -110,6 +117,18 @@ class NodeService : Service() {
         finish(0)
     }
 
+    /**
+     * Some Androids (GrapheneOS) let the user switch INTERNET off per app, and still report it
+     * granted: only creating a socket tells.
+     */
+    private fun networkAllowed(): Boolean = try {
+        Os.close(Os.socket(OsConstants.AF_INET, OsConstants.SOCK_DGRAM, 0))
+        true
+    } catch (e: ErrnoException) {
+        if (e.errno != OsConstants.EPERM && e.errno != OsConstants.EACCES) throw e
+        false
+    }
+
     /** Environment and config for the library; see jni.rs. */
     private fun prepare() {
         val state = Node.stateDir(this).apply { mkdirs() }
@@ -117,17 +136,27 @@ class NodeService : Service() {
         if (log.length() > LOG_MAX) log.renameTo(File(log.path + ".1"))
         Os.setenv("RTC_NODE_ARGS", JSONArray(listOf("--state-dir", state.path, "--admin-token", Node.adminToken(this))).toString(), true)
         Os.setenv("RTC_NODE_LOG", log.path, true)
+        // A file, not a terminal: no colour codes.
+        Os.setenv("NO_COLOR", "1", true)
         Os.setenv("HOME", filesDir.path, true)
         Os.setenv("TMPDIR", cacheDir.path, true)
-        dnsServers()?.let { writeDnsServers(it) }
         multicast = getSystemService(WifiManager::class.java).createMulticastLock("rtc-node mdns").apply {
             setReferenceCounted(false)
             acquire()
         }
+        // Wait for the first network: until our foreground state reaches the network policy,
+        // Android reports none, and the node would start without a resolver.
+        val online = CountDownLatch(1)
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
             override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
-                val servers = servers(properties) ?: return
-                if (servers == configuredDns()) return
+                val servers = servers(properties)
+                if (online.count > 0) {
+                    log("DNS servers: ${servers ?: "none (keeping the configured ones)"}")
+                    servers?.let(::writeDnsServers)
+                    online.countDown()
+                    return
+                }
+                if (servers == null || servers == configuredDns()) return
                 Thread {
                     try {
                         // The node restarts with them; Tor stays up.
@@ -139,6 +168,7 @@ class NodeService : Service() {
                 }.start()
             }
         })
+        if (!online.await(NETWORK_WAIT_S, TimeUnit.SECONDS)) log("no network after ${NETWORK_WAIT_S}s, starting anyway")
     }
 
     private fun configFile() = File(Node.stateDir(this), "config.json")
@@ -152,11 +182,6 @@ class NodeService : Service() {
     private fun writeDnsServers(servers: List<String>) {
         if (servers == configuredDns()) return
         configFile().writeText(config().put("dns-server", JSONArray(servers)).toString(2))
-    }
-
-    private fun dnsServers(): List<String>? {
-        val cm = getSystemService(ConnectivityManager::class.java)
-        return cm.activeNetwork?.let(cm::getLinkProperties)?.let(::servers)
     }
 
     /** Null without any: keep the last ones rather than leave the node no resolver. */
@@ -265,11 +290,13 @@ class NodeService : Service() {
     companion object {
         const val ACTION_STOP = "net.mkg20001.libp2p_rtc.action.STOP"
         const val ACTION_RESTART = "net.mkg20001.libp2p_rtc.action.RESTART"
+        const val NO_NETWORK_PERMISSION = "the Network permission is off"
         private const val CHANNEL = "node"
         private const val NOTIFICATION = 1
         private const val RETRY_MS = 60_000L
         private const val WATCH_MS = 10_000L
         private const val LOG_MAX = 4L * 1024 * 1024
+        private const val NETWORK_WAIT_S = 30L
 
         fun restart(context: Context) {
             context.startForegroundService(Intent(context, NodeService::class.java).setAction(ACTION_RESTART))
