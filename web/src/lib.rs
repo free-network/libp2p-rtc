@@ -9,7 +9,7 @@ use futures::lock::Mutex;
 use js_sys::{Function, Promise, Uint8Array};
 use libp2p_rtc::{
     AutoRelay, Channel, ChannelReader, ChannelState, ChannelWriter, Config, Frame, Keypair, Multiaddr, Node, PeerBook, PeerId, Publication,
-    PublishOptions, RelayBook, Subscription, Ticket,
+    PublishOptions, RelayBook, Subscription, Ticket, TorPolicy,
 };
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
@@ -129,13 +129,15 @@ impl WasmNode {
         Ok(())
     }
 
-    /// Opens a channel to `peer` on `protocol`, connecting first (`hint` helps).
-    pub fn open(&self, peer: String, protocol: String, hint: Option<String>) -> Promise {
+    /// Opens a channel to `peer` on `protocol`, connecting first (`hint` helps). `no_tor` keeps
+    /// it off relays' onion pipes, whose far end is Tor.
+    pub fn open(&self, peer: String, protocol: String, hint: Option<String>, no_tor: Option<bool>) -> Promise {
         let node = self.node.clone();
+        let policy = if no_tor == Some(true) { TorPolicy::Never } else { TorPolicy::Auto };
         future_to_promise(async move {
             let peer: PeerId = peer.parse().map_err(js_err)?;
-            node.connect(peer, hint.as_deref()).await.map_err(js_err)?;
-            let channel = node.open_channel(peer, &protocol).await.map_err(js_err)?;
+            node.connect_with(peer, hint.as_deref(), policy).await.map_err(js_err)?;
+            let channel = node.open_channel_with(peer, &protocol, policy).await.map_err(js_err)?;
             Ok(WasmChannel::new(channel).into())
         })
     }

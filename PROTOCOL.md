@@ -366,6 +366,39 @@ len` (big-endian) and `len` bytes, at most 64 KiB. Kinds:
   - a queue of 32 frames or 256 KiB per subscriber, and 64 MiB for all of them together. When a
     queue is full, its oldest frames are dropped.
 
+## Onion relay
+
+Browsers have no Tor. A relay dials onion addresses for them and pipes the bytes, so a browser
+reaches onion-only peers. Native nodes dial onion addresses themselves.
+
+- **Address:** `<relay addr>/p2p/<relay>/p2p-circuit/onion3/<addr>:<port>/p2p/<peer>`. A browser
+  turns each bare `/onion3/…` address it dials into this form, through up to 2 relays whose
+  announcement has `limits.onion`. Other peers can dial such addresses too.
+- **Wire** (`/libp2p-rtc/onion-relay/1`, a stream on the client's connection to the relay):
+  1. The client sends the onion address's 35 bytes (its v3 public key, checksum and version),
+     then the port as `u16` BE.
+  2. The relay answers with one byte: `0` OK, `1` off (not relaying), `2` out of credit (pay over
+     `/libp2p-rtc/metering/1`), `3` full, `4` unreachable, `5` timed out. Any answer but `0` is
+     followed by the stream closing.
+  3. After `0` the stream is the onion connection's byte stream: the client runs the usual
+     Noise and yamux over it, end to end with the peer. The relay first checks that the
+     client's first 20 bytes are multistream-select's header (`\x13/multistream/1.0.0\n`), and
+     closes the stream if they aren't.
+- **Relay limits** (announced with its relay limits as `onion`): `max_pipes` 16,
+  `max_pipes_per_peer` 2, `max_pending_dials` 8 (Tor dials in progress) and `dial_timeout`
+  60 s. A pipe also ends at the circuit limits: `max_circuit_bytes` (both directions together)
+  and `max_circuit_duration`.
+  The relay admits a pipe as it admits a circuit: while relaying, and while the client's balance
+  plus the free allowance is positive. Pipes count toward its load.
+- **Billing:** what the client sends counts as it does on a circuit (its receipts). What the
+  relay pipes back counts too. The relay counts those bytes itself, since the onion peer can't
+  pay, and the client counts the same bytes as it reads them. Both sides keep them in the
+  ledger (`piped_for_them` and `piped_for_us` in `ledger.json`), so a client pays them off with
+  proof-of-work like any other debt.
+- **Privacy:** the relay connects to the onion address over Tor, on circuits of its own, so
+  the peer's IP stays hidden. The relay does learn the client's IP and the onion address it
+  dials.
+
 ## Channel wire format
 
 ### `raw`
@@ -663,6 +696,8 @@ lists them all:
   created if missing (default `<state-dir>/family.key` if it exists); copy it to the operator's
   other relays. `replicate` (default on) serves replicator streams
   while relaying; `replicate-rate` caps their bytes per second to subscribers (default unlimited).
+  `onion-relay` (default on) pipes connections to onion addresses for browsers while relaying
+  (see *Onion relay*).
 - **Browsers:** `nodetrust` (default on, never in onion-only mode), `nodetrust-issuer`,
   `wss-listen` (default `/ip4/0.0.0.0/tcp/4443/tls/ws`). See *Secure websockets*.
 - **Tor** (always on: every node hosts an onion service and dials onion addresses as the last

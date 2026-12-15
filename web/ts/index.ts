@@ -135,12 +135,13 @@ export class RtcNode extends EventTarget {
     }
   }
 
-  /** Opens a channel to `peer` (connecting first; `hint` speeds that up). Browsers never use
-   * Tor, so `tor: 'only'` fails with `tor_unavailable`. */
+  /** Opens a channel to `peer` (connecting first; `hint` speeds that up). Browsers reach onion
+   * addresses only through relays' onion pipes, which `tor: 'never'` keeps the channel off.
+   * They can't connect over Tor themselves, so `tor: 'only'` fails with `tor_unavailable`. */
   async open(peer: string, protocol: string, { hint, tor }: { hint?: string; tor?: TorPolicy } = {}): Promise<RtcChannel> {
     if (tor === 'only') throw noTor("tor: 'only'");
     try {
-      return new RtcChannel(await this.wasm.open(peer, protocol, hint), this.nextId++);
+      return new RtcChannel(await this.wasm.open(peer, protocol, hint, tor === 'never'), this.nextId++);
     } catch (e) {
       throw rtcError(e, 'open_failed');
     }

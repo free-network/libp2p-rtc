@@ -139,6 +139,9 @@ holes or relay, and is reached through relay circuits like any node behind NAT. 
 timers and clocks go through `src/rt.rs` (tokio natively, the page's event loop on wasm), and the
 native-only behaviours (DCUtR, AutoNAT, UPnP, mDNS) become no-ops (`src/platform.rs`).
 
+Browsers have no Tor, so they reach onion addresses (onion-only peers, peers whose IP is
+blocked) through relays that pipe them: see *Onion relay* under *Tor*.
+
 Browsers need peers with CA-signed certificates. Publicly reachable nodes get one from a
 nodetrust issuer for a name derived from their IP (`src/trust.rs`) and serve `/tls/ws` with it,
 so browsers dial them directly rather than all crowding onto one relay.
@@ -205,6 +208,9 @@ not payment:
   relayed for it. We relay for a peer while its balance plus the free allowance (16 MiB) is
   positive. Bilateral only: a global score built from published receipts is open to Sybil peers
   vouching for each other.
+- **Onion pipes** (see *Tor*) cost what a circuit does, and the return path too: the relay
+  counts the bytes it pipes back to the peer, and the peer keeps the same count, since the
+  onion side can't pay. Both go into the ledger like receipts.
 - **Proof-of-work.** A peer out of credit buys more by solving a SHA-256 challenge from the relay
   (1 byte per hash by default: CPU is cheap next to bandwidth). The hash covers the relay's and
   the payer's peer ids, so work can't be passed on. A payer solves at most 2^31 hashes (about
@@ -263,7 +269,7 @@ needs no tor binary. The published `libp2p-community-tor` (0.4.1) is dial-only a
 an older libp2p, so it doesn't fit.
 
 Tor is part of every native build and can't be turned off: anonymity shouldn't cost extra.
-Browsers (wasm) have no Tor.
+Browsers (wasm) have no Tor; relays dial onion addresses for them (*Onion relay* below).
 
 - **Dial:** `/onion3/<addr>:<port>` → `TorClient::connect`, giving a byte stream that gets the
   same Noise + yamux upgrade as TCP.
@@ -294,13 +300,33 @@ Browsers (wasm) have no Tor.
   DCUtR and AutoNAT are off. `identify` then only ever sees onion addresses. Settings that would
   leak the IP (clearnet listen or external addresses, relaying, DNS) make `Node::start` fail
   instead of being ignored. The app must also publish only the onion address to the directory.
+- **Onion relay (`src/onionrelay.rs`):** a browser asks a relay to dial an onion address
+  (`/libp2p-rtc/onion-relay/1`, a stream on its connection to the relay). The relay connects
+  over Tor, on circuits of their own (`Tor::isolated`), and pipes the bytes. Noise runs from the
+  browser to the peer across the pipe, so the relay sees ciphertext and can't stand in for the
+  peer. It does learn which onion address the browser dials, and the browser's IP: the peer
+  stays anonymous, the browser doesn't. Addresses look like circuits:
+  `/…/p2p/<relay>/p2p-circuit/onion3/<addr>:<port>/p2p/<peer>`. A browser's `Node::dial` turns
+  each bare `/onion3` address into this form through up to 2 relays that announce
+  `RelayLimits::onion` (ranked like reservations, nearly full ones skipped). Relays only dial
+  onion addresses, never clearnet, and only pass on a stream that starts with
+  multistream-select's header, so a pipe carries libp2p and not any traffic to any onion
+  service. Admission is the circuits': relaying, credit, and limits (16 pipes, 2 per peer, 8 Tor
+  dials at once, 60 s per dial), with the circuit limits on bytes and duration per pipe. Pipes
+  count toward the announced load. Every relay serves them by default (rtc-node:
+  `onion-relay`). Billing is a circuit's, both ways: the client's receipts cover what it sends,
+  and the bytes the relay pipes back (the peer behind Tor can't pay) the relay charges and the
+  client counts the same, so its debt is paid off like any other.
 - **State:** Arti keeps keys and guard state in `OnionConfig::state_dir`; the onion address is
   derived from the stored key, so keep the directory to keep the address. SQLite is bundled
   (`static-sqlite`) so Windows and macOS need no system library.
-- **Tests:** `tests/tor.rs` checks onion-only refuses leaking settings offline; a live test
+- **Tests:** `tests/onion_relay.rs` runs pipes on loopback, the relay "dialling the onion
+  address" over TCP instead (`OnionConfig::pipe_to`): channels, billing both ways, refusals.
+  `tests/tor.rs` checks onion-only refuses leaking settings offline; a live test
   (`--ignored`, needs the Tor network) connects two onion-only nodes and exchanges messages.
   The other tests run Tor offline. The NixOS VM test runs a private Tor network (chutney) and
-  covers the Tor fallback and onion-only mode.
+  covers the Tor fallback, onion-only mode and a peer without Tor reaching an onion-only one
+  through the relay's pipe.
 - **Risk:** Arti's onion-service hosting is younger than C tor's.
 
 ## Phases
@@ -314,7 +340,8 @@ Browsers (wasm) have no Tor.
 4. **Metering (built)**: receipts, ledger, proof-of-work, relay selection by credit and RTT.
 5. **Datagrams** upstream.
 6. **Tor (built, always on)** on `arti-client`, with onion-only mode; every node, relays
-   included, publishes an onion address. Open: signalling over Tor.
+   included, publishes an onion address, and relays pipe onion connections for browsers.
+   Open: signalling over Tor.
 7. **Lag watching (built).** Nodes probe random peers (`src/probe.rs`) and report the results
    anonymously, over Tor, to the lag collector (`collector/`), which shows network-wide figures:
    RTT and connect time by path, hole punching, relay health. Design and privacy:

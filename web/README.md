@@ -63,6 +63,11 @@ goes:
 - `start({ regular: { tor: false } })` and `open(peer, protocol, { tor: 'never' | 'auto' })` work;
 - `regular: { tor: true }`, `onionOnly: true` and `tor: 'only'` fail with `tor_unavailable`.
 
+Onion addresses are still reachable: `connect` sends them through relays that dial them over Tor
+for the browser and pipe the bytes (PROTOCOL.md, *Onion relay*). Noise runs end to end, and the
+relay charges it like a relayed connection. The relay sees the browser's IP and the onion address
+it dials. A channel opened with `tor: 'never'` doesn't use these pipes.
+
 ## Build
 
 `nix build .#web` (`result/` is the package), or by hand:

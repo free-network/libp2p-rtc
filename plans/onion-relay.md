@@ -1,5 +1,16 @@
 # Onion relay: browsers reach onion addresses through a relay
 
+**Status (2026-12-15): built.** `src/onionrelay.rs`; spec in PROTOCOL.md, *Onion relay*. Where
+the build differs from the plan below:
+- The request and answer are fixed binary (37 bytes, then 1 byte), not CBOR.
+- Billing of the return path uses ledger fields of its own (`piped_for_them` on the relay,
+  `piped_for_us` on the client), not the receipt epochs.
+- Tests run a real pipe without Tor. `OnionConfig::pipe_to` makes the relay connect over TCP,
+  so no `Config` switch was needed. Native nodes include the client transport anyway; they
+  just never rewrite addresses. The VM test's relay switches its Tor to the private network
+  and pipes to onion-only carol (`rtc-demo send --via-relay`).
+- The web SDK passes `tor: 'never'` through, so such a channel stays off pipes.
+
 Browsers have no Tor (DESIGN.md, *Tor*), so today a browser can't reach a peer that only has an
 `/onion3` address: rtc-node's onion-only session identities, and nodes whose IP is blocked. Every
 native relay already runs Arti. The relay can make the Tor connection for the browser and splice it

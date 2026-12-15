@@ -137,6 +137,7 @@ pkgs.testers.runNixOSTest {
           common
           ./relay-module.nix
         ];
+        environment.systemPackages = [ pkgs.jq ];
         virtualisation.vlans = [ 1 ];
         services.libp2p-rtc-relay = {
           enable = true;
@@ -273,5 +274,20 @@ pkgs.testers.runNixOSTest {
         )
         assert "/onion3/" in published and "/ip4/" not in published, published
         print(send_tor("carol-hidden", "${torFlags "alice-hidden" true}"))
+
+    with subtest("onion relay: a peer without Tor reaches onion-only carol through the relay's pipe"):
+        # Point the relay's Tor at the private network (rtc-node reads config.json at start).
+        relay.succeed(f"cat > ${artiConfig} <<'EOF'\n{arti_config}\nEOF")
+        relay.succeed(
+            "cd /var/lib/libp2p-rtc-relay && { cat config.json 2>/dev/null || echo '{}'; } "
+            "| jq '. + {\"tor-config\": \"${artiConfig}\"}' > config.json.new && mv config.json.new config.json"
+        )
+        relay.succeed("systemctl restart libp2p-rtc-relay")
+        relay.wait_until_succeeds("journalctl -u libp2p-rtc-relay | grep -q 'connected to the Tor network'", timeout=300)
+        # Alice's own Tor isn't on the private network: only the relay can reach carol.
+        print(alice.wait_until_succeeds(
+            "${demo} send --signal ${signal} --to carol-hidden --bytes 1048576 --expect piped --via-relay 2>&1",
+            timeout=600,
+        ))
   '';
 }

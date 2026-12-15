@@ -287,6 +287,7 @@ mod relay {
         }
         let (mut tr, mut tw) = target.split();
         tw.write_all(&head).await?;
+        tw.flush().await?;
         let left = AtomicU64::new(state.relay.max_bytes.saturating_sub(head.len() as u64));
         let ledger = &state.ledger;
         let up = pump(&mut r, &mut tw, &left, |_| {});
@@ -303,7 +304,8 @@ mod relay {
         w.close().await
     }
 
-    /// Copies `from` to `to` until `from` ends (then closes `to`), out of the byte budget `left`.
+    /// Copies `from` to `to` (flushing each read's worth) until `from` ends, then closes `to`, out
+    /// of the byte budget `left`.
     async fn pump(
         from: &mut (impl AsyncRead + Unpin),
         to: &mut (impl AsyncWrite + Unpin),
@@ -320,6 +322,8 @@ mod relay {
                 return Err(std::io::Error::other("pipe reached its byte limit"));
             }
             to.write_all(&buf[..n]).await?;
+            // Arti buffers writes into cells until flushed: without this a handshake never leaves.
+            to.flush().await?;
             copied(n);
         }
     }

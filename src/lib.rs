@@ -154,7 +154,7 @@ impl Default for RelayLimits {
             max_reservations: 128,
             terms: Terms::default(),
             replicate: Some(ReplicateLimits::default()),
-            onion: None,
+            onion: Some(OnionRelayLimits::default()),
         }
     }
 }

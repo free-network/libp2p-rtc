@@ -157,7 +157,7 @@ First consumer: **Spore** (its radio and data channels).
 | `src/relaytest.rs` | relay tests: helpers dial us through our relays |
 | `src/metering.rs` | receipts, the credit ledger, proof-of-work |
 | `src/replicate.rs` | replicator streams: relay hub, publisher, subscriber, tickets |
-| `src/tor.rs` | the Tor transport on Arti; onion services |
+| `src/tor.rs`, `src/onionrelay.rs` | the Tor transport on Arti, onion services; relays piping onion connections for browsers |
 | `src/trust.rs` | nodetrust certificates for `/tls/ws` |
 | `src/probe.rs` | lag probes |
 | `src/rt.rs`, `src/platform.rs` | tokio natively, the page's event loop in wasm; native-only no-ops |
@@ -218,6 +218,7 @@ Everything a node speaks besides libp2p's own:
 | `/libp2p-rtc/replicate/2` (`/1`) | stream | replicator streams (`/2`: headers) |
 | `/libp2p-rtc/probe/1` | raw stream | lag probes |
 | `/libp2p-rtc/relay-test/1` | raw stream | a helper dials us through our relay and sends a nonce: tests the reservation |
+| `/libp2p-rtc/onion-relay/1` | raw stream | a relay dials an onion address over Tor for a browser and pipes it |
 | app protocols, e.g. `/spore/radio/1` | stream | channels (`messages`, `live` or `raw` framing) |
 
 Full wire formats: PROTOCOL.md.
@@ -355,6 +356,7 @@ Every node relays **while a public IPv4/IPv6 address is confirmed** (AutoNAT, UP
 | free allowance per peer | 16 MiB |
 | proof-of-work price | 1 byte per hash, ≤ 1 GiB per challenge |
 | replicator streams | on (`replicate`), see later |
+| onion pipes for browsers | on (`onion`): 16, 2 per peer, 8 Tor dials at once |
 
 libp2p's own defaults (128 KiB, 2 min) only cover hole-punch coordination.
 
@@ -504,7 +506,7 @@ Reconnecting tries known addresses, then discovery. Only the opener opens the ne
 
 ## Tor as a transport
 
-Our own libp2p transport on **Arti** (no tor binary). Part of every native build; browsers have none.
+Our own libp2p transport on **Arti** (no tor binary). Part of every native build; browsers have none, so relays dial for them (next slide).
 
 - **Dial** `/onion3/…` → Arti stream → same Noise + yamux upgrade as TCP. **Listen:** every node hosts an onion service and publishes its address.
 - **Last resort:** onion addresses are dialled after every clearnet address failed. Works with both peers behind symmetric NAT and no relay.
@@ -513,6 +515,25 @@ Our own libp2p transport on **Arti** (no tor binary). Part of every native build
 - **Onion-only mode:** only the Tor transport exists. Settings that would leak the IP make `Node::start` fail instead of being ignored.
 
 Limits: six hops, high latency; fine for files, poor for live audio. No hole punching over Tor.
+
+---
+
+## Onion relay: browsers reach onion addresses
+
+```mermaid
+flowchart LR
+  b["browser"] -- "wss · stream<br/>/libp2p-rtc/onion-relay/1" --> r["relay"]
+  r -- "Tor (Arti),<br/>its own circuits" --> p["/onion3/… peer<br/>(e.g. onion-only)"]
+  b -. "Noise + yamux, end to end" .-> p
+```
+
+<style scoped>img[alt="diagram"] { --dh: 150px; } li { font-size: 22px; }</style>
+
+- **Address** `/…/p2p/<relay>/p2p-circuit/onion3/<addr>:<port>/p2p/<peer>`; a browser's `dial` rewrites bare `/onion3` addresses through ≤ 2 relays announcing `onion`.
+- **Request:** 35-byte onion address + port; **answer:** one byte (ok, off, no credit, full, unreachable, timeout), then the raw pipe.
+- **Onion only, libp2p only:** never clearnet; the first bytes must be multistream-select's header.
+- **Billed like a circuit, both ways:** receipts for what the browser sends; what the relay pipes back it counts, and the browser counts the same.
+- The relay learns the browser's IP and the onion address, never the peer's IP.
 
 ---
 
@@ -615,7 +636,7 @@ flowchart LR
 
 The library builds for `wasm32-unknown-unknown`: `@libp2p-rtc/web`.
 
-- A browser has only websockets: it dials `/tls/ws`, can't listen, punch or relay, and is **reached through relay circuits** like a node behind NAT.
+- A browser has only websockets: it dials `/tls/ws`, can't listen, punch or relay, and is **reached through relay circuits** like a node behind NAT. Onion addresses it reaches through relays' **onion pipes**.
 - `src/rt.rs`: spawning and timers on the page's event loop; `src/platform.rs`: DCUtR, AutoNAT, UPnP, mDNS become no-ops.
 - Proof-of-work runs in a Web Worker so the page stays responsive.
 
@@ -676,7 +697,8 @@ flowchart LR
 | `tests/replicate.rs` | fan-out, slow subscribers, tickets, takeover, failover, who subscribes |
 | `tests/rtc_node.rs` | rtc-node processes over the client protocol |
 | `tests/tor.rs` | onion-only refuses leaking settings; live Tor (`--ignored`) |
-| `nix/vm-test.nix` (`nix flake check`) | real cone and symmetric NATs, relay quota, a private Tor network (chutney) |
+| `tests/onion_relay.rs` | onion pipes on loopback (TCP for Tor): channels, billing both ways, refusals |
+| `nix/vm-test.nix` (`nix flake check`) | real cone and symmetric NATs, relay quota, a private Tor network (chutney), an onion pipe |
 | `web/e2e`, `examples/call/e2e` | Playwright: browsers through a relay; the call app |
 
 Run with `cargo test --workspace`. Don't run `cargo fmt` on the repo.

@@ -217,6 +217,11 @@ pub struct Settings {
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replicate_rate: Option<u64>,
+    /// Pipe connections to onion addresses over Tor for peers without Tor (browsers), metered
+    /// like circuits [default: true].
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub onion_relay: Option<bool>,
 
     /// Ignored: Tor is always on. Kept so existing configs and command lines still work.
     #[arg(long, num_args = 0..=1, default_missing_value = "true", hide = true)]
@@ -326,7 +331,7 @@ impl Settings {
                 ..t
             },
             replicate: self.replicate.unwrap_or(true).then(|| libp2p_rtc::ReplicateLimits { rate: self.replicate_rate, ..Default::default() }),
-            onion: d.onion,
+            onion: self.onion_relay.unwrap_or(true).then(libp2p_rtc::OnionRelayLimits::default),
         }
     }
 

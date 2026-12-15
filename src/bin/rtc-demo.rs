@@ -3,7 +3,9 @@
 //!   rtc-demo signal --listen 0.0.0.0:7000
 //!   rtc-demo serve  --signal HOST:7000 --name bob [--relay]   (relay address published as "relay";
 //!                                                             run one with rtc-node --is-relay)
-//!   rtc-demo send   --signal HOST:7000 --to bob --bytes N [--expect direct|relayed|tor|fail]
+//!   rtc-demo send   --signal HOST:7000 --to bob --bytes N [--expect direct|relayed|tor|piped|fail]
+//!                   [--via-relay]   (onion addresses only, through the relay published as "relay",
+//!                                    which pipes them over Tor as it does for browsers)
 //!
 //! `serve` and `send` also take `--onion-dir DIR` (where Tor keeps its state; the onion service
 //! and onion dials are always on), `--onion-only` (privacy mode: Tor only) and `--tor-config FILE`
@@ -207,8 +209,13 @@ async fn send(flags: &HashMap<String, String>) -> Result<(), Fail> {
     let expect = flags.get("expect").map(String::as_str);
     let (node, mut events) = Node::start(node_config(flags, "sender")?).await?;
 
-    let addrs = signal_get(signal, to).await?;
+    let mut addrs = signal_get(signal, to).await?;
     let peer = peer_of(addrs.last().ok_or("no addresses published")?)?;
+    if flags.contains_key("via-relay") {
+        let relay = signal_get(signal, "relay").await?.remove(0);
+        let circuit = relay.with(Protocol::P2pCircuit);
+        addrs = addrs.iter().filter(|a| matches!(a.iter().next(), Some(Protocol::Onion3(_)))).map(|a| circuit.clone().into_iter().chain(a.iter()).collect()).collect();
+    }
     println!("send: dialling {peer} at {addrs:?}");
     timeout(Duration::from_secs(60), node.dial(peer, addrs)).await??;
 
@@ -217,6 +224,7 @@ async fn send(flags: &HashMap<String, String>) -> Result<(), Fail> {
     // silence for 20 s (DCUtR gives up after three attempts, ~12 s) means we stay relayed.
     let mut direct = None;
     let mut over_tor = false;
+    let mut piped = false;
     let deadline = Instant::now() + Duration::from_secs(20);
     while direct.is_none() {
         let event = match timeout(deadline.saturating_duration_since(Instant::now()), events.recv()).await {
@@ -234,6 +242,11 @@ async fn send(flags: &HashMap<String, String>) -> Result<(), Fail> {
                 over_tor = addr.iter().any(|p| matches!(p, Protocol::Onion3(_)));
                 direct = Some(true);
             }
+            // Through a relay's onion pipe: no hole punching over Tor.
+            Event::Connected { peer: p, relayed: true, addr } if p == peer && addr.iter().any(|p| matches!(p, Protocol::Onion3(_))) => {
+                piped = true;
+                direct = Some(false);
+            }
             Event::HolePunched { peer: p } if p == peer => direct = Some(true),
             Event::HolePunchFailed { peer: p, .. } if p == peer => direct = Some(false),
             _ => {}
@@ -241,6 +254,7 @@ async fn send(flags: &HashMap<String, String>) -> Result<(), Fail> {
     }
     let path = match direct {
         _ if over_tor => "tor",
+        _ if piped => "piped",
         Some(true) => "direct",
         _ => "relayed",
     };
