@@ -326,6 +326,7 @@ impl Settings {
                 ..t
             },
             replicate: self.replicate.unwrap_or(true).then(|| libp2p_rtc::ReplicateLimits { rate: self.replicate_rate, ..Default::default() }),
+            onion: d.onion,
         }
     }
 

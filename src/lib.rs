@@ -44,6 +44,8 @@ pub use channel::{
     RESUME_TIMEOUT, WINDOW, WINDOW_BYTES,
 };
 pub mod metering;
+pub mod onionrelay;
+pub use onionrelay::OnionRelayLimits;
 pub mod probe;
 pub mod replicate;
 pub use replicate::{Frame, PublishOptions, Publication, ReplicateLimits, Subscription, Ticket};
@@ -135,6 +137,10 @@ pub struct RelayLimits {
     /// replication announce none.
     #[serde(default)]
     pub replicate: Option<ReplicateLimits>,
+    /// Pipes to onion addresses for peers without Tor (see [`onionrelay`]); `None` doesn't serve
+    /// them. Relays from before onion relaying announce none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onion: Option<OnionRelayLimits>,
 }
 
 impl Default for RelayLimits {
@@ -148,6 +154,7 @@ impl Default for RelayLimits {
             max_reservations: 128,
             terms: Terms::default(),
             replicate: Some(ReplicateLimits::default()),
+            onion: None,
         }
     }
 }

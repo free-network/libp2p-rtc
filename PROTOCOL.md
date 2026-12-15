@@ -467,7 +467,8 @@ The node makes the reachability decisions itself:
   type `/libp2p-rtc/relay-announcement/1`), JSON `{seq, addrs, limits, load, family}`: `seq` its
   unix seconds (dropped after 5 minutes), `addrs` its dialable addresses, `limits` its
   `RelayLimits`. It publishes every 60 s, when a peer subscribes and when its `load` changes, at
-  most every 10 s.
+  most every 10 s. `limits.onion`, if present, says the relay pipes connections to onion
+  addresses (see *Onion relay*); relays that don't, and older ones, leave it out.
   - `load` is `none`, `moderate` (past 80% of any of its limits: reservations, circuits,
     replicator streams or their queue memory) or `severe` (past 90%); it drops back only below
     70% and 80%. Older nodes send none, read as `none`.

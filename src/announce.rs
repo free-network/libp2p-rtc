@@ -198,7 +198,7 @@ mod tests {
             format!("/ip4/203.0.113.7/tcp/4001/p2p/{other}").parse().unwrap(), // not ours: dropped
             format!("/ip4/203.0.113.8/tcp/4001/p2p/{other}/p2p-circuit").parse().unwrap(), // circuit: dropped
         ];
-        let limits = RelayLimits { max_circuits: 1024, ..RelayLimits::default() };
+        let limits = RelayLimits { max_circuits: 1024, onion: Some(crate::OnionRelayLimits::default()), ..RelayLimits::default() };
         let bytes = encode(&key, addrs, &limits, Load::Moderate, None).unwrap();
         let (relay, got) = decode(&bytes).unwrap();
         assert_eq!(relay, id);
