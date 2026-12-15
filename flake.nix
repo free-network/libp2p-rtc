@@ -255,6 +255,29 @@
             exec cargo-zigbuild zig cc -- -g -fno-sanitize=all -target aarch64-macos-none "''${args[@]}"
           '';
         };
+
+        # Android builds of rtc-node (bionic, for the app in android/):
+        # `nix develop .#android -c cargo ndk -t arm64-v8a -P 29 build --release --bin rtc-node`.
+        android =
+          let
+            sdk = (import nixpkgs {
+              inherit (pkgs.stdenv.hostPlatform) system;
+              config = { allowUnfree = true; android_sdk.accept_license = true; };
+            }).androidenv.composeAndroidPackages { includeNDK = true; };
+          in
+          pkgs.mkShell {
+            packages = [
+              ((rust-overlay.lib.mkRustBin { } pkgs).stable.latest.minimal.override {
+                targets = [ "aarch64-linux-android" "x86_64-linux-android" ];
+              })
+              pkgs.cargo-ndk
+              pkgs.cmake
+              pkgs.perl
+            ];
+            ANDROID_NDK_HOME = "${sdk.ndk-bundle}/libexec/android-sdk/ndk-bundle";
+            # As for `cross`: Arti's liblzma from source.
+            LZMA_API_STATIC = "1";
+          };
       });
     };
 }

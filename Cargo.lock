@@ -3595,6 +3595,7 @@ dependencies = [
  "hickory-resolver",
  "hmac 0.13.0",
  "js-sys",
+ "libc",
  "libp2p",
  "libp2p-stream",
  "nodetrust",

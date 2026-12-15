@@ -60,6 +60,8 @@ tor-proto = { version = "0.49" }
 tor-rtcompat = { version = "0.49" }
 # Where Tor keeps its state by default.
 dirs = { version = "7.0.0" }
+# Redirects the embedded node's log to a file (`jni` feature).
+libc = { version = "0.2", optional = true }
 
 # Browsers: secure websockets out, relay circuits in.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -82,10 +84,20 @@ node = ["nodetrust", "dep:axum", "dep:clap", "dep:hmac", "dep:reqwest", "dep:sel
 # A CA-signed certificate from a nodetrust issuer for publicly reachable nodes, served on
 # /tls/ws so browsers can dial them. See `Config::nodetrust`.
 nodetrust = ["dep:nodetrust", "dep:anyhow"]
+# rtc-node as a library for the Android app (the `rtc-node-jni` example, src/bin/rtc-node/jni.rs).
+jni = ["node", "dep:libc"]
 
 [[bin]]
 name = "rtc-node"
 required-features = ["node"]
+
+# The same program as a shared library, loaded by the Android app: an app targeting a current
+# Android may not exec files it downloaded, but may load libraries.
+[[example]]
+name = "rtc-node-jni"
+path = "src/bin/rtc-node/jni.rs"
+crate-type = ["cdylib"]
+required-features = ["jni"]
 
 [profile.release]
 # Line tables in the binary: crash reports (the Sentry SDK symbolicates in-process) then name
