@@ -16,8 +16,8 @@ pkg=$(realpath "${1:-$root/result}")
 out=$(realpath -m "${2:-$root/_site}")
 
 rm -rf "$out" && mkdir -p "$out/web" "$out/examples/call"
-cp "$here/style.css" "$out/"
-render() { pandoc --standalone --css style.css --include-before-body "$here/nav.html" "$@"; }
+cp "$here/style.css" "$here/logo.svg" "$out/"
+render() { pandoc --standalone --css style.css --include-in-header "$here/head.html" --include-before-body "$here/nav.html" "$@"; }
 render "$here/index.md" -o "$out/index.html"
 render --toc --toc-depth 3 --shift-heading-level-by=-1 "$root/PROTOCOL.md" -o "$out/protocol.html"
 
@@ -41,4 +41,4 @@ cp -r "$root/web/ts" "$root/web/tsconfig.json" "$root/web/README.md" "$work/"
 cp -r "$pkg/pkg" "$work/pkg" && chmod -R u+w "$work"
 (cd "$here" && npm ci --silent)
 "$here/node_modules/.bin/typedoc" --tsconfig "$work/tsconfig.json" --entryPoints "$work/ts/index.ts" \
-  --readme "$work/README.md" --name "@libp2p-rtc/web" --out "$out/sdk"
+  --readme "$work/README.md" --name "@libp2p-rtc/web" --favicon "$here/logo.svg" --out "$out/sdk"
