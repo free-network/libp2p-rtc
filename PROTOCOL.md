@@ -685,7 +685,9 @@ Every option is a CLI flag and a key in the config file (`--config`, default
 lists them all:
 
 - **Access:** `ws-listen`, `token`, `admin-token`, `allow-origin`.
-- **Network:** `port`, `listen`, `external-ip`, `external-addr`, `dns`, `hole-punching`,
+- **Network:** `port`, `listen`, `external-ip`, `external-addr`, `dns`, `dns-server` (name
+  servers for `/dns` addresses instead of the system's, repeatable; for systems without
+  `/etc/resolv.conf`, such as Android), `hole-punching`,
   `idle-timeout-secs`, `upnp` (router port mappings), `mdns` (peers on the local network),
   `mesh-peers` (peers to stay connected to, default 6).
 - **Relay use:** `auto-relay`, `reservations`, `bootstrap`.

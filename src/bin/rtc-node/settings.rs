@@ -69,6 +69,11 @@ pub struct Settings {
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns: Option<bool>,
+    /// Name server to resolve /dns addresses with instead of the system's (repeatable); for
+    /// systems without /etc/resolv.conf, such as Android.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_server: Option<Vec<IpAddr>>,
     /// Upgrade relayed connections to direct ones (DCUtR) [default: true].
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -372,6 +377,7 @@ impl Settings {
         };
         config.external_addrs = self.external_addrs()?;
         config.dns = self.dns.unwrap_or(true);
+        config.dns_servers = self.dns_server.clone().unwrap_or_default();
         config.hole_punching = self.hole_punching.unwrap_or(true);
         if let Some(secs) = self.idle_timeout_secs {
             config.idle_timeout = Duration::from_secs(secs);

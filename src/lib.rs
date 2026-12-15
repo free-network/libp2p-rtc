@@ -188,6 +188,10 @@ pub struct Config {
     pub idle_timeout: Duration,
     /// Resolve `/dns*` multiaddrs with the system resolver. Off for IP-only setups without one.
     pub dns: bool,
+    /// Name servers to resolve `/dns*` multiaddrs with instead of the system's (Android has no
+    /// `/etc/resolv.conf`). Empty: the system's.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub dns_servers: Vec<std::net::IpAddr>,
     /// Try DCUtR to upgrade relayed connections to direct ones.
     pub hole_punching: bool,
     /// Credit balances from a previous run (see [`Node::ledger`]); persist it to keep them.
@@ -240,6 +244,8 @@ impl Config {
             tor_upgrade_every: (!cfg!(target_arch = "wasm32")).then_some(upgrade::EVERY),
             idle_timeout: Duration::from_secs(60),
             dns: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            dns_servers: Vec::new(),
             hole_punching: true,
             ledger: Ledger::default(),
             peers: PeerBook::default(),
@@ -1212,7 +1218,15 @@ async fn build_swarm(
             Ok::<_, BoxError>(or(secure(pipes, key)?, or(secure(gated, key)?, extra.transport(key)?)))
         })
         .map_err(|e| setup(&e))?;
-    Ok(if config.dns {
+    Ok(if config.dns && !config.dns_servers.is_empty() {
+        let servers = config.dns_servers.iter().map(|&ip| hickory_resolver::config::NameServerConfig::udp_and_tcp(ip));
+        let resolver = libp2p::dns::ResolverConfig::from_parts(None, Vec::new(), servers.collect());
+        finish!(builder
+            .with_dns_config(resolver, libp2p::dns::ResolverOpts::default())
+            .with_websocket(noise::Config::new, yamux::Config::default)
+            .await
+            .map_err(|e| setup(&e))?, relay_client)
+    } else if config.dns {
         // Reads the system resolver config; fails where there is none (e.g. the Nix build sandbox).
         // Websockets go outside DNS: TLS needs the name a `/dns4/…/tls/ws` address dials.
         finish!(builder

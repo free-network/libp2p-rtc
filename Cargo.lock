@@ -3592,6 +3592,7 @@ dependencies = [
  "futures",
  "futures-timer",
  "getrandom 0.4.4",
+ "hickory-resolver",
  "hmac 0.13.0",
  "js-sys",
  "libp2p",
