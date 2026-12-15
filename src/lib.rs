@@ -891,6 +891,8 @@ impl Node {
 
     /// `always`: dial even while connected (a connection of the wrong kind for a tor policy).
     async fn dial_once(&self, peer: PeerId, addrs: Vec<Multiaddr>, always: bool) -> Result<()> {
+        #[cfg(target_arch = "wasm32")]
+        let addrs = self.through_onion_relays(addrs);
         // Connect to each relay first and wait for identify: it tells us our public address, which
         // DCUtR offers the other side. Dialling the circuit cold races that and the punch fails.
         let relays: HashMap<PeerId, Multiaddr> = addrs.iter().filter_map(relay_of).collect();
@@ -913,6 +915,28 @@ impl Node {
         let mut addrs = addrs;
         addrs.sort_by_key(discovery::rank);
         self.dial_peer(peer, addrs, always).await
+    }
+
+    /// Browsers have no Tor: onion addresses go through up to 2 relays that pipe them (see
+    /// [`onionrelay`]), and are dropped when we know none.
+    #[cfg(target_arch = "wasm32")]
+    fn through_onion_relays(&self, addrs: Vec<Multiaddr>) -> Vec<Multiaddr> {
+        let bare_onion = |a: &Multiaddr| matches!(a.iter().next(), Some(Protocol::Onion3(_)));
+        if !addrs.iter().any(bare_onion) {
+            return addrs;
+        }
+        let relays = {
+            let book = lock(&self.relay_book);
+            let ledger = lock(&self.ledger);
+            let loopback = platform::page_on_loopback();
+            autorelay::onion_relays(&book, &ledger, self.peer_id, 2, |a| platform::browser_dialable(a, loopback))
+        };
+        if relays.is_empty() {
+            tracing::debug!("no relay pipes onion addresses: can't dial them");
+        }
+        let mut piped = onionrelay::through(&addrs, &relays);
+        piped.extend(addrs.into_iter().filter(|a| !bare_onion(a)));
+        piped
     }
 
     async fn dial_direct(&self, peer: PeerId, addrs: Vec<Multiaddr>) -> Result<()> {

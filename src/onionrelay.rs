@@ -68,6 +68,7 @@ const REQUEST_LEN: usize = 37;
 
 /// What a libp2p dialer sends first (multistream-select's header, length-prefixed): the relay
 /// passes on nothing else, so its pipes carry libp2p, not any traffic to any onion service.
+#[cfg(not(target_arch = "wasm32"))]
 const MULTISTREAM: &[u8; 20] = b"\x13/multistream/1.0.0\n";
 
 /// `<relay addr>/p2p/<relay>/p2p-circuit/onion3/<addr>:<port>[/p2p/<peer>]` → (relay, onion).
@@ -102,6 +103,7 @@ pub(crate) fn through(addrs: &[Multiaddr], relays: &[Multiaddr]) -> Vec<Multiadd
         .collect()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn onion_host(onion: &Onion3Addr<'_>) -> String {
     format!("{}.onion", data_encoding::BASE32_NOPAD.encode(onion.hash()).to_ascii_lowercase())
 }

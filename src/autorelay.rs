@@ -833,6 +833,21 @@ fn rank(book: &RelayBook, ledger: &crate::metering::Ledger, rtt: &HashMap<PeerId
     ranked
 }
 
+/// Up to `n` relays that pipe onion addresses (see `onionrelay`), best first and not nearly full:
+/// for each, its first address `dialable` keeps, ending in `/p2p/<relay>`.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] // browsers only
+pub(crate) fn onion_relays(book: &RelayBook, ledger: &crate::metering::Ledger, us: PeerId, n: usize, dialable: impl Fn(&Multiaddr) -> bool) -> Vec<Multiaddr> {
+    rank(book, ledger, &HashMap::new(), us)
+        .into_iter()
+        .filter(|(_, k)| k.limits.as_ref().is_some_and(|l| l.onion.is_some()) && k.load_now() != Load::Severe)
+        .filter_map(|(relay, k)| {
+            let addr = k.addrs.into_iter().find(|a| dialable(a))?;
+            Some(if matches!(addr.iter().last(), Some(Protocol::P2p(_))) { addr } else { addr.with(Protocol::P2p(relay)) })
+        })
+        .take(n)
+        .collect()
+}
+
 /// Whether a relay ranks behind the rest (failing, out of proof-of-work budget this hour, or
 /// demoted), and the credit we have left with it (`None` if it sells none).
 fn rank_key(relay: &PeerId, known: &KnownRelay, ledger: &crate::metering::Ledger) -> (bool, Option<i128>) {
@@ -1012,6 +1027,27 @@ mod tests {
         let rtt = HashMap::from([(fast, 5), (slow, 50)]);
         let order: Vec<PeerId> = rank(&book, &Ledger::default(), &rtt, us).into_iter().map(|(r, _)| r).collect();
         assert_eq!(order, vec![rich, fast, slow]);
+    }
+
+    #[test]
+    fn onion_relays_are_those_that_pipe() {
+        let (piping, full, plain, far) = (PeerId::random(), PeerId::random(), PeerId::random(), PeerId::random());
+        let ws: Multiaddr = "/dns4/relay.example/tcp/443/tls/ws".parse().unwrap();
+        let known = |onion: bool, load: Load, addr: &Multiaddr| KnownRelay {
+            addrs: vec![addr.clone()],
+            limits: Some(RelayLimits { onion: onion.then(crate::OnionRelayLimits::default), ..RelayLimits::default() }),
+            load,
+            load_at: now(),
+            ..KnownRelay::default()
+        };
+        let mut book = RelayBook::default();
+        book.relays.insert(piping, known(true, Load::None, &ws));
+        book.relays.insert(full, known(true, Load::Severe, &ws));
+        book.relays.insert(plain, known(false, Load::None, &ws));
+        book.relays.insert(far, known(true, Load::None, &"/ip4/1.2.3.4/tcp/1".parse().unwrap()));
+        let ws_only = |a: &Multiaddr| a.iter().any(|p| matches!(p, Protocol::Tls));
+        let got = onion_relays(&book, &Ledger::default(), PeerId::random(), 2, ws_only);
+        assert_eq!(got, vec![ws.with(Protocol::P2p(piping))]);
     }
 
     #[test]
