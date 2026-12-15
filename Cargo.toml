@@ -63,6 +63,12 @@ dirs = { version = "7.0.0" }
 # Redirects the embedded node's log to a file (`jni` feature).
 libc = { version = "0.2", optional = true }
 
+# The Android app's library (`jni` feature): hickory reads Android's resolvers through the app's
+# Context, which ndk-context hands it.
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = { version = "0.4", optional = true }
+ndk-context = { version = "0.1", optional = true }
+
 # Browsers: secure websockets out, relay circuits in.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 futures-timer = { version = "3", features = ["wasm-bindgen"] }
@@ -85,7 +91,7 @@ node = ["nodetrust", "dep:axum", "dep:clap", "dep:hmac", "dep:reqwest", "dep:sel
 # /tls/ws so browsers can dial them. See `Config::nodetrust`.
 nodetrust = ["dep:nodetrust", "dep:anyhow"]
 # rtc-node as a library for the Android app (the `rtc-node-jni` example, src/bin/rtc-node/jni.rs).
-jni = ["node", "dep:libc"]
+jni = ["node", "dep:libc", "dep:jni-sys", "dep:ndk-context"]
 
 [[bin]]
 name = "rtc-node"

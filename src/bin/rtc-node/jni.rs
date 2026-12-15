@@ -5,7 +5,8 @@
 //! - `RTC_NODE_ARGS`: the flags, as a JSON array of strings;
 //! - `RTC_NODE_LOG`: a file the log (stdout and stderr) is appended to; Android discards both.
 //!
-//! `run` blocks until `stop` or an error. One run per process: the app starts a fresh process for
+//! `run(context)` takes the app's Context: hickory (libp2p's resolver) asks Android for the
+//! network's DNS servers through it. It blocks until `stop` or an error. One run per process: the app starts a fresh process for
 //! the next, the only way to load a newer library. The app updates the library itself, so
 //! rtc-node's own auto-update is off.
 
@@ -15,11 +16,18 @@ use std::ffi::c_void;
 use std::os::fd::AsRawFd;
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_net_mkg20001_libp2p_1rtc_NodeLib_run(_env: *mut c_void, _class: *mut c_void) -> i32 {
+pub extern "system" fn Java_net_mkg20001_libp2p_1rtc_NodeLib_run(env: *mut c_void, _class: *mut c_void, context: *mut c_void) -> i32 {
     if let Err(e) = redirect_log() {
         // Nowhere to report it but the exit code's caller.
         return e.raw_os_error().unwrap_or(-1).max(2);
     }
+    #[cfg(target_os = "android")]
+    if let Err(e) = init_android_context(env, context) {
+        eprintln!("rtc-node: {e}");
+        return 3;
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (env, context);
     let cli = match parse() {
         Ok(cli) => cli,
         Err(e) => {
@@ -45,6 +53,28 @@ pub extern "system" fn Java_net_mkg20001_libp2p_1rtc_NodeLib_run(_env: *mut c_vo
 pub extern "system" fn Java_net_mkg20001_libp2p_1rtc_NodeLib_stop(_env: *mut c_void, _class: *mut c_void) {
     // A permit if `run` isn't waiting yet: a stop right after the start still counts.
     STOP.notify_one();
+}
+
+/// Hands ndk-context the JVM and a global reference to the app's Context. Once per process
+/// (jni.rs runs once per process).
+#[cfg(target_os = "android")]
+fn init_android_context(env: *mut c_void, context: *mut c_void) -> Result<(), &'static str> {
+    let env = env.cast::<jni_sys::JNIEnv>();
+    let mut vm: *mut jni_sys::JavaVM = std::ptr::null_mut();
+    // SAFETY: `env` is the JNIEnv of this native call and `context` a live local reference; the
+    // global reference keeps the Context for the rest of the process, as ndk-context needs.
+    unsafe {
+        let functions = &**env;
+        if (functions.v1_1.GetJavaVM)(env, &mut vm) != 0 {
+            return Err("GetJavaVM failed");
+        }
+        let context = (functions.v1_1.NewGlobalRef)(env, context.cast());
+        if context.is_null() {
+            return Err("NewGlobalRef(context) failed");
+        }
+        ndk_context::initialize_android_context(vm.cast(), context.cast());
+    }
+    Ok(())
 }
 
 fn parse() -> Result<Settings, crate::Fail> {
