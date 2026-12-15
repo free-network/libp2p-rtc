@@ -21,8 +21,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -37,6 +39,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -49,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.net.toUri
 import java.io.File
+import java.io.RandomAccessFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -58,9 +62,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
-        }
+        // The notification, and (Android 17+) peers on the local network.
+        val wanted = buildList {
+            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+            if (Build.VERSION.SDK_INT >= 37) add(Manifest.permission.ACCESS_LOCAL_NETWORK)
+        }.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), 0)
         // First launch: fetch the node and start it; from then on it's the user's switch.
         if (!Node.configured(this)) {
             askBatteryExemption()
@@ -116,14 +123,17 @@ private fun Screen(askBatteryExemption: () -> Unit) {
                         DropdownMenuItem(text = { Text(stringResource(R.string.restart)) }, onClick = { menu = false; NodeService.restart(context) })
                         DropdownMenuItem(text = { Text(stringResource(R.string.apps_with_access)) }, onClick = { menu = false; showAccess = true })
                         DropdownMenuItem(text = { Text(stringResource(R.string.battery)) }, onClick = { menu = false; askBatteryExemption() })
-                        DropdownMenuItem(text = { Text(stringResource(R.string.log)) }, onClick = { menu = false; showLog = true })
+                        DropdownMenuItem(text = { Text(stringResource(if (showLog) R.string.dashboard else R.string.log)) }, onClick = { menu = false; showLog = !showLog })
                     }
                 },
             )
         },
     ) { padding ->
         val modifier = Modifier.padding(padding).fillMaxSize()
-        if (status == "running") {
+        if (showLog) {
+            BackHandler { showLog = false }
+            LiveLog(modifier.padding(horizontal = 8.dp))
+        } else if (status == "running") {
             Dashboard(modifier) { webView = it }
         } else {
             webView = null
@@ -134,19 +144,11 @@ private fun Screen(askBatteryExemption: () -> Unit) {
                         context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${context.packageName}".toUri()))
                     }) { Text(stringResource(R.string.open_permissions)) }
                 }
-                LogTail(Modifier.fillMaxWidth())
+                LiveLog(Modifier.fillMaxWidth().weight(1f))
             }
         }
     }
     if (showAccess) AccessDialog { showAccess = false }
-    if (showLog) {
-        AlertDialog(
-            onDismissRequest = { showLog = false },
-            confirmButton = { TextButton(onClick = { showLog = false }) { Text(stringResource(R.string.close)) } },
-            title = { Text(stringResource(R.string.log)) },
-            text = { LogTail(Modifier.fillMaxWidth()) },
-        )
-    }
 }
 
 /** rtc-node's admin UI, logged in with the node's admin token. */
@@ -179,27 +181,63 @@ private fun Dashboard(modifier: Modifier, onWebView: (WebView) -> Unit) {
     )
 }
 
+/**
+ * The node's log as it's written: new lines every half second, followed while scrolled to the
+ * bottom. Starts with the file's last [LOG_TAIL_BYTES].
+ */
 @Composable
-private fun LogTail(modifier: Modifier) {
+private fun LiveLog(modifier: Modifier) {
     val context = LocalContext.current
-    var tail by remember { mutableStateOf("") }
+    val lines = remember { mutableStateListOf<String>() }
+    val list = rememberLazyListState()
     LaunchedEffect(Unit) {
+        val file = Node.logFile(context)
+        var offset = maxOf(0L, file.length() - LOG_TAIL_BYTES)
+        // Mid-file, the first line is cut: drop it.
+        var partial: String? = if (offset > 0) null else ""
         while (true) {
-            tail = withContext(Dispatchers.IO) { tail(Node.logFile(context), 200) }
-            delay(2000)
+            val (end, text) = withContext(Dispatchers.IO) { readFrom(file, offset) }
+            if (end < offset) {
+                // Rotated (NodeService) or emptied: the new file from its start.
+                lines.add("── log restarted ──")
+                partial = ""
+            }
+            offset = end
+            if (text.isNotEmpty()) {
+                val following = !list.canScrollForward
+                val parts = ((partial ?: "") + text).split('\n')
+                val complete = parts.dropLast(1).let { if (partial == null) it.drop(1) else it }
+                partial = parts.last()
+                lines.addAll(complete)
+                if (lines.size > LOG_LINES) lines.removeRange(0, lines.size - LOG_LINES)
+                if (following && lines.isNotEmpty()) list.scrollToItem(lines.lastIndex)
+            }
+            delay(500)
         }
     }
-    Text(
-        tail,
-        modifier = modifier.verticalScroll(rememberScrollState(Int.MAX_VALUE)),
-        fontFamily = FontFamily.Monospace,
-        style = MaterialTheme.typography.bodySmall,
-    )
+    SelectionContainer(modifier) {
+        LazyColumn(state = list) {
+            items(lines) { Text(it, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
+        }
+    }
 }
 
-// ponytail: reads the whole file (rotated at 4 MiB by NodeService), seek from the end if that's slow.
-private fun tail(file: File, lines: Int): String =
-    if (file.exists()) file.readLines().takeLast(lines).joinToString("\n") else ""
+private const val LOG_TAIL_BYTES = 64L * 1024
+private const val LOG_LINES = 2000
+
+/** The bytes after `offset` and the new end; from the start if the file got shorter. */
+private fun readFrom(file: File, offset: Long): Pair<Long, String> {
+    val length = file.length()
+    val from = if (length < offset) 0L else offset
+    if (length == from) return length to ""
+    RandomAccessFile(file, "r").use {
+        it.seek(from)
+        // ponytail: at most 1 MiB a tick; the rest comes on the next ones.
+        val bytes = ByteArray(minOf(length - from, 1L shl 20).toInt())
+        it.readFully(bytes)
+        return from + bytes.size to String(bytes)
+    }
+}
 
 @Composable
 private fun AccessDialog(onDismiss: () -> Unit) {
