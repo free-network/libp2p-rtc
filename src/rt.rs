@@ -51,6 +51,8 @@ impl std::fmt::Display for Elapsed {
     }
 }
 
+impl std::error::Error for Elapsed {}
+
 /// `future`'s output, or [`Elapsed`] if it takes longer than `duration`.
 pub(crate) async fn timeout<T>(duration: Duration, future: impl Future<Output = T>) -> Result<T, Elapsed> {
     use futures::future::{select, Either};

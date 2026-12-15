@@ -177,6 +177,13 @@ pub struct Account {
     /// Bytes we replicated for them, as a relay (see `replicate`): counted by us, no receipts.
     #[serde(default)]
     pub replicated: u64,
+    /// Bytes we piped back to them from an onion address, as a relay (see `onionrelay`): counted
+    /// by us, no receipts. What they send through the pipe they pay with receipts.
+    #[serde(default)]
+    pub piped_for_them: u64,
+    /// Bytes they piped back to us from an onion address: the same count, kept by us.
+    #[serde(default)]
+    pub piped_for_us: u64,
     /// Proof-of-work we solved for them this hour: (Unix hour, hashes).
     #[serde(default)]
     pub pow_hour: (u64, u64),
@@ -194,8 +201,8 @@ pub const POW_BUDGET: u64 = 1 << 31;
 impl Account {
     /// Positive: they've given us more than we've given them.
     pub fn balance(&self) -> i128 {
-        let given: u64 = self.relayed_for_us.values().sum::<u64>().saturating_add(self.pow_credit);
-        let taken: u64 = self.relayed_for_them.values().sum::<u64>().saturating_add(self.pow_paid).saturating_add(self.replicated);
+        let given: u64 = self.relayed_for_us.values().sum::<u64>().saturating_add(self.pow_credit).saturating_add(self.piped_for_us);
+        let taken: u64 = self.relayed_for_them.values().sum::<u64>().saturating_add(self.pow_paid).saturating_add(self.replicated).saturating_add(self.piped_for_them);
         i128::from(given) - i128::from(taken)
     }
 }
@@ -285,6 +292,18 @@ impl Ledger {
         self.accounts.entry(peer).or_default().replicated += bytes;
     }
 
+    /// Records bytes we piped back to `peer` from an onion address, as a relay.
+    pub fn record_piped_for(&mut self, peer: PeerId, bytes: u64) {
+        let account = self.accounts.entry(peer).or_default();
+        account.piped_for_them = account.piped_for_them.saturating_add(bytes);
+    }
+
+    /// Records bytes `relay` piped back to us from an onion address.
+    pub fn record_piped_by(&mut self, relay: PeerId, bytes: u64) {
+        let account = self.accounts.entry(relay).or_default();
+        account.piped_for_us = account.piped_for_us.saturating_add(bytes);
+    }
+
     /// Records credit we bought from `relay` with proof-of-work.
     pub fn record_paid(&mut self, relay: PeerId, bytes: u64) {
         self.accounts.entry(relay).or_default().pow_paid += bytes;
@@ -359,6 +378,18 @@ mod tests {
         assert_eq!(ledger.apply_receipt(relay, payer_id, &forged), Err(MeteringError::BadSignature));
         assert_eq!(ledger.apply_receipt(PeerId::random(), payer_id, &receipt(9)), Err(MeteringError::WrongRelay(relay)));
         assert_eq!(ledger.apply_receipt(relay, PeerId::random(), &receipt(9)), Err(MeteringError::WrongPayer(payer_id)));
+    }
+
+    #[test]
+    fn piped_bytes_count_on_both_sides() {
+        let (_, payer_id, relay) = ids();
+        let terms = Terms { free_allowance: 1000, ..Terms::default() };
+        let (mut at_relay, mut at_payer) = (Ledger::default(), Ledger::default());
+        at_relay.record_piped_for(payer_id, 1500);
+        at_payer.record_piped_by(relay, 1500);
+        assert_eq!(at_relay.balance(&payer_id), -1500);
+        assert!(!at_relay.may_relay_for(&payer_id, &terms), "the return path uses up the allowance");
+        assert_eq!(at_payer.debt(&relay), 1500, "the payer sees the same debt, and pays it");
     }
 
     #[test]

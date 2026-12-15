@@ -43,6 +43,10 @@ pub struct OnionConfig {
     /// only name the onion service: `nickname`, `port`). One Arti client per state dir: a node
     /// restarted in the same process, or a second node, must share it.
     pub tor: Option<Tor>,
+    /// Tests only: onion relaying (see [`crate::onionrelay`]) connects here over plain TCP
+    /// instead of to the onion address over Tor.
+    #[doc(hidden)]
+    pub pipe_to: Option<std::net::SocketAddr>,
 }
 
 impl OnionConfig {
@@ -57,6 +61,7 @@ impl OnionConfig {
             config_file: None,
             offline: false,
             tor: None,
+            pipe_to: None,
         }
     }
 }
@@ -89,6 +94,11 @@ impl TorTransport {
 
     pub fn offline(&self) -> bool {
         self.tor.offline
+    }
+
+    /// The Tor client it dials with.
+    pub(crate) fn client(&self) -> Tor {
+        self.tor.clone()
     }
 
     /// Starts serving the onion service in the background: `NewAddress` once it has its
