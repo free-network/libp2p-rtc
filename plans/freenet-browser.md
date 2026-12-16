@@ -6,52 +6,100 @@
 **Decided (2026-12-15):** the browser runs a **leaf peer**: its own contracts and delegates, so
 its keys stay local, through one or two gateway peers.
 
-Goal: the web SDK can start a Freenet peer inside the page. It uses libp2p-rtc to discover
-Freenet nodes and to connect to them. Its Freenet apps run against that in-page peer.
+**Decided (2026-12-16):**
+- **Transport:** the browser runs Freenet's own transport. rtc-nodes forward its UDP packets to
+  real Freenet peers (piece 1). This replaces both earlier ideas: a libp2p-rtc `Socket` with
+  synthetic addresses, and a bridge into one local Freenet node.
+- **Where the code lives:** the forwarder is part of rtc-node, behind a setting. Everything that
+  needs freenet-core lives in its own package (see *Where the code lives*).
 
-Checked against freenet-core `e17488719` (`~/freenet-core`):
+Goal: the web SDK can start a Freenet peer inside the page. It uses libp2p-rtc to reach
+Freenet's network. Its Freenet apps run against that in-page peer.
+
+Checked against freenet-core `a640682a5` (`~/freenet-core`):
 - **Transport:** `crates/core/src/transport.rs`: the `Socket` trait;
   `transport/in_memory_socket.rs`; `transport/crypto.rs`, whose keys are X25519.
+- **Location:** `ring/location.rs`: `Location::from_address` masks IPv4 to a /24 and IPv6 to a
+  /48.
+- **Gateways:** `config.rs`: `FREENET_GATEWAYS_INDEX` (`https://freenet.org/keys/gateways.toml`).
 - **Contract runtime:** `wasm_runtime/` and `wasm_runtime/engine`.
 - **Features:** `Cargo.toml`. The defaults are `redb` and `wasmtime-backend`, and tokio needs
   `rt-multi-thread`, `fs` and `process`.
 
 ## The pieces, and what each needs
 
-### 1. Freenet peers reachable over libp2p-rtc (native first)
+### 1. Freenet's transport through a forwarder on rtc-node
 
-freenet-core's transport sends UDP-like packets through a `Socket` trait (`bind`, `recv_from`,
-`send_to`), addressed by `SocketAddr`. Simulations already swap UDP for in-memory sockets.
+```
+browser (wasm leaf peer)                 rtc-node "forwarder"                 Freenet peers
+Freenet transport ══libp2p stream══▶ one public UDP port per browser ──udp──▶ gateways, neighbours
+                 /libp2p-rtc/freenet-udp/1
+```
 
-- **A libp2p-rtc `Socket`:** packets as length-prefixed frames on one stream per peer
-  (`/libp2p-rtc/freenet-transport/1`). Each libp2p peer maps to a synthetic `SocketAddr`, from
-  a hash of its peer id in an address range real peers never use (open: which range).
-  Freenet's own encryption and congestion control run on top. That means two layers of
-  encryption, and LEDBAT over a reliable stream, which blocks behind lost packets. Unreliable
-  QUIC datagrams would suit it better, but libp2p's QUIC transport doesn't expose them
-  (DESIGN.md, *Audio*).
-- **Upstream:** `Socket` and the connection manager would have to be pluggable from outside the
-  crate. A node would also need two sockets, UDP for the Freenet network and libp2p-rtc for
-  browsers, or one socket that multiplexes both by address range. This has to be agreed with the
-  freenet-core maintainers.
-- **Without upstream changes, a bridge:** rtc-node gives each browser peer a local UDP socket and
-  forwards its packets to the Freenet node's UDP port. That works, but Freenet then sees every
-  browser at `127.0.0.1`. It derives ring locations from IP addresses (`/24` masked), and it
-  tells other peers addresses they can't dial. So bridged browsers can only be leaves of the
-  bridge node: fine for a first version, wrong in the long run.
+The browser speaks Freenet's transport itself. An rtc-node that offers forwarding gives each
+attached browser its own UDP port, and moves packets between that port and a libp2p stream to
+the browser. Each frame on the stream is length-prefixed: the remote `SocketAddr` (destination
+going out, source coming in), then the packet.
 
-### 2. Discovery: Freenet peers in libp2p-rtc's records ("dial by Freenet key")
+- **The forwarder sees only ciphertext.** Freenet's intro packet is encrypted to the remote
+  peer's X25519 key, and everything after it to the session key. The forwarder can't read or
+  change the traffic, and doesn't care which Freenet version the packets speak.
+- **The browser gets a real address.** Its address is the forwarder's IP and the browser's port,
+  and whatever arrives there is forwarded to it. So other peers can connect to it, and the rest
+  of Freenet needs no change: to them it's an ordinary peer.
+- **One location per forwarder.** `Location::from_address` masks the address to a /24 (/48 for
+  IPv6) as Sybil protection, so every browser on one forwarder gets the same ring location.
+  Fine for leaves. Spreading browsers across forwarders helps. Moving to another forwarder
+  changes the browser's address and location.
+- **The forwarder is an open UDP relay unless restricted.** It can't tell whether a packet is
+  Freenet, since all of it is encrypted. That invites reflection and scanning. Restrictions:
+  - send only to gateways (from Freenet's gateway list), to addresses that already sent to this
+    port, and to Freenet peers the forwarder has seen;
+  - one port per browser, rate limits for packets and new destinations;
+  - meter the bytes as relay traffic (the relay credit).
+- **A reliable hop.** libp2p's browser transports are all reliable, ordered streams, so
+  Freenet's LEDBAT stalls behind lost packets on the browser-to-forwarder hop, and the traffic
+  is encrypted twice. Tolerable for a first version. Unreliable datagrams (WebTransport, or QUIC
+  datagrams, which libp2p doesn't expose) would fix it later.
+- **Upstream:** freenet-core's `Socket` (`bind`, `recv_from`, `send_to`) must be implementable
+  from outside the crate. Its `bind(addr)` takes only an address, so a forwarder socket needs
+  either a constructor that takes the stream or a process-wide handle. Its `Send` bounds hold
+  for wasm too. This is a smaller ask than before: no second socket in a node, no connection
+  manager change.
 
-- No special peer exchange. A node's signed peer record (`/libp2p-rtc/peers/1`, DHT, hints)
-  gets a `freenet` entry: its Freenet transport public key and a signature by that key over its
-  libp2p peer id. The record itself is signed by the peer id, so each key vouches for the other
-  and nobody can claim someone else's Freenet key.
-- **Dial by Freenet key:** a DHT record under a key derived from the Freenet public key gives
-  the libp2p peer id and addresses. From there it's an ordinary libp2p-rtc dial: direct, hole
-  punched, relayed, or through an onion pipe.
-- **Gateways:** Freenet nodes that accept browser peers say so in the entry, the way relays
-  announce what they offer. Open: what a browser peer may ask of them, and what it costs.
-  Probably the relay credit (metering) applies, since they carry the browser's traffic.
+### 2. Discovery: forwarders, not Freenet peers
+
+- **Freenet finds its own peers.** Once the browser reaches a gateway through a forwarder,
+  Freenet's join protocol finds its neighbours. libp2p-rtc doesn't need to collect Freenet
+  peers or offer "dial by Freenet key": the browser never dials a Freenet peer over libp2p.
+- **Forwarders announce themselves.** A forwarding node's signed peer record
+  (`/libp2p-rtc/peers/1`, DHT, hints) gets a `freenet-forward` entry: its limits and what it
+  charges, the way relays announce their offer. The browser picks one or two, preferring
+  different /24s.
+- **A peer cache, for two things only:** bootstrapping (gateways known before Freenet's list is
+  fetched) and the forwarder's destination policy.
+
+### Where the code lives
+
+- **rtc-node: the forwarder.** A `freenet` module, off by default (`freenet-forward`). It
+  needs the swarm: relay metering, the peer-record entry, Tor policy, limits, the admin API
+  and UI. A separate process would need its own identity, swarm, NAT mappings and relay
+  reservations: a second network stack, which DESIGN.md already argues against. On Android it
+  would also mean a second library and foreground service. The proxy in
+  `plans/freenet-proxy.md` is part of rtc-node the same way.
+- **rtc-node never depends on freenet-core.** The forwarder only moves encrypted packets, so
+  rtc-node's build, size and releases stay free of Freenet's protocol churn.
+- **Web SDK:** only a generic way to open a stream to a forwarder it discovered. No Freenet code.
+- **`@libp2p-rtc/freenet`:** the leaf peer (freenet-core on wasm with the forwarder `Socket`),
+  its storage, and the service worker for Freenet apps. It's large and must follow every
+  Freenet release (peers refuse incompatible `PROTOC_VERSION`s), so users of the web SDK
+  shouldn't download or upgrade it unless they use Freenet.
+
+| setting (rtc-node) | default | meaning |
+|---|---|---|
+| `freenet-forward` | off | serve `/libp2p-rtc/freenet-udp/1` and announce it |
+| `freenet-forward-max` | 16 | browsers attached at once (one UDP port each) |
+| `freenet-forward-rate` | open | packets and new destinations per second, per browser |
 
 ### 3. freenet-core as wasm32 (the big part)
 
@@ -60,10 +108,10 @@ freenet-core's transport sends UDP-like packets through a `Socket` trait (`bind`
 | tokio multi-thread, `fs`, `process` | single-threaded event loop | a runtime abstraction upstream, or a cut-down node |
 | `wasmtime` (contract and delegate runtime) | the browser's own `WebAssembly` | a second backend behind `wasm_runtime/engine` |
 | `redb` (state, contracts, secrets) | IndexedDB or OPFS | a storage backend; quotas; eviction |
-| UDP `Socket` | libp2p-rtc streams | piece 1 |
-| ring location from IP | no stable IP | location from the key, or assigned by the gateway |
+| UDP `Socket` | a stream to a forwarder | piece 1 |
+| ring location from IP | the forwarder's address | piece 1; fine for leaves |
 
-Each of these is upstream work in freenet-core. None of it is in libp2p-rtc.
+Apart from the forwarder side of piece 1, each of these is upstream work in freenet-core.
 
 ### 4. What a browser peer should be
 
@@ -90,16 +138,19 @@ Each of these is upstream work in freenet-core. None of it is in libp2p-rtc.
 
 - Will freenet-core take a pluggable `Socket` and a runtime abstraction upstream? Ask the
   maintainers before writing code.
-- How much does LEDBAT over a reliable stream hurt, compared with datagrams? Is it worth
-  patching QUIC datagrams into libp2p first?
+- How much does LEDBAT over a reliable hop hurt, compared with datagrams? Measure in step 3.
+- The forwarder's destination policy: is "gateways, earlier senders, seen peers" enough for
+  Freenet's join and NAT traversal, or does a browser need to send to addresses the forwarder
+  hasn't seen yet?
+- Rate limits and prices for forwarders: same as relaying, or their own?
 - Storage quotas: how much state a leaf peer keeps, and what happens on eviction.
-- Who runs gateway peers, and does their credit come from relay metering or from something of
-  Freenet's own?
 
 ## A possible order
 
-1. Discovery entries in peer records and dialing by Freenet key (only libp2p-rtc).
-2. The bridge on rtc-node, with browsers as leaves (no upstream change), to measure.
-3. Upstream: pluggable `Socket`, runtime abstraction, a browser `WebAssembly` engine, IndexedDB
-   storage.
-4. The web SDK starts a leaf peer, with the service worker flag for apps.
+1. Ask the freenet-core maintainers about a pluggable `Socket` and the wasm work (piece 3).
+2. The forwarder in rtc-node: protocol, a port per browser, destination policy, limits,
+   metering, the peer-record entry, settings. Tested with UDP stand-ins for Freenet peers.
+3. A native freenet-core node with the forwarder `Socket` (needs step 1's `Socket`), against
+   the real network: does it join, and what does the reliable hop cost?
+4. Upstream: runtime abstraction, a browser `WebAssembly` engine, IndexedDB storage.
+5. `@libp2p-rtc/freenet`: the leaf peer in the page, with the service worker flag for apps.
