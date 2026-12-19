@@ -333,7 +333,7 @@ len` (big-endian) and `len` bytes, at most 64 KiB. Kinds:
 | 1 | `CREATE` | publisher | 16-byte stream id, chosen by the publisher |
 | 2 | `SUBSCRIBE` | subscriber | 16-byte stream id |
 | 3 | `OK` | relay | |
-| 4 | `ERROR` | relay | `taken`, `full`, `unknown` or `off`, then the stream closes |
+| 4 | `ERROR` | relay | `taken`, `full`, `unknown` or `off`, then the stream closes. After `OK`, to a publisher: `unpaid` (out of credit for `unpaid_grace`, 30 s by default, despite `PAY`); its subscribers' streams there close without `END` |
 | 5 | `DATA` | publisher, relay | one frame, forwarded unchanged |
 | 6 | `END` | relay | the publisher closed its stream |
 | 7 | `PAY` | relay | credit is running out: buy some (`/libp2p-rtc/metering/1`). `u64` BE: what the peer owes beyond what it gave (empty from older relays). Sent again every 10 s while credit stays short |

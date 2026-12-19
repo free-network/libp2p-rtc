@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use libp2p_rtc::metering::Terms;
-use libp2p_rtc::{Config, Frame, Keypair, Multiaddr, Node, PublishOptions, RelayLimits, Subscription, Ticket};
+use libp2p_rtc::{Config, Frame, Keypair, Multiaddr, Node, PublishOptions, RelayLimits, ReplicateLimits, Subscription, Ticket};
 use tokio::time::timeout;
 
 const T: Duration = Duration::from_secs(20);
@@ -479,4 +479,66 @@ async fn a_listener_in_debt_pays_it_off_and_keeps_listening() {
     }
     sending.abort();
     drop(relay);
+}
+
+/// A relay cuts a publisher that stays out of credit, instead of taking its frames into nothing:
+/// the publisher moves to another relay with a new ticket, and subscribers on the old relay
+/// aren't told the stream ended (they look for it on the ticket's other relays).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publisher_that_does_not_pay_moves_to_another_relay() {
+    // 64 KiB free, cut after 1 s without paying.
+    let terms = Terms { free_allowance: 64 * 1024, ..Terms::default() };
+    let replicate = Some(ReplicateLimits { unpaid_grace: Duration::from_secs(1), ..ReplicateLimits::default() });
+    let (tight, tight_addr) = relay(RelayLimits { terms, replicate, ..RelayLimits::default() }).await;
+    let (good, good_addr) = relay(generous()).await;
+    // This hour's proof-of-work budget for the tight relay is spent: nobody here can pay it.
+    let broke = || async {
+        let mut config = config();
+        config.ledger.accounts.entry(tight.peer_id()).or_default().pow_hour =
+            (libp2p_rtc::metering::unix_hour(), libp2p_rtc::metering::POW_BUDGET);
+        Node::start(config).await.unwrap().0
+    };
+    let publisher = broke().await;
+    let options = PublishOptions { candidates: vec![tight_addr, good_addr], canary_every: None, ..PublishOptions::default() };
+    let mut publication = timeout(T, publisher.publish(options)).await.expect("timed out").unwrap();
+    let first = publication.ticket();
+    assert!(first.relays.iter().all(|a| a.to_string().ends_with(&tight.peer_id().to_string())), "starts on the first candidate");
+    let mut tickets = publication.tickets();
+    let listener = broke().await;
+    let mut sub = subscribe(&listener, &first).await;
+    let sending = tokio::spawn(async move {
+        let frame = vec![1u8; 16 * 1024];
+        loop {
+            if publication.send(&frame).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    let moved = timeout(T, async {
+        loop {
+            tickets.changed().await.unwrap();
+            let ticket = tickets.borrow().clone();
+            if ticket.relays.iter().any(|a| a.to_string().ends_with(&good.peer_id().to_string())) {
+                return ticket;
+            }
+        }
+    })
+    .await
+    .expect("the publisher stayed on the relay that cut it");
+    // The old relay closed its subscriber's stream without END: the subscription goes on.
+    let drained = timeout(Duration::from_secs(3), async { while let Some(_frame) = sub.next().await {} }).await;
+    assert!(drained.is_err(), "the subscription ended instead of looking for the stream elsewhere");
+    // On the new ticket, the stream plays.
+    let late = node().await;
+    let mut sub = subscribe(&late, &moved).await;
+    loop {
+        match next(&mut sub).await {
+            Some(Frame::Data(_)) => break,
+            Some(_) => {}
+            None => panic!("the stream ended on its new relay"),
+        }
+    }
+    sending.abort();
 }

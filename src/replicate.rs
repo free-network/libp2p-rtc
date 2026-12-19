@@ -7,7 +7,10 @@
 //! 16-byte id; the relay answers `OK` or `ERROR reason`. Then the publisher sends `DATA`, the
 //! relay forwards it to subscribers, and ends them with `END` once the publisher closes. `PAY`
 //! (either way from the relay) means "out of credit": frames are dropped until the peer pays
-//! with [`Node::buy_credit`]. `JOINED peer` and `LEFT peer` tell the publisher who subscribes;
+//! with [`Node::buy_credit`]. A publisher that stays out of credit for
+//! [`ReplicateLimits::unpaid_grace`] gets `ERROR unpaid` and the stream closes; its subscribers'
+//! streams there close without `END`, so they try the ticket's other relays, and the publisher
+//! moves to another relay. `JOINED peer` and `LEFT peer` tell the publisher who subscribes;
 //! publishers that predate them ignore them.
 //!
 //! `/libp2p-rtc/replicate/2` is the same plus `HEADER`: a frame the relay keeps and sends each new
@@ -47,6 +50,8 @@ pub const MAX_PAYLOAD: usize = MAX_FRAME - OVERHEAD;
 const PAY_BYTES: u64 = 64 * 1024 * 1024;
 /// How often a relay asks again while a peer's credit stays short.
 const PAY_AGAIN: Duration = Duration::from_secs(10);
+/// How long a publisher leaves a relay alone after it cut the stream (`ERROR unpaid`).
+const CUT_AVOID: Duration = Duration::from_secs(10 * 60);
 /// The first message has to arrive this soon, and relays to answer it.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A subscriber that reaches none of the ticket's relays for this long gives up.
@@ -100,6 +105,14 @@ pub struct ReplicateLimits {
     pub grace: Duration,
     /// Bytes per second to all subscribers together; `None` is unlimited.
     pub rate: Option<u64>,
+    /// How long a publisher may stay out of credit (asked to pay all along) before we close its
+    /// stream with `ERROR unpaid`, so it moves to another relay instead of uploading into nothing.
+    #[serde(default = "unpaid_grace")]
+    pub unpaid_grace: Duration,
+}
+
+fn unpaid_grace() -> Duration {
+    Duration::from_secs(30)
 }
 
 impl Default for ReplicateLimits {
@@ -114,6 +127,7 @@ impl Default for ReplicateLimits {
             idle: Duration::from_secs(60),
             grace: Duration::from_secs(30),
             rate: None,
+            unpaid_grace: unpaid_grace(),
         }
     }
 }
@@ -280,6 +294,9 @@ struct QueueState {
     frames: VecDeque<(u8, Arc<[u8]>)>,
     bytes: usize,
     ended: bool,
+    /// The stream went away here without ending: close without `END`, so the subscriber tries
+    /// the ticket's other relays.
+    broken: bool,
 }
 
 struct Room {
@@ -307,9 +324,18 @@ struct Hub {
 
 impl Hub {
     fn end(&mut self, id: &Id) {
+        self.close(id, |state| state.ended = true);
+    }
+
+    /// Ends `id` here only: subscribers' streams close without `END`.
+    fn cut(&mut self, id: &Id) {
+        self.close(id, |state| state.broken = true);
+    }
+
+    fn close(&mut self, id: &Id, mark: impl Fn(&mut QueueState)) {
         if let Some(room) = self.rooms.remove(id) {
             for queue in room.subscribers {
-                lock_queue(&queue).ended = true;
+                mark(&mut lock_queue(&queue));
                 queue.notify.notify_one();
             }
         }
@@ -749,16 +775,32 @@ async fn publish(relay: &Relay, peer: PeerId, id: Id, r: ReadHalf<RawStream>, mu
         Err(why) => return write_msg(&mut w, ERROR, why.as_bytes()).await,
     };
     // Subscribers' handlers write to the publisher too, so its messages go through one writer.
+    // `ERROR` is the last message: the writer closes the stream after it.
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
     let writer = rt::spawn(async move {
         while let Some((kind, payload)) = out_rx.recv().await {
             if write_msg(&mut w, kind, &payload).await.is_err() {
                 break;
             }
+            if kind == ERROR {
+                let _ = w.close().await;
+                break;
+            }
         }
+        let _ = closed_tx.send(());
     });
     let result = take_frames(relay, peer, id, generation, &out, r).await;
+    if matches!(result, Ok(Unpaid::Yes)) {
+        let _ = rt::timeout(HANDSHAKE_TIMEOUT, closed_rx).await;
+    }
     writer.abort();
-    result
+    result.map(|_| ())
+}
+
+/// Whether [`take_frames`] closed the stream because the publisher didn't pay.
+enum Unpaid {
+    Yes,
+    No,
 }
 
 /// Queues the publisher's frames for the subscribers until it closes, its stream breaks, or a
@@ -770,9 +812,11 @@ async fn take_frames(
     generation: u64,
     out: &mpsc::UnboundedSender<(u8, Vec<u8>)>,
     mut r: ReadHalf<RawStream>,
-) -> std::io::Result<()> {
+) -> std::io::Result<Unpaid> {
     let current = |hub: &Hub| hub.rooms.get(&id).is_some_and(|room| room.generation == generation);
     let mut asked = None;
+    // Since when the publisher's frames are dropped for want of credit.
+    let mut unpaid: Option<rt::Instant> = None;
     loop {
         match read_msg(&mut r).await {
             Ok(Some((DATA, frame))) => {
@@ -780,13 +824,20 @@ async fn take_frames(
                 if let Some(owed) = relay.ask_to_pay(peer, credit, &mut asked) {
                     let _ = out.send((PAY, owed));
                 }
-                if credit == Credit::Out {
-                    continue;
-                }
                 let mut hub = lock_hub(&relay.hub);
                 if !current(&hub) {
-                    return Ok(()); // taken over by a newer stream of the publisher's, or ended
+                    return Ok(Unpaid::No); // taken over by a newer stream of the publisher's, or ended
                 }
+                if credit == Credit::Out {
+                    let since = *unpaid.get_or_insert_with(rt::Instant::now);
+                    if since.elapsed() > hub.limits.unpaid_grace {
+                        hub.cut(&id);
+                        let _ = out.send((ERROR, b"unpaid".to_vec()));
+                        return Ok(Unpaid::Yes);
+                    }
+                    continue;
+                }
+                unpaid = None;
                 hub.push(&id, DATA, frame.into());
             }
             Ok(Some((HEADER, frame))) => {
@@ -795,7 +846,7 @@ async fn take_frames(
                 }
                 let mut hub = lock_hub(&relay.hub);
                 if !current(&hub) {
-                    return Ok(());
+                    return Ok(Unpaid::No);
                 }
                 hub.set_header(&id, frame.into());
             }
@@ -807,7 +858,7 @@ async fn take_frames(
                 if current(&hub) {
                     hub.end(&id);
                 }
-                return Ok(());
+                return Ok(Unpaid::No);
             }
             // Broken: wait out the grace period for the publisher to come back.
             other => {
@@ -815,7 +866,7 @@ async fn take_frames(
                 if current(&hub) {
                     hub.rooms.get_mut(&id).expect("current").gone = Some(rt::Instant::now());
                 }
-                return other.map(|_| ());
+                return other.map(|_| Unpaid::No);
             }
         }
     }
@@ -873,12 +924,15 @@ async fn forward(
         }
     }
     loop {
-        let (frames, ended) = {
+        let (frames, ended, broken) = {
             let mut state = lock_queue(queue);
             let frames = std::mem::take(&mut state.frames);
             queued.fetch_sub(std::mem::take(&mut state.bytes), Ordering::Relaxed);
-            (frames, state.ended)
+            (frames, state.ended, state.broken)
         };
+        if broken {
+            return w.close().await;
+        }
         // The whole backlog in one write: flushing each frame can't keep up with a burst.
         let mut batch = Vec::new();
         for (kind, frame) in frames {
@@ -997,6 +1051,8 @@ impl Publication {
 /// What a link's reader reports to its [`PublishTask`].
 enum LinkEvent {
     Broken(PeerId),
+    /// The relay closed our stream with `ERROR` (`unpaid`: we were out of credit).
+    Cut { relay: PeerId, why: String },
     Joined { relay: PeerId, peer: PeerId },
     Left { relay: PeerId, peer: PeerId },
 }
@@ -1055,6 +1111,7 @@ impl Node {
             subscribers: subscribers_tx,
             header: None,
             next_canary: options_canary,
+            cut: HashMap::new(),
         };
         rt::spawn(task.run(rx));
         Ok(Publication { tx, ticket: ticket_rx, subscribers: subscribers_rx, cipher: cipher(&key), epoch, seq: 0, headers: 0 })
@@ -1127,6 +1184,11 @@ impl Node {
                 let peer = || PeerId::from_bytes(&payload).ok();
                 match kind {
                     PAY => pay(&node, relay, &paying, &payload),
+                    ERROR => {
+                        let why = String::from_utf8_lossy(&payload).into_owned();
+                        let _ = events.send(LinkEvent::Cut { relay, why });
+                        return;
+                    }
                     JOINED => {
                         if let Some(peer) = peer() {
                             let _ = events.send(LinkEvent::Joined { relay, peer });
@@ -1251,6 +1313,9 @@ struct PublishTask {
     header: Option<Vec<u8>>,
     /// When to listen to our own stream through our relays next (see [`canary`]).
     next_canary: Option<rt::Instant>,
+    /// Relays that cut our stream, and when: not tried again for [`CUT_AVOID`]. A payment we
+    /// owe them may still be solving; by then it's done.
+    cut: HashMap<PeerId, rt::Instant>,
 }
 
 impl PublishTask {
@@ -1275,6 +1340,12 @@ impl PublishTask {
                     }
                 }
                 Some(event) = self.events_rx.recv() => match event {
+                    // Its own word, for our debt: not held against it.
+                    LinkEvent::Cut { relay, why } => {
+                        tracing::info!(%relay, %why, "relay cut our stream");
+                        self.cut.insert(relay, rt::Instant::now());
+                        self.drop_link(relay);
+                    }
                     LinkEvent::Broken(relay) => {
                         if let Some(node) = self.node.upgrade() {
                             cut_off(&node, relay).await;
@@ -1350,6 +1421,8 @@ impl PublishTask {
         if let Ok(more) = node.replicators(&self.options).await {
             candidates.extend(more.into_iter().filter(|(r, _)| !before.contains(r)));
         }
+        self.cut.retain(|_, at| at.elapsed() < CUT_AVOID);
+        candidates.retain(|(r, _)| !self.cut.contains_key(r));
         // Relays apart from those still carrying the stream first.
         let book = lock(&node.relay_book).relays.clone();
         let held: BTreeSet<String> =
