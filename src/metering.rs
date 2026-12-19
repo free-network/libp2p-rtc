@@ -90,25 +90,34 @@ pub struct Challenge {
 }
 
 impl Challenge {
-    fn digest(&self, counter: u64) -> [u8; 32] {
+    /// The hasher with the encoded challenge in it. Encoding (JSON, base58 PeerIds) costs far more
+    /// than a hash: solving clones this per counter instead of encoding again.
+    fn prefix(&self) -> Sha256 {
         let mut hasher = Sha256::new();
         hasher.update(encode(self));
+        hasher
+    }
+
+    fn solved(&self, prefix: &Sha256, counter: u64) -> bool {
+        let mut hasher = prefix.clone();
         hasher.update(counter.to_le_bytes());
-        hasher.finalize().into()
+        leading_zero_bits(&hasher.finalize()) >= u32::from(self.difficulty)
     }
 
     pub fn is_solved_by(&self, counter: u64) -> bool {
-        leading_zero_bits(&self.digest(counter)) >= u32::from(self.difficulty)
+        self.solved(&self.prefix(), counter)
     }
 
     /// Brute force; expected 2^difficulty hashes. Run it off the async runtime.
     pub fn solve(&self) -> u64 {
-        (0..).find(|&counter| self.is_solved_by(counter)).expect("a solution exists below 2^64")
+        let prefix = self.prefix();
+        (0..).find(|&counter| self.solved(&prefix, counter)).expect("a solution exists below 2^64")
     }
 
     /// The first solution in `start..start + count`, if any: for solving in slices.
     pub fn solve_in(&self, start: u64, count: u64) -> Option<u64> {
-        (start..start.saturating_add(count)).find(|&counter| self.is_solved_by(counter))
+        let prefix = self.prefix();
+        (start..start.saturating_add(count)).find(|&counter| self.solved(&prefix, counter))
     }
 }
 
@@ -413,6 +422,19 @@ mod tests {
         assert_eq!(ledger.balance(&payer_id), 8192 - 5000);
     }
 
+    /// Solving hashes the encoded challenge once; the digest is still SHA-256(challenge ‖ counter).
+    #[test]
+    fn solutions_hash_the_challenge_and_counter() {
+        let (_, payer_id, relay) = ids();
+        let challenge = Challenge { issuer: relay, payer: payer_id, nonce: [7; 16], difficulty: 16, bytes: 1 << 16 };
+        let counter = challenge.solve();
+        let mut hasher = Sha256::new();
+        hasher.update(encode(&challenge));
+        hasher.update(counter.to_le_bytes());
+        assert!(leading_zero_bits(&hasher.finalize()) >= 16);
+        assert_eq!(challenge.solve_in(0, counter + 1), Some(counter));
+    }
+
     #[test]
     fn wrong_solutions_are_rejected() {
         let (_, payer_id, relay) = ids();
@@ -424,8 +446,9 @@ mod tests {
         // A solution is bound to the relay and payer it was issued for.
         let other_relay = Challenge { issuer: PeerId::random(), ..challenge.clone() };
         let other_payer = Challenge { payer: PeerId::random(), ..challenge.clone() };
-        assert_ne!(challenge.digest(0), other_relay.digest(0));
-        assert_ne!(challenge.digest(0), other_payer.digest(0));
+        let digest = |c: &Challenge| c.prefix().finalize();
+        assert_ne!(digest(&challenge), digest(&other_relay));
+        assert_ne!(digest(&challenge), digest(&other_payer));
         let capped = Ledger::default().issue_challenge(relay, payer_id, terms.max_pow_bytes * 4, &terms).unwrap();
         assert_eq!(capped.bytes, terms.max_pow_bytes, "asking for more than allowed gets the most allowed");
         for _ in 1..MAX_OPEN_CHALLENGES {
