@@ -57,6 +57,7 @@ class NodeService : Service() {
         super.onCreate()
         updater = Updater(this)
         val channel = NotificationChannel(CHANNEL, getString(R.string.channel_name), NotificationManager.IMPORTANCE_LOW)
+        channel.setShowBadge(false)
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
@@ -277,6 +278,11 @@ class NodeService : Service() {
             .setContentText(text)
             .setContentIntent(open)
             .setOngoing(true)
+            // Re-posted every few seconds: alert once, and keep it off watches and notification syncers.
+            .setOnlyAlertOnce(true)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setShowWhen(false)
+            .setLocalOnly(true)
             .addAction(Notification.Action.Builder(null, getString(R.string.stop), action(ACTION_STOP, 1)).build())
             .addAction(Notification.Action.Builder(null, getString(R.string.restart), action(ACTION_RESTART, 2)).build())
             .build()
