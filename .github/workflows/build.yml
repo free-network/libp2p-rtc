@@ -30,6 +30,8 @@ jobs:
           restore-keys: test-
 
       - name: Test
+        # A hung test fails the run instead of holding it for hours; a cold build takes ~25 min.
+        timeout-minutes: 45
         run: nix develop -c cargo test --locked
 
   # Cross-compiles rtc-node with cargo-zigbuild from the flake's `cross` dev shell

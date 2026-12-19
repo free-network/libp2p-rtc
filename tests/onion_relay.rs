@@ -73,8 +73,10 @@ async fn pipe_carries_channels_and_is_billed_both_ways() {
     let kinds: Vec<_> = status.connections.iter().filter(|c| c.peer == b.peer_id()).map(|c| c.kind.clone()).collect();
     assert_eq!(kinds, vec![ConnectionKind::Relayed { relay: relay.peer_id() }]);
 
-    // 2 MiB each way.
-    let mut a_ch = a.open_channel(b.peer_id(), "/test/bulk/1").await.unwrap();
+    // 2 MiB each way. A reads the echoes while it sends: sending all first deadlocks once both
+    // windows fill (B blocks echoing to A, so stops reading, so A blocks sending).
+    let a_ch = timeout(T, a.open_channel(b.peer_id(), "/test/bulk/1")).await.expect("timed out").unwrap();
+    let (mut a_read, mut a_write) = a_ch.split();
     let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
     let echo = tokio::spawn(async move {
         let mut got = 0;
@@ -85,13 +87,17 @@ async fn pipe_carries_channels_and_is_billed_both_ways() {
         }
         b_ch
     });
+    let sending = tokio::spawn(async move {
+        for _ in 0..32 {
+            a_write.send(&[7u8; 64 * 1024]).await.unwrap();
+        }
+        a_write
+    });
     let mut got = 0;
-    for _ in 0..32 {
-        a_ch.send(&[7u8; 64 * 1024]).await.unwrap();
-    }
     while got < 2 * MIB {
-        got += timeout(T, a_ch.recv()).await.expect("timed out").unwrap().unwrap().len() as u64;
+        got += timeout(T, a_read.recv()).await.expect("timed out").unwrap().unwrap().len() as u64;
     }
+    let _a_write = timeout(T, sending).await.expect("timed out").unwrap();
     let _b_ch = timeout(T, echo).await.expect("timed out").unwrap();
 
     // What came back is counted the same on both sides; what A sent arrives as receipts.
