@@ -50,6 +50,8 @@ pub struct App {
     pub stop: watch::Receiver<bool>,
     pub restart: mpsc::UnboundedSender<()>,
     pub sessions: AtomicUsize,
+    /// Every WebSocket session: a stop or restart waits for them to close (see [`SESSIONS_CLOSE`]).
+    pub tracker: tokio_util::task::TaskTracker,
     /// The running Tor client; v2 sessions' onion-only nodes use isolated copies of it.
     pub tor: libp2p_rtc::Tor,
     /// Arti's directories (`<state-dir>/tor`).
@@ -215,6 +217,7 @@ async fn serve(
         stop,
         restart,
         sessions: AtomicUsize::new(0),
+        tracker: tokio_util::task::TaskTracker::new(),
         tor: running,
         tor_dir,
         auth: auth::Auth::load(&state_dir, effective.token.clone())?,
@@ -309,6 +312,12 @@ async fn serve(
     axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(stopping)
         .await?;
+    // axum doesn't track upgraded connections: wait for the sessions to tell their apps we're
+    // stopping, before the node they talk to goes away.
+    app.tracker.close();
+    if tokio::time::timeout(SESSIONS_CLOSE, app.tracker.wait()).await.is_err() {
+        tracing::warn!(sessions = app.tracker.len(), "sessions didn't close in time");
+    }
 
     pump.abort();
     saver.abort();
@@ -462,11 +471,7 @@ async fn websocket(
             .protocols(["libp2p-rtc.v3"])
             .max_message_size(4 + MAX_MESSAGE)
             .max_frame_size(4 + MAX_MESSAGE)
-            .on_upgrade(move |socket| async move {
-                app.sessions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                session::run(socket, app.clone(), version, client).await;
-                app.sessions.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            });
+            .on_upgrade(move |socket| run_session(app, socket, version, client));
     }
     if !origin_allowed(&app, &headers) {
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
@@ -481,10 +486,18 @@ async fn websocket(
         .protocols([if version == 1 { "libp2p-rtc.v1" } else { "libp2p-rtc.v2" }])
         .max_message_size(4 + MAX_MESSAGE)
         .max_frame_size(4 + MAX_MESSAGE)
-        .on_upgrade(move |socket| async move {
-            app.sessions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            session::run(socket, app.clone(), version, client).await;
-            app.sessions.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        })
+        .on_upgrade(move |socket| run_session(app, socket, version, client))
+}
+
+/// Longest a stop or restart waits for sessions to close.
+const SESSIONS_CLOSE: Duration = Duration::from_secs(5);
+
+fn run_session(app: Arc<App>, socket: axum::extract::ws::WebSocket, version: u8, client: session::Client) -> impl std::future::Future<Output = ()> {
+    let tracker = app.tracker.clone();
+    tracker.track_future(async move {
+        app.sessions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        session::run(socket, app.clone(), version, client).await;
+        app.sessions.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    })
 }
 

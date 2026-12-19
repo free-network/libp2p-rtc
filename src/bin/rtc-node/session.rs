@@ -21,6 +21,8 @@ use crate::App;
 /// Frames queued towards the client; when it reads slowly, channels stop reading their streams.
 const OUT_QUEUE: usize = 64;
 const RAW_CHUNK: usize = 64 * 1024;
+/// How long we wait for the app's `Close` after sending ours.
+const CLOSE_REPLY: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize)]
 struct ApiError {
@@ -331,6 +333,16 @@ pub async fn run(socket: WebSocket, app: Arc<App>, version: u8, client: Client) 
     }
     if let Some((code, reason)) = close {
         let _ = session.out.send(Message::Close(Some(CloseFrame { code, reason: reason.into() }))).await;
+        // The closing handshake: dropping the socket before the app's `Close` arrives could reset
+        // the connection under our `Close`, and the app would never read why.
+        let reply = async {
+            while let Some(Ok(message)) = stream.next().await {
+                if matches!(message, Message::Close(_)) {
+                    return;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(CLOSE_REPLY, reply).await;
     }
     drop(session);
     let _ = writer.await;
