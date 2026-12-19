@@ -678,7 +678,6 @@ async fn mirror(relay: &Relay, publisher: PeerId, id: Id, upstream: Vec<Multiadd
         while let Ok(Some(_)) = read_msg(&mut r).await {}
         let _ = closed_tx.send(());
     });
-    let paying = Arc::new(AtomicBool::new(false));
     let mut asked = None;
     loop {
         let msg = tokio::select! {
@@ -716,7 +715,7 @@ async fn mirror(relay: &Relay, publisher: PeerId, id: Id, upstream: Vec<Multiadd
                     break; // the publisher took the stream over here, or it ended
                 }
             }
-            PAY => pay(&relay.node, source, &paying, &frame),
+            PAY => pay(&relay.node, source, &frame),
             END => break,
             _ => {}
         }
@@ -1179,11 +1178,10 @@ impl Node {
             .map_err(|_| Error::Replicate(format!("{relay} didn't answer")))??;
         let (node, events) = (self.downgrade(), events.clone());
         let reader = rt::spawn(async move {
-            let paying = Arc::new(AtomicBool::new(false));
             while let Ok(Some((kind, payload))) = read_msg(&mut r).await {
                 let peer = || PeerId::from_bytes(&payload).ok();
                 match kind {
-                    PAY => pay(&node, relay, &paying, &payload),
+                    PAY => pay(&node, relay, &payload),
                     ERROR => {
                         let why = String::from_utf8_lossy(&payload).into_owned();
                         let _ = events.send(LinkEvent::Cut { relay, why });
@@ -1276,24 +1274,24 @@ async fn cut_off(node: &Node, relay: PeerId) {
 }
 
 /// Buys credit from `relay` after it said `PAY` (`payload`: what we owe, from relays that say), in
-/// the background so frames keep being read, and once at a time. A relay asks again while we're
-/// still short.
-fn pay(node: &WeakNode, relay: PeerId, paying: &Arc<AtomicBool>, payload: &[u8]) {
-    if paying.swap(true, Ordering::Relaxed) {
+/// the background so frames keep being read. One payment per relay at a time, whichever of our
+/// streams (publications, subscriptions, mirrors) it asked on; a relay asks again while we're
+/// still short. The payment stops if the node goes away.
+fn pay(node: &WeakNode, relay: PeerId, payload: &[u8]) {
+    if !lock(&node.payments).insert(relay) {
         return;
     }
     let owed = <[u8; 8]>::try_from(payload).map_or(0, u64::from_be_bytes);
     // Browsers hash on the page (in slices, or a worker): a big debt is paid over several asks.
     let bytes = if cfg!(target_arch = "wasm32") { PAY_BYTES } else { owed.max(PAY_BYTES) };
-    let (node, paying) = (node.clone(), paying.clone());
+    let node = node.clone();
     rt::spawn(async move {
-        if let Some(node) = node.upgrade() {
-            match node.buy_credit(relay, bytes).await {
-                Ok(bytes) => tracing::debug!(%relay, bytes, "paid for replication"),
-                Err(e) => tracing::warn!(%relay, error = %e, "paying for replication failed"),
-            }
+        match crate::buy_credit(&node, relay, bytes).await {
+            Ok(bytes) => tracing::debug!(%relay, bytes, "paid for replication"),
+            Err(Error::Shutdown) => {}
+            Err(e) => tracing::warn!(%relay, error = %e, "paying for replication failed"),
         }
-        paying.store(false, Ordering::Relaxed);
+        lock(&node.payments).remove(&relay);
     });
 }
 
@@ -1575,7 +1573,6 @@ impl SubscribeTask {
     /// Delivers frames until the stream ends or breaks; `None` if the app stopped listening or
     /// the key is wrong.
     async fn read(&mut self, relay: PeerId, r: &mut ReadHalf<RawStream>) -> Option<Outcome> {
-        let paying = Arc::new(AtomicBool::new(false));
         loop {
             let (kind, payload) = match read_msg(r).await {
                 Ok(Some(msg)) => msg,
@@ -1602,7 +1599,7 @@ impl SubscribeTask {
                         return None;
                     }
                 },
-                PAY => pay(&self.node, relay, &paying, &payload),
+                PAY => pay(&self.node, relay, &payload),
                 END => return Some(Outcome::Ended),
                 _ => return Some(Outcome::Broken),
             }

@@ -93,3 +93,26 @@ async fn relay_meters_peers_and_accepts_proof_of_work() {
     assert!(relay.balance(&a.peer_id()) > -i128::from(MIB));
     timeout(T, a.dial(b.peer_id(), vec![circuit])).await.expect("timed out").unwrap();
 }
+
+/// A payment that takes long (here ~2^30 hashes) stops once the payer shuts down: solving
+/// doesn't outlive the node, nor hold up its exit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payment_stops_when_the_payer_shuts_down() {
+    let mut relay_config = config();
+    relay_config.relay = Some(RelayLimits { terms: Terms { pow_bytes_per_hash: 1, ..Terms::default() }, ..RelayLimits::default() });
+    relay_config.relay_only_when_reachable = false;
+    let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
+    let relay_addr: Multiaddr = relay.listen_addrs().await.unwrap().remove(0);
+    let (payer, _payer_events) = Node::start(config()).await.unwrap();
+    timeout(T, payer.dial(relay.peer_id(), vec![relay_addr])).await.unwrap().unwrap();
+    let paying = {
+        let payer = payer.clone();
+        let relay = relay.peer_id();
+        tokio::spawn(async move { payer.buy_credit(relay, 1 << 30).await })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!paying.is_finished(), "still solving");
+    payer.shutdown().await;
+    let result = timeout(Duration::from_secs(10), paying).await.expect("the payment went on after shutdown").unwrap();
+    assert!(result.is_err(), "{result:?}");
+}

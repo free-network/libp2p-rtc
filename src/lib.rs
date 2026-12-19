@@ -566,6 +566,9 @@ pub struct Node {
     peer_book: Shared<PeerBook>,
     tags: Shared<Tags>,
     wot: Shared<wot::Wot>,
+    /// Relays we're paying with proof-of-work right now: one payment per relay at a time, however
+    /// many of our streams it carries.
+    payments: Shared<HashSet<PeerId>>,
 }
 
 /// A [`Node`] that doesn't keep the node running, for background tasks.
@@ -583,6 +586,7 @@ struct WeakNode {
     peer_book: Shared<PeerBook>,
     tags: Shared<Tags>,
     wot: Shared<wot::Wot>,
+    payments: Shared<HashSet<PeerId>>,
 }
 
 impl WeakNode {
@@ -600,6 +604,7 @@ impl WeakNode {
             peer_book: self.peer_book.clone(),
             tags: self.tags.clone(),
             wot: self.wot.clone(),
+            payments: self.payments.clone(),
         })
     }
 }
@@ -713,6 +718,7 @@ impl Node {
             peer_book,
             tags: Arc::default(),
             wot,
+            payments: Arc::default(),
         };
         rt::spawn(fetch_trust(node.downgrade()));
         #[cfg(feature = "nodetrust")]
@@ -772,6 +778,7 @@ impl Node {
             peer_book: self.peer_book.clone(),
             tags: self.tags.clone(),
             wot: self.wot.clone(),
+            payments: self.payments.clone(),
         }
     }
 
@@ -1074,41 +1081,7 @@ impl Node {
     /// bits). Returns the credit granted. Solving runs on a blocking thread. Fails without solving
     /// once this hour's [`metering::POW_BUDGET`] for `relay` is spent.
     pub async fn buy_credit(&self, relay: PeerId, bytes: u64) -> Result<u64> {
-        let challenge = match self.metering(relay, metering::Request::Challenge { bytes }).await? {
-            // Only solve what pays `relay` for us; anything else would be work relayed for someone else.
-            metering::Response::Challenge(challenge) if challenge.issuer == relay && challenge.payer == self.peer_id => challenge,
-            other => return Err(Error::Metering(format!("expected a challenge, got {other:?}"))),
-        };
-        if !lock(&self.ledger).spend_pow(relay, challenge.difficulty, metering::unix_hour()) {
-            return Err(Error::Metering(format!("this hour's proof-of-work budget for {relay} is spent")));
-        }
-        let (nonce, promised) = (challenge.nonce, challenge.bytes);
-        #[cfg(not(target_arch = "wasm32"))]
-        let counter = tokio::task::spawn_blocking(move || challenge.solve())
-            .await
-            .map_err(|e| Error::Metering(format!("proof-of-work task: {e}")))?;
-        #[cfg(target_arch = "wasm32")]
-        let counter = solve_in_browser(&challenge).await;
-        // A valid solution to the relay's own challenge: anything short of what it promised is on it.
-        let cheated = || lock(&self.relay_book).record(&relay, Err(autorelay::Bad::Cheated));
-        match self.metering(relay, metering::Request::Solution { nonce, counter }).await {
-            Ok(metering::Response::Credited { bytes }) => {
-                lock(&self.ledger).record_paid(relay, bytes);
-                lock(&self.relay_book).record(&relay, if bytes >= promised { Ok(()) } else { Err(autorelay::Bad::Cheated) });
-                // It may have refused circuits for our debt: those dials may go again at once.
-                self.command(Command::ForgetDialFailures { via: relay }).await?;
-                Ok(bytes)
-            }
-            Ok(other) => {
-                cheated();
-                Err(Error::Metering(format!("solution not accepted: {other:?}")))
-            }
-            Err(Error::Metering(why)) => {
-                cheated();
-                Err(Error::Metering(format!("solution not accepted: {why}")))
-            }
-            Err(e) => Err(e),
-        }
+        buy_credit(&self.downgrade(), relay, bytes).await
     }
 
     async fn metering(&self, peer: PeerId, request: metering::Request) -> Result<metering::Response> {
@@ -1122,6 +1095,72 @@ impl Node {
 
     async fn command(&self, command: Command) -> Result<()> {
         self.commands.send(command).await.map_err(|_| Error::Shutdown)
+    }
+}
+
+/// [`Node::buy_credit`], holding the node only while it talks to `relay`: solving doesn't keep a
+/// dropped node alive, and stops once the node is gone.
+async fn buy_credit(weak: &WeakNode, relay: PeerId, bytes: u64) -> Result<u64> {
+    let node = weak.upgrade().ok_or(Error::Shutdown)?;
+    let challenge = match node.metering(relay, metering::Request::Challenge { bytes }).await? {
+        // Only solve what pays `relay` for us; anything else would be work relayed for someone else.
+        metering::Response::Challenge(challenge) if challenge.issuer == relay && challenge.payer == node.peer_id => challenge,
+        other => return Err(Error::Metering(format!("expected a challenge, got {other:?}"))),
+    };
+    if !lock(&node.ledger).spend_pow(relay, challenge.difficulty, metering::unix_hour()) {
+        return Err(Error::Metering(format!("this hour's proof-of-work budget for {relay} is spent")));
+    }
+    drop(node);
+    let (nonce, promised) = (challenge.nonce, challenge.bytes);
+    #[cfg(not(target_arch = "wasm32"))]
+    let counter = solve_while_running(weak, challenge).await?;
+    #[cfg(target_arch = "wasm32")]
+    let counter = solve_in_browser(&challenge).await;
+    let node = weak.upgrade().ok_or(Error::Shutdown)?;
+    // A valid solution to the relay's own challenge: anything short of what it promised is on it.
+    let cheated = || lock(&node.relay_book).record(&relay, Err(autorelay::Bad::Cheated));
+    match node.metering(relay, metering::Request::Solution { nonce, counter }).await {
+        Ok(metering::Response::Credited { bytes }) => {
+            lock(&node.ledger).record_paid(relay, bytes);
+            lock(&node.relay_book).record(&relay, if bytes >= promised { Ok(()) } else { Err(autorelay::Bad::Cheated) });
+            // It may have refused circuits for our debt: those dials may go again at once.
+            node.command(Command::ForgetDialFailures { via: relay }).await?;
+            Ok(bytes)
+        }
+        Ok(other) => {
+            cheated();
+            Err(Error::Metering(format!("solution not accepted: {other:?}")))
+        }
+        Err(Error::Metering(why)) => {
+            cheated();
+            Err(Error::Metering(format!("solution not accepted: {why}")))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Hashes per slice of a native solve (~0.1 s optimized): how long a stopped node waits for it.
+#[cfg(not(target_arch = "wasm32"))]
+const SOLVE_SLICE: u64 = 1 << 20;
+
+/// Solves on blocking threads, a slice at a time, until solved or the node is gone (shut down,
+/// or every handle dropped).
+#[cfg(not(target_arch = "wasm32"))]
+async fn solve_while_running(weak: &WeakNode, challenge: metering::Challenge) -> Result<u64> {
+    let challenge = Arc::new(challenge);
+    let mut start = 0;
+    loop {
+        if weak.upgrade().is_none_or(|node| node.commands.is_closed()) {
+            return Err(Error::Shutdown);
+        }
+        let slice = challenge.clone();
+        let found = tokio::task::spawn_blocking(move || slice.solve_in(start, SOLVE_SLICE))
+            .await
+            .map_err(|e| Error::Metering(format!("proof-of-work task: {e}")))?;
+        if let Some(counter) = found {
+            return Ok(counter);
+        }
+        start += SOLVE_SLICE;
     }
 }
 
