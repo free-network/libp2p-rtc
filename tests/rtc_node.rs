@@ -529,14 +529,13 @@ async fn v3_the_nodes_own_token_allows_everything() {
 /// report reaches a collector (over TCP here; nodes use Tor) and shows in its figures.
 #[tokio::test(flavor = "multi_thread")]
 async fn probes_reach_the_collector_as_anonymous_reports() {
-    // The collector: its binary next to ours, built if it isn't yet.
+    // The collector: its binary next to ours, (re)built every run; `cargo test` doesn't build it,
+    // and one restored from a cache can be stale (linked against libraries no longer there).
     let exe = std::path::Path::new(env!("CARGO_BIN_EXE_rtc-node")).with_file_name(format!("rtc-collector{}", std::env::consts::EXE_SUFFIX));
-    if !exe.exists() {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let release = exe.components().any(|c| c.as_os_str() == "release");
-        let built = std::process::Command::new(cargo).args(["build", "-p", "rtc-collector"]).args(release.then_some("--release")).status().unwrap();
-        assert!(built.success(), "building rtc-collector");
-    }
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let release = exe.components().any(|c| c.as_os_str() == "release");
+    let built = std::process::Command::new(cargo).args(["build", "-p", "rtc-collector"]).args(release.then_some("--release")).status().unwrap();
+    assert!(built.success(), "building rtc-collector");
     let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let (intake, web) = (free(), free());
     let dir = std::env::temp_dir().join(format!("rtc-collector-test-{}", std::process::id()));
