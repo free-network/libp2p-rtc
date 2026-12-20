@@ -6,7 +6,7 @@ plugins {
 android {
     namespace = "net.mkg20001.libp2p_rtc"
     compileSdk {
-        version = release(37)
+        version = release(37) { minorApiLevel = 1 }
     }
 
     defaultConfig {
