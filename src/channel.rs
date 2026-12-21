@@ -369,6 +369,8 @@ struct Attach {
     peer_received: u64,
     /// The acceptor answers the opener's HELLO; the opener has already exchanged them.
     say_hello: bool,
+    /// What the opener's HELLO told the peer we have (unused when we say hello now).
+    told: u64,
 }
 
 /// A channel's peer, tor policy, where its resumes go, and its gauges.
@@ -455,7 +457,7 @@ impl Node {
             crate::rt::sleep(Duration::from_millis(200)).await;
         };
         let (channel, driver) = Driver::new(self.clone(), id, peer, protocol, true, policy);
-        crate::rt::spawn(driver.run(Attach { stream, peer_received: 0, say_hello: false }));
+        crate::rt::spawn(driver.run(Attach { stream, peer_received: 0, say_hello: false, told: 0 }));
         Ok(channel)
     }
 }
@@ -484,7 +486,7 @@ async fn accept_channel(
         TorPolicy::Auto => true,
         _ => matches!(node.over_tor(peer, connection).await, Ok(Some(over_tor)) if policy.allows(over_tor)),
     };
-    let attach = Attach { stream, peer_received: received, say_hello: true };
+    let attach = Attach { stream, peer_received: received, say_hello: true, told: 0 };
     if !allowed {
         tracing::debug!(%peer, %protocol, ?policy, "refusing a channel on a connection the tor policy refuses");
         return refuse(attach.stream, peer, &node.meter).await;
@@ -897,8 +899,10 @@ struct Driver {
     /// Bytes of the DATA counted in `received`.
     received_bytes: u64,
     peer_fin: bool,
-    /// What we last told the peer we've consumed (ACK) or received (HELLO).
+    /// What we last told the peer our app has read (ACK or HELLO).
     acked_to_peer: u64,
+    /// Frames the peer resends after a resume that we already hold: dropped as they come.
+    skip: u64,
     reader_gone: bool,
     /// False once every writer handle is gone.
     outbound_open: bool,
@@ -960,6 +964,7 @@ impl Driver {
             received_bytes: 0,
             peer_fin: false,
             acked_to_peer: 0,
+            skip: 0,
             reader_gone: false,
             outbound_open: true,
             consumed,
@@ -1013,7 +1018,13 @@ impl Driver {
     /// Takes over `stream`: HELLO if we're the acceptor, then resend what the peer is missing.
     async fn attach(&mut self, attach: Attach) -> std::io::Result<Link> {
         let (read, write) = attach.stream.split();
-        (self.acked_to_peer, self.bytes_acked_to_peer) = (self.received, self.received_bytes);
+        // HELLO says what our app has read, not what we hold: the peer gets credit only for what
+        // was read, so resuming never lets it send past the window. It resends the rest, and we
+        // drop the copies of what we already hold (`skip`).
+        let consumed = (self.consumed.count.load(Ordering::Relaxed), self.consumed.bytes.load(Ordering::Relaxed));
+        let told = if attach.say_hello { consumed.0 } else { attach.told };
+        (self.acked_to_peer, self.bytes_acked_to_peer) = (told, consumed.1);
+        self.skip = self.received.saturating_sub(told);
         self.drop_acked(attach.peer_received);
         let (frames_tx, frames) = mpsc::unbounded_channel();
         let (peer, meter) = (self.peer, self.node.meter.clone());
@@ -1057,7 +1068,7 @@ impl Driver {
         });
         let link = Link { write: Some(write_tx), frames, reader, _alive: alive };
         if attach.say_hello {
-            link.send(Frame::Hello { id: self.id, received: self.received })?;
+            link.send(Frame::Hello { id: self.id, received: told })?;
         }
         for sent in &self.unacked {
             link.send(match sent {
@@ -1160,6 +1171,11 @@ impl Driver {
 
     /// Handles one frame from the peer; `Some` ends the stream.
     async fn on_frame(&mut self, frame: Frame, link: &mut Link) -> std::io::Result<Option<Pumped>> {
+        if self.skip > 0 && matches!(frame, Frame::Data(_) | Frame::Skip(_) | Frame::Fin) {
+            // A resend of what we held when the stream was resumed.
+            self.skip -= 1;
+            return Ok(None);
+        }
         match frame {
             Frame::Data(message) => {
                 self.received += 1;
@@ -1274,7 +1290,7 @@ impl Driver {
     /// has caught up.
     async fn ack(&mut self, link: &mut Link) -> std::io::Result<()> {
         let (consumed, bytes) = (self.consumed.count.load(Ordering::Relaxed), self.consumed.bytes.load(Ordering::Relaxed));
-        // After a resume, `acked_to_peer` is what we had received, which the app may not have read yet.
+        // `acked_to_peer` may trail what the app has read: after a resume it is what our HELLO said.
         let half = consumed.saturating_sub(self.acked_to_peer) >= WINDOW as u64 / 2
             || bytes.saturating_sub(self.bytes_acked_to_peer) >= WINDOW_BYTES as u64 / 2;
         if consumed > self.acked_to_peer && (half || consumed == self.received) {
@@ -1294,8 +1310,10 @@ impl Driver {
         let mut tries = 0u32;
         loop {
             let node = self.node.clone();
+            // What our app has read (see `attach`).
+            let consumed = self.consumed.count.load(Ordering::Relaxed);
             let (peer, protocol, id, received, opener, policy) =
-                (self.peer, self.protocol.clone(), self.id, self.received, self.opener, self.policy);
+                (self.peer, self.protocol.clone(), self.id, consumed, self.opener, self.policy);
             let attempt = async move {
                 if tries > 0 {
                     crate::rt::sleep(RETRY).await;
@@ -1358,7 +1376,7 @@ async fn reopen(
     write_frame(&mut stream, &Frame::Hello { id, received }, peer, &node.meter).await.map_err(|e| retry(&e))?;
     match handshake(&mut stream, peer, &node.meter).await.map_err(|e| retry(&e))? {
         Some(Frame::Hello { id: theirs, received: peer_received }) if theirs == id => {
-            Ok(Attach { stream, peer_received, say_hello: false })
+            Ok(Attach { stream, peer_received, say_hello: false, told: received })
         }
         // The peer has forgotten the channel (it ended there, or the peer restarted).
         Some(Frame::Reset) => Err(Reopen::Fatal(CloseReason::Reset)),

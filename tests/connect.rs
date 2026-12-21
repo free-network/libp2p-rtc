@@ -356,6 +356,40 @@ async fn a_dropped_raw_stream_is_an_error_for_the_peer() {
     }
 }
 
+/// Resuming doesn't hand the sender credit for messages the peer's app hasn't read: however often
+/// the channel resumes, the reader holds at most a window. Found by the chaos lab
+/// (plans/chaos-net.md): each resume let the sender push another window on top.
+#[tokio::test(flavor = "multi_thread")]
+async fn resuming_never_lets_the_peer_send_past_the_window() {
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let mut a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+    let sending = tokio::spawn(async move {
+        for i in 0u32..64 {
+            a_ch.send(&i.to_be_bytes()).await.unwrap();
+        }
+        a_ch
+    });
+    // B's app reads nothing while the connection breaks, again and again.
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        a.disconnect(b.peer_id()).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let unread = b.flow().channels.iter().map(|c| c.unread).max().unwrap();
+    assert!(unread <= 2 * libp2p_rtc::WINDOW as u64 + 1, "B holds {unread} unread frames");
+    // Everything still arrives, once and in order.
+    for i in 0u32..64 {
+        assert_eq!(timeout(T, b_ch.recv()).await.unwrap().unwrap().unwrap(), i.to_be_bytes(), "message {i}");
+    }
+    let mut a_ch = timeout(T, sending).await.unwrap().unwrap();
+    a_ch.close().await.unwrap();
+    assert_eq!(timeout(T, b_ch.recv()).await.unwrap().unwrap(), None);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn channels_resume_after_the_connection_breaks() {
     let (a, _a_events) = Node::start(config()).await.unwrap();

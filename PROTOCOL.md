@@ -428,7 +428,7 @@ The stream carries frames of the form `u8 type | u32 BE length | body`:
 
 | type | body |
 |---|---|
-| `0` HELLO | `[u8; 16] channel id | u64 BE frames received` |
+| `0` HELLO | `[u8; 16] channel id | u64 BE frames read` |
 | `1` DATA | one message, at most 16 MiB |
 | `2` ACK | `u64 BE` count of frames the receiving app has read |
 | `3` FIN | empty: the sender sends no more DATA on this channel |
@@ -465,9 +465,13 @@ punching), both sides keep the channel state for 60 s and tell their sessions `s
 
 1. Each side reconnects to the other: on addresses it knows, then through discovery.
 2. Only the side that originally opened the channel opens a new stream. Its HELLO carries the same
-   channel id and its count of frames received.
+   channel id and its count of frames its app has read (as an ACK would), not of frames received.
 3. The acceptor matches the id (and the peer), replies with its own HELLO, and both sides resend
-   every frame after the other's count. Sessions are told `resumed`.
+   every frame after the other's count. Sessions are told `resumed`. Frames a side received but
+   its app hasn't read yet come again; it drops those copies. So a HELLO, like an ACK, gives the
+   sender credit only for what was read, and however often a channel resumes, a reader holds at
+   most a window. (Nodes from before this counted frames received, which let the sender send
+   another window with each resume; their HELLO still works with these, both ways.)
 4. A HELLO with an unknown id and a non-zero count is answered with RESET, and the channel closes
    with `reset`. This happens when the peer restarted or the channel already ended there.
 5. After 60 s without resuming, the channel closes with `resume_timeout`.

@@ -483,15 +483,16 @@ sequenceDiagram
   participant O as Opener
   participant A as Acceptor
   Note over O,A: stream breaks: both keep state 60 s, "stalled"
-  O->>A: reconnect, new stream: HELLO {same id, frames received}
+  O->>A: reconnect, new stream: HELLO {same id, frames its app read}
   A->>O: HELLO {its count}
-  Note over O,A: resend frames after the other's count, "resumed"
+  Note over O,A: resend frames after the other's count, "resumed"<br/>(copies of what a side holds unread are dropped)
 ```
 
 <style scoped>img[alt="diagram"] { --dh: 290px; }</style>
 
 Reconnecting tries known addresses, then discovery. Only the opener opens the new stream.
 
+- HELLO counts what the app *read*, like an ACK: resuming never hands the sender credit for unread frames, so a reader holds at most a window however often it resumes.
 - Unknown id with a non-zero count → RESET (the peer restarted).
 - yamux doesn't wake streams of a connection we closed ourselves, so on every connection close each channel writes a repeated ACK: a dead stream fails at once and stalls.
 
