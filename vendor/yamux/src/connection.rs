@@ -908,6 +908,11 @@ impl<T> Active<T> {
     fn drop_all_streams(&mut self) {
         for (id, s) in self.streams.drain() {
             let mut shared = s.lock();
+            // Patched for libp2p-rtc (PATCHED.md): the connection went away under a stream that
+            // could still be read; that isn't the remote finishing it.
+            if shared.state().can_read() {
+                shared.reset = true;
+            }
             shared.update_state(self.id, id, State::Closed);
             if let Some(w) = shared.reader.take() {
                 w.wake()

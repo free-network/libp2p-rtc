@@ -353,6 +353,17 @@ async fn a_dropped_raw_stream_is_an_error_for_the_peer() {
         let mut rest = Vec::new();
         let end = timeout(T, b_stream.read_to_end(&mut rest)).await.unwrap();
         assert!(end.is_err(), "{transport}: a clean end ({end:?}) after {} bytes of an abandoned stream", rest.len());
+
+        // The connection going away under an open stream is no clean end either.
+        let mut a_stream = timeout(T, a.open_raw(b.peer_id(), "/test/raw/1")).await.unwrap().unwrap();
+        a_stream.write_all(b"the first half").await.unwrap();
+        a_stream.flush().await.unwrap();
+        let mut b_stream = timeout(T, b_in.next()).await.unwrap().unwrap();
+        timeout(T, b_stream.read_exact(&mut first)).await.unwrap().unwrap();
+        a.disconnect(b.peer_id()).await.unwrap();
+        let end = timeout(T, b_stream.read_to_end(&mut rest)).await.unwrap();
+        assert!(end.is_err(), "{transport}: a clean end ({end:?}) when the connection closed");
+        drop(a_stream);
     }
 }
 
