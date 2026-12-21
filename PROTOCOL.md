@@ -483,7 +483,8 @@ punching), both sides keep the channel state for 60 s and tell their sessions `s
 yamux doesn't wake the streams of a connection the local node closed itself, which is what
 happens to the relayed connection after a hole punch. So whenever a connection to a peer closes,
 each channel to that peer writes a repeated ACK. On a dead stream that write fails, and the
-channel stalls right away.
+channel stalls right away. A channel also writes one as soon as it has a stream (opened or
+resumed): a connection that closed before it was listening is caught too.
 
 ## Node behaviour
 

@@ -1123,7 +1123,10 @@ impl Driver {
             (resumable.closed.subscribe(), resumable.going_away.subscribe())
         };
         let latest = self.latest.clone();
-        if let Err(e) = self.pull_latest(&mut link).await {
+        // A connection that closed before we subscribed (while the stream was being opened or
+        // resumed) told nobody: probe the stream once now, like on a `closed` event.
+        let probed = link.send(Frame::Ack(self.acked_to_peer));
+        if let Err(e) = probed.and(self.pull_latest(&mut link).await) {
             tracing::debug!(peer = %self.peer, error = %e, "channel stream broke");
             return Pumped::Lost;
         }
