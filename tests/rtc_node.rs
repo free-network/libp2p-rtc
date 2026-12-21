@@ -293,6 +293,61 @@ async fn apps_talk_through_two_nodes_and_admin_turns_on_relaying() {
     assert_eq!(file["is-relay"], true);
 }
 
+/// Waits for `n` frames of send credit on `ch`, however the node batches them.
+async fn credits(client: &mut Client, ch: u64, n: u64) {
+    let mut got = 0;
+    while got < n {
+        got += client.event("credit", Some(ch)).await["messages"].as_u64().unwrap();
+    }
+    assert_eq!(got, n);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn receive_credit_makes_the_peer_wait_for_a_slow_client() {
+    let (a, b) = (NodeProc::start("credit-a"), NodeProc::start("credit-b"));
+    let (mut wa, mut wb) = (Client::new(a.ws, "").await, Client::new(b.ws, "").await);
+    let a_hello = wa.request(json!({ "op": "hello", "version": 1 })).await;
+    let b_hello = wb.request(json!({ "op": "hello", "version": 1, "recvCredit": true })).await;
+    assert_eq!((&a_hello["limits"]["recvCredit"], &b_hello["limits"]["recvCredit"]), (&Value::Null, &json!(true)));
+    wb.request(json!({ "op": "register", "protocol": ECHO })).await;
+    let opened = wa.request(json!({ "op": "open", "peer": b_hello["peerId"], "protocol": ECHO, "hint": b_hello["hint"] })).await;
+    let ch_a = opened["ch"].as_u64().unwrap();
+    let ch_b = wb.event("incoming", None).await["ch"].as_u64().unwrap();
+    // Credit only comes back: a fresh channel has its whole window. A's session never asked.
+    assert_eq!(wb.try_request(json!({ "op": "credit", "ch": ch_b, "messages": 1 })).await["err"]["code"], "bad_request");
+    assert_eq!(wa.try_request(json!({ "op": "credit", "ch": ch_a, "messages": 1 })).await["err"]["code"], "bad_request");
+
+    // A sends three windows. B's client gets the first; the second waits unread in the channel's
+    // window, so the third never enters it and its credit doesn't come back.
+    credits(&mut wa, ch_a, 16).await;
+    for i in 0..48u8 {
+        if i > 0 && i % 16 == 0 {
+            credits(&mut wa, ch_a, 16).await;
+        }
+        wa.send(ch_a, &[i]).await;
+    }
+    for i in 0..16u8 {
+        assert_eq!(wb.data(ch_b).await, [i]);
+    }
+    let quiet = Duration::from_millis(500);
+    while let Ok(message) = timeout(quiet, wb.ws.next()).await {
+        assert!(!matches!(message, Some(Ok(Message::Binary(_)))), "a frame without receive credit");
+    }
+    while let Ok(message) = timeout(quiet, wa.ws.next()).await {
+        let text = message.unwrap().unwrap().into_text().unwrap();
+        assert_ne!(serde_json::from_str::<Value>(&text).unwrap()["ev"], "credit", "credit for a message the peer has no room for");
+    }
+
+    // B's client returns credit as it reads, and everything moves again.
+    for window in 1..3u8 {
+        wb.request(json!({ "op": "credit", "ch": ch_b, "messages": 16 })).await;
+        for i in 0..16 {
+            assert_eq!(wb.data(ch_b).await, [window * 16 + i]);
+        }
+    }
+    credits(&mut wa, ch_a, 16).await;
+}
+
 fn hint_addrs(hint: &Value) -> Vec<String> {
     let (_, addrs) = libp2p_rtc::decode_hint(hint.as_str().unwrap()).unwrap();
     addrs.iter().map(ToString::to_string).collect()

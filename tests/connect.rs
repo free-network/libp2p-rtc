@@ -395,6 +395,32 @@ async fn unread_bytes_are_bounded_as_well_as_messages() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_sends_past_the_window_is_reset() {
+    use futures::AsyncWriteExt;
+    use libp2p_rtc::{ChannelState, CloseReason};
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+
+    // A speaks the wire format by hand and ignores the window: HELLO, then 40 messages while B
+    // reads none (16, a SKIP before each and FIN are the most an honest sender has in flight).
+    let mut a_stream = timeout(T, a.open_raw(b.peer_id(), FILES)).await.unwrap().unwrap();
+    let mut bytes = vec![0, 0, 0, 0, 24];
+    bytes.extend_from_slice(&[7; 24][..16]);
+    bytes.extend_from_slice(&0u64.to_be_bytes());
+    for i in 0..40u8 {
+        bytes.extend_from_slice(&[1, 0, 0, 0, 1, i]);
+    }
+    a_stream.write_all(&bytes).await.unwrap();
+    a_stream.flush().await.unwrap();
+
+    let b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+    let end = timeout(T, b_ch.state().wait_for(|s| matches!(s, ChannelState::Closed(_)))).await.unwrap().unwrap().clone();
+    assert!(matches!(end, ChannelState::Closed(Some(CloseReason::Protocol(_)))), "{end:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn peers_learn_that_a_node_shuts_down_or_restarts() {
     use libp2p_rtc::{CloseReason, Error};
     let (b, _b_events) = Node::start(config()).await.unwrap();

@@ -470,7 +470,7 @@ One libp2p stream per channel, so libp2p negotiates the protocol. Frames: `u8 ty
 | `5` SKIP | `u64`: the sender dropped this many here (live) |
 | `6` GOAWAY | `u8` restarting: the sender's node is stopping, the channel ends now |
 
-- ACK means *read by the app*, not *arrived*: the **window: 16 frames, 4 MiB** bounds memory on both sides (a bigger message goes alone).
+- ACK means *read by the app*, not *arrived*: the **window: 16 frames, 4 MiB** bounds memory on both sides (a bigger message goes alone). A sender past it gets RESET.
 - `raw` framing: the stream's bytes as they are, for other libp2p implementations. No resumption.
 - `live` (`send_latest`): sends never wait; when the peer is behind, the **oldest unsent** are dropped and it gets a `gap`.
 
@@ -561,8 +561,8 @@ flowchart LR
 ← {"ev":"stalled","ch":1}   ← {"ev":"resumed","ch":1}   // hole punched, now direct
 ```
 
-- Requests: `hello`, `register`, `open`, `close`, `reset`, `publish`, `subscribe`, `set_header`, `status`, `graph`, `get_node_hint`.
-- **Flow control:** client → node by credit (16 frames per channel; sending without credit closes the session); node → client by WebSocket backpressure.
+- Requests: `hello`, `register`, `open`, `credit`, `close`, `reset`, `publish`, `subscribe`, `set_header`, `status`, `graph`, `get_node_hint`.
+- **Flow control:** client → node by credit (16 frames per channel; sending without credit closes the session); node → client by WebSocket backpressure, or with `hello`'s `recvCredit` by credit the client returns as it reads (16 frames; the peer's sends wait for it).
 - Dialling, reservations, credit and disconnects aren't requests: the node handles them.
 
 ---

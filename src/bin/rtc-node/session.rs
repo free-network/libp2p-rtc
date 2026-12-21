@@ -13,7 +13,7 @@ use libp2p_rtc::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::AbortHandle;
 
 use crate::App;
@@ -173,6 +173,8 @@ enum WriteCmd {
 struct ChanEntry {
     tx: mpsc::Sender<WriteCmd>,
     credit: usize,
+    /// Frames the client will take (`recvCredit` sessions); `None` where the node sends freely.
+    recv: Option<Arc<Semaphore>>,
     reader: AbortHandle,
     /// Raw streams: whether reading and writing are done.
     raw: Option<(bool, bool)>,
@@ -238,6 +240,8 @@ struct Session {
     protocols: HashMap<String, Vec<AbortHandle>>,
     next_ch: u32,
     hello: bool,
+    /// `hello` asked for receive credit: channels send the client only what it has credit for.
+    recv_credit: bool,
 }
 
 pub async fn run(socket: WebSocket, app: Arc<App>, version: u8, client: Client) {
@@ -270,6 +274,7 @@ pub async fn run(socket: WebSocket, app: Arc<App>, version: u8, client: Client) 
         protocols: HashMap::new(),
         next_ch: 1,
         hello: false,
+        recv_credit: false,
     };
     let mut events: Option<tokio::sync::broadcast::Receiver<Arc<str>>> = None;
 
@@ -400,12 +405,16 @@ impl Session {
                 if self.hello {
                     return Err(api_error("bad_request", "hello was already sent"));
                 }
-                let limits = json!({ "maxMessage": MAX_MESSAGE, "window": WINDOW, "windowBytes": WINDOW_BYTES });
+                self.recv_credit = match request.get("recvCredit") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(on)) => *on,
+                    Some(_) => return Err(api_error("bad_request", "recvCredit must be a boolean")),
+                };
                 if self.version == 1 {
                     self.regular = Some(Regular { node: node.clone(), policy: TorPolicy::Auto });
                     self.hello = true;
                     let hint = self.app.hint.borrow().clone();
-                    let ok = json!({ "peerId": node.peer_id().to_string(), "hint": hint, "limits": limits });
+                    let ok = json!({ "peerId": node.peer_id().to_string(), "hint": hint, "limits": self.limits() });
                     self.reply(id, ok).await;
                     return Ok(());
                 }
@@ -524,6 +533,18 @@ impl Session {
                 entry.tx.try_send(WriteCmd::Header(header)).map_err(|_| api_error("no_credit", "channel queue is full"))?;
                 self.reply(id, json!({})).await;
             }
+            "credit" => {
+                let ch = request.get("ch").and_then(Value::as_u64).ok_or_else(|| api_error("bad_request", "missing ch"))? as u32;
+                let n = request.get("messages").and_then(Value::as_u64).ok_or_else(|| api_error("bad_request", "missing messages"))?;
+                let entry = self.channels.get(&ch).ok_or_else(|| api_error("unknown_channel", ch))?;
+                let recv = entry.recv.as_ref().ok_or_else(|| api_error("bad_request", format!("channel {ch} has no receive credit")))?;
+                // Credit only comes back, so it never passes the window it started with.
+                if n == 0 || n > (WINDOW - recv.available_permits().min(WINDOW)) as u64 {
+                    return Err(api_error("bad_request", format!("credit beyond the window of {WINDOW}")));
+                }
+                recv.add_permits(n as usize);
+                self.reply(id, json!({})).await;
+            }
             "close" | "reset" => {
                 let ch = request.get("ch").and_then(Value::as_u64).ok_or_else(|| api_error("bad_request", "missing ch"))? as u32;
                 let entry = self.channels.get(&ch).ok_or_else(|| api_error("unknown_channel", ch))?;
@@ -584,6 +605,15 @@ impl Session {
         Ok((regular, onion_only))
     }
 
+    /// The `hello` reply's `limits`; `recvCredit` confirms that the session asked for it.
+    fn limits(&self) -> Value {
+        let mut limits = json!({ "maxMessage": MAX_MESSAGE, "window": WINDOW, "windowBytes": WINDOW_BYTES });
+        if self.recv_credit {
+            limits["recvCredit"] = true.into();
+        }
+        limits
+    }
+
     /// Sets up the identities a v2/v3 session asked for; the `hello` reply.
     async fn open_identities(&mut self, regular: Option<bool>, onion_only: bool) -> Result<Value, ApiError> {
         let node = self.app.node.clone();
@@ -593,7 +623,7 @@ impl Session {
         }
         self.hello = true;
         let mut ok = self.identities().await?;
-        ok["limits"] = json!({ "maxMessage": MAX_MESSAGE, "window": WINDOW, "windowBytes": WINDOW_BYTES });
+        ok["limits"] = self.limits();
         Ok(ok)
     }
 
@@ -910,17 +940,20 @@ impl Session {
         // The window plus room for close and reset.
         let (tx, rx) = mpsc::channel(WINDOW + 2);
         let (out, ctl) = (self.out.clone(), self.ctl.clone());
+        // Subscriptions drop frames for whoever is behind, so nobody waits for their client.
+        let recv = (self.recv_credit && !subscription && !publication).then(|| Arc::new(Semaphore::new(WINDOW)));
+        let recv_credit = recv.clone();
         let (reader, raw) = match opened {
             Opened::Messages(channel, live) => {
                 let state = channel.state();
                 let (reader, writer) = channel.split();
                 tokio::spawn(write_messages(ch, writer, live, rx, ctl.clone()));
-                (tokio::spawn(read_messages(ch, reader, state, out, ctl)).abort_handle(), None)
+                (tokio::spawn(read_messages(ch, reader, state, recv_credit, out, ctl)).abort_handle(), None)
             }
             Opened::Raw(stream) => {
                 let (read, write) = stream.split();
                 tokio::spawn(write_raw(ch, write, rx, ctl.clone()));
-                (tokio::spawn(read_raw(ch, read, out, ctl)).abort_handle(), Some((false, false)))
+                (tokio::spawn(read_raw(ch, read, recv_credit, out, ctl)).abort_handle(), Some((false, false)))
             }
             Opened::Publication(publication) => {
                 let (tickets, subscribers) = (publication.tickets(), publication.subscribers());
@@ -936,7 +969,7 @@ impl Session {
         let _purpose = purpose.map(|p| tagger.tag(peer, p));
         // A subscription is receive-only: no credit, so sending on it is a protocol error.
         let credit = if subscription { 0 } else { WINDOW };
-        self.channels.insert(ch, ChanEntry { tx, credit, reader, raw, publication, _open: OpenChannel::new(), _purpose });
+        self.channels.insert(ch, ChanEntry { tx, credit, recv, reader, raw, publication, _open: OpenChannel::new(), _purpose });
         if credit > 0 {
             self.send_json(json!({ "ev": "credit", "ch": ch, "messages": credit })).await;
         }
@@ -1045,18 +1078,35 @@ async fn write_messages(ch: u32, mut writer: libp2p_rtc::ChannelWriter, live: bo
     writer.reset();
 }
 
+/// Waits until the client has receive credit, if its session uses it. Only the channel's reader
+/// takes credit, so what this saw is still there when the reader spends it.
+async fn recv_credit(credit: &Option<Arc<Semaphore>>) {
+    if let Some(credit) = credit {
+        drop(credit.acquire().await);
+    }
+}
+
+fn spend(credit: &Option<Arc<Semaphore>>) {
+    if let Some(credit) = credit {
+        credit.forget_permits(1);
+    }
+}
+
 async fn read_messages(
     ch: u32,
     mut reader: libp2p_rtc::ChannelReader,
     mut state: tokio::sync::watch::Receiver<ChannelState>,
+    credit: Option<Arc<Semaphore>>,
     out: mpsc::Sender<Message>,
     ctl: mpsc::UnboundedSender<Ctl>,
 ) {
     let mut eof = false;
     loop {
         tokio::select! {
-            message = reader.recv_frame(), if !eof => match message {
+            // Without credit nothing is read, so nothing is acknowledged and the peer's sends wait.
+            message = async { recv_credit(&credit).await; reader.recv_frame().await }, if !eof => match message {
                 Ok(Some(Frame::Data(message))) => {
+                    spend(&credit);
                     if out.send(frame(ch, &message)).await.is_err() {
                         return;
                     }
@@ -1087,7 +1137,8 @@ async fn read_messages(
             }
         }
     }
-    // Deliver what arrived before the channel ended.
+    // Deliver what arrived before the channel ended, without waiting for credit: `closed` must
+    // come even if the client returns none.
     while !eof {
         match reader.recv_frame().await {
             Ok(Some(Frame::Data(message))) => {
@@ -1231,15 +1282,18 @@ async fn write_raw(ch: u32, mut write: futures::io::WriteHalf<RawStream>, mut rx
     }
 }
 
-async fn read_raw(ch: u32, mut read: futures::io::ReadHalf<RawStream>, out: mpsc::Sender<Message>, ctl: mpsc::UnboundedSender<Ctl>) {
+async fn read_raw(ch: u32, mut read: futures::io::ReadHalf<RawStream>, credit: Option<Arc<Semaphore>>, out: mpsc::Sender<Message>, ctl: mpsc::UnboundedSender<Ctl>) {
     let mut buf = vec![0u8; RAW_CHUNK];
     let error = loop {
+        // Without credit the stream isn't read, and libp2p's flow control stops the peer.
+        recv_credit(&credit).await;
         match read.read(&mut buf).await {
             Ok(0) => {
                 let _ = out.send(event(json!({ "ev": "eof", "ch": ch }))).await;
                 break None;
             }
             Ok(n) => {
+                spend(&credit);
                 if out.send(frame(ch, &buf[..n])).await.is_err() {
                     return;
                 }

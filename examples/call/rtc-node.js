@@ -65,7 +65,7 @@ export class RtcNode extends EventTarget {
           const auth = code ? { code } : load() ? { token: load() } : null;
           // Calls go over clearnet only: Tor is too slow for live media.
           let hello = await this.request('hello', {
-            version: 3, regular: { tor: false }, app, scopes, auth,
+            version: 3, regular: { tor: false }, app, scopes, auth, recvCredit: true,
             returnTo: location.origin + location.pathname + location.search, state,
           });
           if (hello.challenge) {
@@ -139,7 +139,9 @@ export class RtcNode extends EventTarget {
   }
 
   #channel(id, peer, protocol) {
-    const channel = new Channel(this.#ws, (op, params) => this.request(op, params), id, peer, protocol);
+    // Older nodes don't know receive credit, and send as fast as the WebSocket takes it.
+    const window = this.limits.recvCredit ? this.limits.window : 0;
+    const channel = new Channel(this.#ws, (op, params) => this.request(op, params), id, peer, protocol, window);
     this.#channels.set(id, channel);
     return channel;
   }
@@ -171,7 +173,7 @@ export class RtcNode extends EventTarget {
         break;
       }
       case 'credit': channel?._credit(msg.messages); break;
-      case 'eof': channel?._event('eof'); break;
+      case 'eof': channel?._eof(); break;
       case 'stalled': channel?._event('stalled'); break;
       case 'resumed': channel?._event('resumed'); break;
       case 'closed':
@@ -193,21 +195,57 @@ export class RtcNode extends EventTarget {
 /**
  * One channel. Events: `message` (detail: Uint8Array), `eof`, `stalled`, `resumed`, `credit`,
  * `closed` (detail: null or {code, message}).
+ *
+ * `message` events come as fast as the peer sends. To make the peer wait for a slow consumer,
+ * read `readable` instead.
  */
 export class Channel extends EventTarget {
   #ws;
   #request;
   #queue = [];
+  /** Receive credit to return to the node, and the window it's returned in halves of. */
+  #owed = 0;
+  #window;
+  #readable = null;
+  /** `readable` only: messages not read yet, what ended them, and the read waiting for one. */
+  #inbox = [];
+  #ended = null;
+  #wake = null;
   credit = 0;
   closed = false;
 
-  constructor(ws, request, id, peer, protocol) {
+  constructor(ws, request, id, peer, protocol, window = 0) {
     super();
     this.#ws = ws;
     this.#request = request;
     this.id = id;
     this.peer = peer;
     this.protocol = protocol;
+    this.#window = window;
+  }
+
+  /**
+   * The channel's messages as a ReadableStream of Uint8Arrays, instead of `message` events: the
+   * node sends only what has been read, plus a window, so the peer's sends wait for a slow
+   * reader. Take it before the first message arrives (right after `open`, or in the `register`
+   * handler). Cancelling it resets the channel.
+   */
+  get readable() {
+    this.#readable ??= new ReadableStream({
+      pull: async (controller) => {
+        if (!this.#inbox.length && !this.#ended) await new Promise((resolve) => { this.#wake = resolve; });
+        if (this.#inbox.length) {
+          controller.enqueue(this.#inbox.shift());
+          this.#consumed();
+        } else if (this.#ended.error) {
+          controller.error(new RtcError(this.#ended.error));
+        } else {
+          controller.close();
+        }
+      },
+      cancel: () => this.reset(),
+    }, { highWaterMark: 0 });
+    return this.#readable;
   }
 
   /** Sends now if there's credit; `false` if not (the caller drops or retries). */
@@ -261,7 +299,31 @@ export class Channel extends EventTarget {
   }
 
   _message(bytes) {
+    if (this.#readable) {
+      this.#inbox.push(bytes);
+      this.#wake?.();
+      return;
+    }
     this.dispatchEvent(new CustomEvent('message', { detail: bytes }));
+    this.#consumed();
+  }
+
+  /** Returns a read message's credit to the node, half a window at a time. */
+  #consumed() {
+    if (!this.#window || this.closed || ++this.#owed < this.#window / 2) return;
+    this.#request('credit', { ch: this.id, messages: this.#owed }).catch(() => {});
+    this.#owed = 0;
+  }
+
+  _eof() {
+    this.#end({});
+    this._event('eof');
+  }
+
+  /** `readable` ends after the messages it still holds. */
+  #end(how) {
+    this.#ended ??= how;
+    this.#wake?.();
   }
 
   _event(name) {
@@ -271,6 +333,7 @@ export class Channel extends EventTarget {
   _closed(error) {
     if (this.closed) return;
     this.closed = true;
+    this.#end({ error });
     this.dispatchEvent(new CustomEvent('closed', { detail: error || null }));
   }
 }

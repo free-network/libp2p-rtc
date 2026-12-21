@@ -66,7 +66,7 @@ back in any order. `hello` must be the first request; anything sent before it is
 
 | op | params | ok |
 |---|---|---|
-| `hello` | `version: 1` | `peerId`, `hint`, `limits: {maxMessage, window, windowBytes}` |
+| `hello` | `version: 1`, `recvCredit?` | `peerId`, `hint`, `limits: {maxMessage, window, windowBytes, recvCredit?}` |
 | `get_node_hint` | | `hint` |
 | `register` | `protocol`, `framing?`, `purpose?` | `{}` |
 | `unregister` | `protocol` | `{}` |
@@ -74,6 +74,7 @@ back in any order. `hello` must be the first request; anything sent before it is
 | `publish` | `relays?`, `via?`, `mirrors?` | `ch`, `ticket`: a live stream, send-only (see *Replicator streams*) |
 | `subscribe` | `ticket` | `ch`: a live stream, receive-only |
 | `set_header` | `ch`, `header` (base64) | `{}`: the publication's header (see *Replicator streams*) |
+| `credit` | `ch`, `messages` | `{}`: we've read this many frames of `ch` and take as many more (`recvCredit` sessions, see *Flow control*) |
 | `close` | `ch` | `{}`: half-close, we send nothing more |
 | `reset` | `ch` | `{}`: abort both directions |
 | `status` | | the node's `Status` (connections, reservations, traffic, relays) |
@@ -134,9 +135,20 @@ have to act on them.
   unread, though a larger message goes alone. Sending a frame without credit is a protocol error,
   and the node closes the session. A channel holds at most `window` frames from the client
   plus `window` unacknowledged messages.
-- **Node → client: no credit.** The node writes as fast as the client reads. A slow client stalls
+- **Node → client: no credit** by default. The node writes as fast as the client reads. A slow client stalls
   the WebSocket, the node stops reading streams, and libp2p's flow control pushes back on the
-  peers.
+  peers. That stalls every channel of the session, and never happens for a browser, which reads
+  its WebSocket however slow the page is: for those, receive credit.
+- **Node → client: receive credit**, for sessions whose `hello` (any version) says
+  `recvCredit: true`; the reply's `limits.recvCredit` is then `true` (older nodes leave it out and
+  send without credit). Each channel starts with `window` frames of receive credit, and each
+  binary frame the node sends on it takes one. The client returns credit with `credit` as its
+  app reads the frames, and never holds more than `window` (`bad_request` otherwise). Without
+  credit the node doesn't read the channel, so nothing is acknowledged and the peer's sends
+  wait; a `raw` stream isn't read, and libp2p's flow control stops the peer. Events (`gap`, `eof`
+  and the rest) take no credit, subscriptions have none (their relay drops frames for whoever is
+  behind), and what a channel still held when it was aborted comes without credit, before its
+  `closed`.
 
 ### Errors
 
@@ -427,7 +439,10 @@ The stream carries frames of the form `u8 type | u32 BE length | body`:
   (16) unacknowledged DATA frames holding at most `windowBytes` (4 MiB); a larger message goes
   out alone.
 - The receiver acknowledges frames once its app has *read* them, not on arrival. That way the
-  sender's window also bounds what waits unread at the receiver. It sends ACK at least every
+  sender's window also bounds what waits unread at the receiver. The receiver holds the sender
+  to it: DATA more than 33 frames (`window` DATA, a SKIP before each, FIN) or 16 MiB past what
+  it has acknowledged (or, on a new stream, said it received) is answered with RESET, and the
+  channel ends with `protocol_error`. It sends ACK at least every
   `window / 2` frames or `windowBytes / 2` bytes read, and as soon as its app has read everything that arrived.
 - The channel ends cleanly once both sides have sent FIN and had it acknowledged, and have
   acknowledged the other's FIN. Each side then closes its half of the stream.

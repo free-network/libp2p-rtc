@@ -804,6 +804,8 @@ struct Driver {
     base: u64,
     fin_queued: bool,
     received: u64,
+    /// Bytes of the DATA counted in `received`.
+    received_bytes: u64,
     peer_fin: bool,
     /// What we last told the peer we've consumed (ACK) or received (HELLO).
     acked_to_peer: u64,
@@ -818,7 +820,7 @@ struct Driver {
     latest: Arc<LatestQueue>,
     /// The app closed while `latest` still held messages: FIN goes once they're out.
     fin_after_latest: bool,
-    /// `consumed.bytes` when we last sent ACK.
+    /// The bytes of the DATA counted in `acked_to_peer`.
     bytes_acked_to_peer: u64,
     state: watch::Sender<ChannelState>,
     attach: mpsc::Receiver<Attach>,
@@ -852,6 +854,7 @@ impl Driver {
             base: 0,
             fin_queued: false,
             received: 0,
+            received_bytes: 0,
             peer_fin: false,
             acked_to_peer: 0,
             reader_gone: false,
@@ -904,7 +907,7 @@ impl Driver {
         if attach.say_hello {
             write_frame(&mut write, &Frame::Hello { id: self.id, received: self.received }, self.peer, &self.node.meter).await?;
         }
-        self.acked_to_peer = self.received;
+        (self.acked_to_peer, self.bytes_acked_to_peer) = (self.received, self.received_bytes);
         self.drop_acked(attach.peer_received);
         let (frames_tx, frames) = mpsc::unbounded_channel();
         let (peer, meter) = (self.peer, self.node.meter.clone());
@@ -1001,6 +1004,7 @@ impl Driver {
                     // Nobody will read what's queued: count it as consumed.
                     self.reader_gone = true;
                     self.consumed.count.store(self.received, Ordering::Relaxed);
+                    self.consumed.bytes.store(self.received_bytes, Ordering::Relaxed);
                     self.ack(&mut link).await
                 }
                 () = self.consumed.notify.notified() => self.ack(&mut link).await,
@@ -1030,6 +1034,15 @@ impl Driver {
         match frame {
             Frame::Data(message) => {
                 self.received += 1;
+                self.received_bytes += message.len() as u64;
+                // What an honest sender has unacknowledged: WINDOW messages, a SKIP before each,
+                // and FIN; in bytes WINDOW_BYTES, or one larger message alone.
+                if self.received - self.acked_to_peer > 2 * WINDOW as u64 + 1
+                    || self.received_bytes - self.bytes_acked_to_peer > MAX_MESSAGE as u64
+                {
+                    let _ = write_frame(&mut link.write, &Frame::Reset, self.peer, &self.node.meter).await;
+                    return Ok(Some(Pumped::Ended(CloseReason::Protocol("sent past the window".into()))));
+                }
                 if self.reader_gone || self.inbound.send(Inbound::Data(message)).is_err() {
                     // Like TCP: data for a closed reader resets the channel.
                     let _ = write_frame(&mut link.write, &Frame::Reset, self.peer, &self.node.meter).await;
