@@ -141,6 +141,17 @@ pub(crate) fn rank(addr: &Multiaddr) -> u8 {
     }
 }
 
+/// What to dial a peer on: its loopback and link-local addresses only if it has no other direct
+/// (public or private) one. Those reach a node on our own host, often one on the same port as the
+/// peer's (4001), even ourselves: its connection comes up first, with the wrong peer id, and
+/// fails the whole dial. Relay circuits don't count: one says nothing about where the peer is.
+pub(crate) fn dial_addrs(mut addrs: Vec<Multiaddr>) -> Vec<Multiaddr> {
+    if addrs.iter().any(|a| matches!(rank(a), 1 | 2)) {
+        addrs.retain(|a| rank(a) < 3);
+    }
+    addrs
+}
+
 /// A confirmed address that makes us reachable without a relay: public IPv4 or IPv6, a DNS name or
 /// an onion address. A private or CGNAT address doesn't count, though a LAN peer's AutoNAT or a
 /// double-NATed router's UPnP may confirm one.
@@ -353,6 +364,12 @@ mod tests {
         let signed = sign(&key, &picked);
         assert!(signed.len() < 8 * 1024, "{} bytes", signed.len());
         assert_eq!(rank(&"/ip4/192.168.1.2/tcp/1".parse().unwrap()), 2);
+        let addrs = |a: &[&str]| a.iter().map(|a| a.parse().unwrap()).collect::<Vec<Multiaddr>>();
+        let (loopback, public) = ("/ip4/127.0.0.1/udp/4001/quic-v1", "/ip4/198.51.100.11/udp/4001/quic-v1");
+        assert_eq!(dial_addrs(addrs(&[loopback, public, "/ip6/fe80::1/tcp/1"])), addrs(&[public]), "not ours to dial");
+        assert_eq!(dial_addrs(addrs(&[loopback])), addrs(&[loopback]), "a peer on this host");
+        let circuit = "/ip4/198.51.100.11/tcp/4001/p2p/12D3KooWK2pLqKQYZ4AEgZaQS9NV8fw3PTGn7n8ZvwnzHnTqpkSP/p2p-circuit";
+        assert_eq!(dial_addrs(addrs(&[circuit, loopback])), addrs(&[circuit, loopback]), "a circuit says nothing of where it is");
         assert_eq!(rank(&"/ip6/fe80::1/tcp/1".parse().unwrap()), 3);
         assert_eq!(rank(&"/dns4/example.com/tcp/1".parse().unwrap()), 1);
     }

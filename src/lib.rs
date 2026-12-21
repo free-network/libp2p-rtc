@@ -1902,6 +1902,7 @@ impl EventLoop {
                 let _ = reply.send(connections);
             }
             Command::Dial { peer, addrs, always, reply } => {
+                let addrs = discovery::dial_addrs(addrs);
                 if !self.swarm.is_connected(&peer)
                     && let Some(failed) = self.dial_failures.get(&peer)
                 {
@@ -2391,7 +2392,7 @@ impl EventLoop {
             .collect();
         let candidates = self.known_peers();
         for (peer, addrs) in mesh::pick(candidates, |p| skip.contains(p), budget, random_u64()) {
-            let opts = DialOpts::peer_id(peer).addresses(addrs).condition(PeerCondition::DisconnectedAndNotDialing).build();
+            let opts = DialOpts::peer_id(peer).addresses(discovery::dial_addrs(addrs)).condition(PeerCondition::DisconnectedAndNotDialing).build();
             match self.swarm.dial(opts) {
                 Ok(()) => {
                     tracing::debug!(%peer, "dialling for the mesh");

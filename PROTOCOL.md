@@ -417,7 +417,10 @@ reaches onion-only peers. Native nodes dial onion addresses themselves.
 
 ### `raw`
 
-The libp2p stream's bytes, unchanged. Half-close is the stream's half-close.
+The libp2p stream's bytes, unchanged. Half-close is the stream's half-close. A stream cut off
+before it was closed (`reset`, or its session ended) is reset, and its peer reads an error (`closed`
+with `io`), never a clean end of what arrived: on QUIC and on yamux alike (`vendor/libp2p-quic`,
+`vendor/yamux`).
 
 ### `messages`
 
@@ -628,7 +631,9 @@ three ways:
 To connect to a peer, the node tries the hint's addresses and those it already knows (including
 the DHT routing table). If that fails, it takes the cached flooded record or looks the peer up in
 the DHT, and dials what it finds. Relay circuits are dialled first, then public, private and
-loopback addresses; DCUtR upgrades a relayed connection to a direct one.
+loopback addresses; DCUtR upgrades a relayed connection to a direct one. Loopback and link-local
+addresses are left out when the peer has a public or private one: they'd reach a node on our own
+host (often on the same port, 4001), whose wrong peer id fails the whole dial.
 
 **Peer exchange** is a libp2p request-response protocol with CBOR bodies. The request is `null`.
 Nodes looking for mesh peers ask once per connection, on `/2` if the peer speaks it; every node
