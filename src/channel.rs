@@ -759,11 +759,32 @@ impl ChannelWriter {
     }
 }
 
-/// The current stream of a channel; its frames are read on a separate task.
+/// The current stream of a channel. Its frames are read and written on tasks of their own: a
+/// write can hang for as long as the connection takes to be found dead (the peer closed it, and
+/// the close didn't reach us, as over Tor), and the driver must still take the peer's resume.
 struct Link {
-    write: futures::io::WriteHalf<Stream>,
+    /// To the writer; `None` once our side is closed.
+    write: Option<mpsc::UnboundedSender<Frame>>,
     frames: mpsc::UnboundedReceiver<std::io::Result<Frame>>,
     reader: crate::rt::JoinHandle,
+    /// Dropped with the link: the writer then has `LINGER` to send what's queued.
+    _alive: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Link {
+    /// Queues `frame`; a write that fails comes back on `frames`. What the channel queues is
+    /// bounded by its window.
+    fn send(&self, frame: Frame) -> std::io::Result<()> {
+        match &self.write {
+            Some(tx) if tx.send(frame).is_ok() => Ok(()),
+            _ => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "channel stream closed")),
+        }
+    }
+
+    /// Closes our side once what's queued is out.
+    fn close(&mut self) {
+        self.write = None;
+    }
 }
 
 impl Drop for Link {
@@ -903,14 +924,32 @@ impl Driver {
 
     /// Takes over `stream`: HELLO if we're the acceptor, then resend what the peer is missing.
     async fn attach(&mut self, attach: Attach) -> std::io::Result<Link> {
-        let (read, mut write) = attach.stream.split();
-        if attach.say_hello {
-            write_frame(&mut write, &Frame::Hello { id: self.id, received: self.received }, self.peer, &self.node.meter).await?;
-        }
+        let (read, write) = attach.stream.split();
         (self.acked_to_peer, self.bytes_acked_to_peer) = (self.received, self.received_bytes);
         self.drop_acked(attach.peer_received);
         let (frames_tx, frames) = mpsc::unbounded_channel();
         let (peer, meter) = (self.peer, self.node.meter.clone());
+        let (write_tx, mut queue) = mpsc::unbounded_channel();
+        let (alive, gone) = tokio::sync::oneshot::channel::<()>();
+        // Weak: the reader ending (EOF) must still end `frames` while a write hangs.
+        let (errors, writer_meter) = (frames_tx.downgrade(), meter.clone());
+        crate::rt::spawn(async move {
+            let writing = std::pin::pin!(async move {
+                let mut write = write;
+                while let Some(frame) = queue.recv().await {
+                    write_frame(&mut write, &frame, peer, &writer_meter).await?;
+                }
+                write.close().await
+            });
+            let outcome = match futures::future::select(writing, gone).await {
+                futures::future::Either::Left((outcome, _)) => outcome,
+                // The link was dropped (ended, or moved to a new stream): what's queued gets a moment.
+                futures::future::Either::Right((_, writing)) => crate::rt::timeout(LINGER, writing).await.unwrap_or(Ok(())),
+            };
+            if let (Err(e), Some(errors)) = (outcome, errors.upgrade()) {
+                let _ = errors.send(Err(e));
+            }
+        });
         let reader = crate::rt::spawn(async move {
             let mut read = read;
             loop {
@@ -928,14 +967,16 @@ impl Driver {
                 }
             }
         });
-        let mut link = Link { write, frames, reader };
+        let link = Link { write: Some(write_tx), frames, reader, _alive: alive };
+        if attach.say_hello {
+            link.send(Frame::Hello { id: self.id, received: self.received })?;
+        }
         for sent in &self.unacked {
-            let frame = match sent {
+            link.send(match sent {
                 Sent::Data(message) => Frame::Data(message.clone()),
                 Sent::Skip(n) => Frame::Skip(*n),
                 Sent::Fin => Frame::Fin,
-            };
-            write_frame(&mut link.write, &frame, self.peer, &self.node.meter).await?;
+            })?;
         }
         Ok(link)
     }
@@ -972,7 +1013,7 @@ impl Driver {
         loop {
             if self.done() {
                 // Let the peer read our last ACK, then wait for it to close its side too.
-                let _ = link.write.close().await;
+                link.close();
                 let _ = crate::rt::timeout(LINGER, async { while link.frames.recv().await.is_some() {} }).await;
                 return Pumped::Done;
             }
@@ -993,10 +1034,10 @@ impl Driver {
                     None => return Pumped::Lost,
                 },
                 out = self.outbound.recv(), if self.outbound_open => match self.on_outbound(out) {
-                    Ok(Some(frame)) => write_frame(&mut link.write, &frame, self.peer, &self.node.meter).await,
+                    Ok(Some(frame)) => link.send(frame),
                     Ok(None) => Ok(()),
                     Err(reason) => {
-                        let _ = write_frame(&mut link.write, &Frame::Reset, self.peer, &self.node.meter).await;
+                        let _ = link.send(Frame::Reset);
                         return Pumped::Ended(reason);
                     }
                 },
@@ -1010,16 +1051,16 @@ impl Driver {
                 () = self.consumed.notify.notified() => self.ack(&mut link).await,
                 () = latest.notify.notified() => self.pull_latest(&mut link).await,
                 Ok(restarting) = async { going_away.wait_for(Option::is_some).await.map(|r| r.unwrap_or_default()) } => {
-                    let _ = write_frame(&mut link.write, &Frame::GoAway { restarting }, self.peer, &self.node.meter).await;
+                    let _ = link.send(Frame::GoAway { restarting });
                     // Until the peer has it and drops its end: closing the connection right away could lose it.
-                    let _ = link.write.close().await;
+                    link.close();
                     let _ = crate::rt::timeout(GOODBYE, async { while link.frames.recv().await.is_some() {} }).await;
                     return Pumped::Ended(CloseReason::Closed);
                 }
                 peer = closed.recv() => match peer {
                     // A repeated ACK changes nothing for the peer, and fails on a dead stream.
                     Ok(peer) if peer != self.peer => Ok(()),
-                    _ => write_frame(&mut link.write, &Frame::Ack(self.acked_to_peer), self.peer, &self.node.meter).await,
+                    _ => link.send(Frame::Ack(self.acked_to_peer)),
                 },
             };
             if let Err(e) = written {
@@ -1040,12 +1081,12 @@ impl Driver {
                 if self.received - self.acked_to_peer > 2 * WINDOW as u64 + 1
                     || self.received_bytes - self.bytes_acked_to_peer > MAX_MESSAGE as u64
                 {
-                    let _ = write_frame(&mut link.write, &Frame::Reset, self.peer, &self.node.meter).await;
+                    let _ = link.send(Frame::Reset);
                     return Ok(Some(Pumped::Ended(CloseReason::Protocol("sent past the window".into()))));
                 }
                 if self.reader_gone || self.inbound.send(Inbound::Data(message)).is_err() {
                     // Like TCP: data for a closed reader resets the channel.
-                    let _ = write_frame(&mut link.write, &Frame::Reset, self.peer, &self.node.meter).await;
+                    let _ = link.send(Frame::Reset);
                     return Ok(Some(Pumped::Ended(CloseReason::Reset)));
                 }
             }
@@ -1068,7 +1109,7 @@ impl Driver {
             Frame::Reset => return Ok(Some(Pumped::Ended(CloseReason::Reset))),
             Frame::GoAway { restarting } => return Ok(Some(Pumped::Ended(CloseReason::PeerShutdown { restarting }))),
             other => {
-                let _ = write_frame(&mut link.write, &Frame::Reset, self.peer, &self.node.meter).await;
+                let _ = link.send(Frame::Reset);
                 return Ok(Some(Pumped::Ended(CloseReason::Protocol(format!("unexpected {other:?}")))));
             }
         }
@@ -1123,16 +1164,16 @@ impl Driver {
                 if self.fin_after_latest {
                     self.fin_queued = true;
                     self.unacked.push_back(Sent::Fin);
-                    write_frame(&mut link.write, &Frame::Fin, self.peer, &self.node.meter).await?;
+                    link.send(Frame::Fin)?;
                 }
                 return Ok(());
             };
             if dropped > 0 {
                 self.unacked.push_back(Sent::Skip(dropped));
-                write_frame(&mut link.write, &Frame::Skip(dropped), self.peer, &self.node.meter).await?;
+                link.send(Frame::Skip(dropped))?;
             }
             self.unacked.push_back(Sent::Data(message.clone()));
-            write_frame(&mut link.write, &Frame::Data(message), self.peer, &self.node.meter).await?;
+            link.send(Frame::Data(message))?;
         }
         Ok(())
     }
@@ -1145,7 +1186,7 @@ impl Driver {
         let half = consumed.saturating_sub(self.acked_to_peer) >= WINDOW as u64 / 2
             || bytes.saturating_sub(self.bytes_acked_to_peer) >= WINDOW_BYTES as u64 / 2;
         if consumed > self.acked_to_peer && (half || consumed == self.received) {
-            write_frame(&mut link.write, &Frame::Ack(consumed), self.peer, &self.node.meter).await?;
+            link.send(Frame::Ack(consumed))?;
             (self.acked_to_peer, self.bytes_acked_to_peer) = (consumed, bytes);
         }
         Ok(())

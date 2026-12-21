@@ -587,3 +587,73 @@ async fn tor_policy_keeps_channels_off_connections_it_refuses() {
     a_ch.send(b"clearnet").await.unwrap();
     assert_eq!(b_ch.recv().await.unwrap().unwrap(), b"clearnet");
 }
+
+/// A TCP forwarder in front of `target`. `freeze()` stops every connection open so far without
+/// closing it: neither end hears from the other again, as with a Tor circuit that went quiet.
+/// Later connections are forwarded as usual.
+async fn freezable_proxy(target: std::net::SocketAddr) -> (Multiaddr, impl Fn()) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    async fn forward(mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpin, frozen: impl Fn() -> bool) {
+        let mut buf = vec![0u8; 16 * 1024];
+        while !frozen() {
+            match timeout(Duration::from_millis(50), from.read(&mut buf)).await {
+                Err(_) => continue,
+                Ok(Ok(0) | Err(_)) => return,
+                Ok(Ok(n)) if to.write_all(&buf[..n]).await.is_err() => return,
+                Ok(Ok(_)) => {}
+            }
+        }
+        // Both sockets stay open, and silent, for good.
+        std::future::pending::<()>().await;
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", listener.local_addr().unwrap().port()).parse().unwrap();
+    let (accepted, frozen_below) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (acc, frozen) = (accepted.clone(), frozen_below.clone());
+    tokio::spawn(async move {
+        while let Ok((inbound, _)) = listener.accept().await {
+            let index = acc.fetch_add(1, Ordering::SeqCst);
+            let outbound = tokio::net::TcpStream::connect(target).await.unwrap();
+            let ((ir, iw), (or, ow)) = (inbound.into_split(), outbound.into_split());
+            let (f1, f2) = (frozen.clone(), frozen.clone());
+            tokio::spawn(forward(ir, ow, move || index < f1.load(Ordering::SeqCst)));
+            tokio::spawn(forward(or, iw, move || index < f2.load(Ordering::SeqCst)));
+        }
+    });
+    (addr, move || frozen_below.store(accepted.load(Ordering::SeqCst), Ordering::SeqCst))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channels_resume_while_the_peer_is_stuck_writing_to_the_old_stream() {
+    // The peer that didn't break the connection (we closed it, e.g. moving off Tor) keeps
+    // sending into it, unaware, until yamux's window is full. It must still take the resume.
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    let b_tcp = tcp_addr(&b.listen_addrs().await.unwrap()).to_string();
+    let port: u16 = b_tcp.split("/tcp/").nth(1).unwrap().split('/').next().unwrap().parse().unwrap();
+    let (proxy, freeze) = freezable_proxy(([127, 0, 0, 1], port).into()).await;
+    a.dial(b.peer_id(), vec![proxy]).await.unwrap();
+    let mut a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+    b_ch.send(b"before").await.unwrap();
+    assert_eq!(timeout(T, a_ch.recv()).await.unwrap().unwrap().unwrap(), b"before");
+
+    freeze();
+    // 1 MiB, inside the channel's window but well past yamux's: B's writes hang.
+    let chunk = vec![7u8; 64 * 1024];
+    for _ in 0..16 {
+        b_ch.send(&chunk).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    a.disconnect(b.peer_id()).await.unwrap();
+
+    for i in 0..16 {
+        let m = timeout(T, a_ch.recv()).await.unwrap_or_else(|_| panic!("message {i} timed out: the channel didn't resume"));
+        assert_eq!(m.unwrap().unwrap(), chunk);
+    }
+}
