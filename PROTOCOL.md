@@ -681,6 +681,24 @@ that, the node's own pages count as same-origin, but only when loaded from an IP
 - `GET /admin/graph.svg` is the connection graph (the `graph` op's SVG), with reserved slots,
   credit and traffic. `GET /admin/graph` is a page that polls it; with an admin token, open it as
   `/admin/graph?token=<admin-token>`.
+- `GET /admin/flow` is flow control right now, cheap enough to poll every few seconds:
+  - `channels`: every open message channel of the node, each `{peer, protocol, opener, state,
+    unacked, unacked_bytes, latest_queued, unread, unread_bytes, resumes}`. `state` is `open`,
+    `stalled` (waiting to resume) or `closing`. `unacked` are messages sent (or waiting for the
+    window) that the peer's app hasn't read: at most 16, and 4 MiB in `unacked_bytes` (a larger
+    message alone). `latest_queued`: `live` messages held back while the window is full (at most
+    16). `unread`: frames received that the node's client hasn't taken; a peer can't send more
+    than 33 ahead (16 messages, a SKIP before each, FIN). `resumes`: times it moved to a new
+    stream.
+  - `replicate`: on a node that may relay with `replicate` on (it serves the streams while it relays), `{queued_bytes, max_queued,
+    queue_frames, queue_bytes, streams}`, each stream `{publisher, phase, subscribers}` (`phase`
+    `live`, `unpaid` or `away`; no stream ids), each subscriber `{peer, frames, bytes}` queued for
+    it. Otherwise (onion-only, `replicate` off, `is-relay` false, browsers) `null`.
+  - `sessions`: every WebSocket session, `{version, recvCredit, outQueued, outQueue, onion}`:
+    `outQueued` messages wait for the WebSocket, of at most `outQueue`; `onion` is a v2 session's
+    onion-only node's own `{channels, replicate}`, or `null`.
+
+  The web SDK's `flow()` returns the same `{channels, replicate}` for the browser's node.
 - `PUT /admin/trust/<id>` with `{"weight": 0..100}` trusts a peer to judge relays (0
   distrusts it), `DELETE` forgets it (`204`); saved to `trust.json` at once. Only here and in the file: no client-protocol
   request changes trust.

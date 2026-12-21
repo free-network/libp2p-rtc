@@ -52,6 +52,25 @@ export interface StartOptions {
 /** Whether a channel may run over Tor, as in rtc-node's protocol v2. */
 export type TorPolicy = 'auto' | 'never' | 'only';
 
+/** One channel's flow control, from `RtcNode.flow()`. */
+export interface ChannelFlow {
+  peer: string;
+  protocol: string;
+  /** We opened it. */
+  opener: boolean;
+  state: 'open' | 'stalled' | 'closing';
+  /** Messages sent that the peer's app hasn't read: at most 16, and 4 MiB (`unacked_bytes`). */
+  unacked: number;
+  unacked_bytes: number;
+  /** Messages `sendLatest` holds back while the window is full. */
+  latest_queued: number;
+  /** Frames received that our app hasn't read yet. */
+  unread: number;
+  unread_bytes: number;
+  /** Times it moved to a new stream. */
+  resumes: number;
+}
+
 const noTor = (what: string) => new RtcError({ code: 'tor_unavailable', message: `${what} needs Tor, which browsers don't have` });
 
 const SAVE_EVERY_MS = 30_000;
@@ -170,6 +189,12 @@ export class RtcNode extends EventTarget {
   /** Connections (with what each is for), reservations, traffic and known relays. */
   status<T>(): Promise<T> {
     return this.wasm.status();
+  }
+
+  /** Flow control right now: every channel's window (`unacked`, at most 16 messages / 4 MiB),
+   * what our app hasn't read yet (`unread`), and its resumes. Cheap enough to poll. */
+  flow(): { channels: ChannelFlow[]; replicate: null } {
+    return this.wasm.flow();
   }
 
   /** Buys `bytes` of credit from `relay` with proof-of-work, in a Web Worker; resolves to the

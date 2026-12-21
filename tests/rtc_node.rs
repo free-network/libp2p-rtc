@@ -338,6 +338,17 @@ async fn receive_credit_makes_the_peer_wait_for_a_slow_client() {
         assert_ne!(serde_json::from_str::<Value>(&text).unwrap()["ev"], "credit", "credit for a message the peer has no room for");
     }
 
+    // /admin/flow shows where it waits: A's window is full; B holds a window its client hasn't read.
+    let channel = |flow: &Value| flow["channels"].as_array().unwrap().iter().find(|c| c["protocol"] == ECHO).cloned().unwrap();
+    let (_, flow_a) = http(a.ws, "GET", "/admin/flow", None).await;
+    let (_, flow_b) = http(b.ws, "GET", "/admin/flow", None).await;
+    let (ca, cb) = (channel(&flow_a), channel(&flow_b));
+    assert_eq!((&ca["unacked"], &ca["opener"], &ca["state"]), (&json!(16), &json!(true), &json!("open")), "{flow_a}");
+    assert_eq!((&cb["unread"], &cb["unread_bytes"], &cb["unacked"]), (&json!(16), &json!(16), &json!(0)), "{flow_b}");
+    assert_eq!(flow_b["sessions"][0]["recvCredit"], true);
+    assert_eq!(flow_a["sessions"][0]["recvCredit"], false);
+    assert_eq!(flow_a["replicate"]["streams"], json!([]), "a node that may relay has the queues, empty");
+
     // B's client returns credit as it reads, and everything moves again.
     for window in 1..3u8 {
         wb.request(json!({ "op": "credit", "ch": ch_b, "messages": 16 })).await;
@@ -702,6 +713,13 @@ async fn apps_publish_a_stream_that_a_relay_copies_to_subscribers() {
     for i in 0..5u8 {
         assert_eq!(ws.data(ch_s).await, vec![i; 100]);
     }
+    // The relay's /admin/flow shows the stream, its subscriber, and queues within their limits.
+    let (_, flow) = http(relay.ws, "GET", "/admin/flow", None).await;
+    let replicate = &flow["replicate"];
+    assert_eq!((&replicate["max_queued"], &replicate["queue_frames"]), (&json!(64 * 1024 * 1024), &json!(32)), "{flow}");
+    let stream = &replicate["streams"][0];
+    assert_eq!((&stream["phase"], &stream["subscribers"][0]["peer"]), (&json!("live"), &listener_id), "{flow}");
+    assert!(stream["subscribers"][0]["frames"].as_u64().unwrap() <= 32);
     wp.request(json!({ "op": "close", "ch": ch_p })).await;
     assert_eq!(wp.event("closed", Some(ch_p)).await["error"], Value::Null);
     ws.event("eof", Some(ch_s)).await;

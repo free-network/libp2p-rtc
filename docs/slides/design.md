@@ -470,7 +470,7 @@ One libp2p stream per channel, so libp2p negotiates the protocol. Frames: `u8 ty
 | `5` SKIP | `u64`: the sender dropped this many here (live) |
 | `6` GOAWAY | `u8` restarting: the sender's node is stopping, the channel ends now |
 
-- ACK means *read by the app*, not *arrived*: the **window: 16 frames, 4 MiB** bounds memory on both sides (a bigger message goes alone). A sender past it gets RESET.
+- ACK means *read by the app*, not *arrived*: the **window: 16 frames, 4 MiB** bounds memory on both sides (a bigger message goes alone). A sender past it gets RESET. `Node::flow()` shows each channel's `unacked` and `unread`.
 - `raw` framing: the stream's bytes as they are, for other libp2p implementations. No resumption.
 - `live` (`send_latest`): sends never wait; when the peer is behind, the **oldest unsent** are dropped and it gets a `gap`.
 
@@ -590,6 +590,7 @@ Grants are per origin, stored hashed in `grants.json`, listed and revoked in the
 
 - **Config:** every option is a flag and a key in `<state-dir>/config.json`; flags win. `PATCH /admin/config` writes the file and restarts the node in-process (sessions close with `1012`).
 - **Admin UI** on the same port (`/`): overview, connection graph, peers, relays, apps (grants), lag probes, settings form built from `GET /admin`'s option list.
+- **`GET /admin/flow`:** every channel's window and unread frames, replicator queues, sessions' WebSocket queues (`Node::flow`, web `flow()`): to see buffers stay bounded.
 - **State dir:**
 
 | file | contents |

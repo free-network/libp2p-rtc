@@ -180,6 +180,11 @@ impl WasmNode {
         })
     }
 
+    /// Flow control right now (`Node::flow`): `{ channels: [...], replicate: null }`.
+    pub fn flow(&self) -> Result<JsValue, JsValue> {
+        js_sys::JSON::parse(&serde_json::to_string(&self.node.flow()).map_err(js_err)?)
+    }
+
     /// Buys relay credit from `relay` with proof-of-work (in the Web Worker the SDK sets up);
     /// resolves to the bytes granted. Nodes pay their debts by themselves; this pays ahead.
     #[wasm_bindgen(js_name = buyCredit)]

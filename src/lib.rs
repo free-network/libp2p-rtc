@@ -40,7 +40,7 @@ pub mod graph;
 pub use mesh::{KnownPeer, PeerBook};
 mod channel;
 pub use channel::{
-    Channel, ChannelReader, ChannelState, ChannelWriter, CloseReason, IncomingChannels, IncomingStreams, RawStream,
+    Channel, ChannelFlow, ChannelReader, ChannelState, ChannelWriter, CloseReason, IncomingChannels, IncomingStreams, RawStream,
     RESUME_TIMEOUT, WINDOW, WINDOW_BYTES,
 };
 pub mod metering;
@@ -48,7 +48,7 @@ pub mod onionrelay;
 pub use onionrelay::OnionRelayLimits;
 pub mod probe;
 pub mod replicate;
-pub use replicate::{Frame, PublishOptions, Publication, ReplicateLimits, Subscription, Ticket};
+pub use replicate::{Frame, PublishOptions, Publication, ReplicateFlow, ReplicateLimits, StreamFlow, SubscriberFlow, Subscription, Ticket};
 use metering::{Ledger, Receipt, Terms};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -508,6 +508,14 @@ impl Drop for Tag {
     }
 }
 
+/// What [`Node::flow`] returns.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Flow {
+    pub channels: Vec<ChannelFlow>,
+    /// When we may serve replicator streams (relays, see [`Config::relay`]).
+    pub replicate: Option<replicate::ReplicateFlow>,
+}
+
 /// A snapshot of the node, e.g. for drawing its connections.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Status {
@@ -569,6 +577,8 @@ pub struct Node {
     /// Relays we're paying with proof-of-work right now: one payment per relay at a time, however
     /// many of our streams it carries.
     payments: Shared<HashSet<PeerId>>,
+    /// The replicator streams we serve, once we do (`replicate::serve`).
+    replicate_hub: Shared<Option<replicate::HubRef>>,
 }
 
 /// A [`Node`] that doesn't keep the node running, for background tasks.
@@ -587,6 +597,8 @@ struct WeakNode {
     tags: Shared<Tags>,
     wot: Shared<wot::Wot>,
     payments: Shared<HashSet<PeerId>>,
+    /// The replicator streams we serve, once we do (`replicate::serve`).
+    replicate_hub: Shared<Option<replicate::HubRef>>,
 }
 
 impl WeakNode {
@@ -605,6 +617,7 @@ impl WeakNode {
             tags: self.tags.clone(),
             wot: self.wot.clone(),
             payments: self.payments.clone(),
+            replicate_hub: self.replicate_hub.clone(),
         })
     }
 }
@@ -719,6 +732,7 @@ impl Node {
             tags: Arc::default(),
             wot,
             payments: Arc::default(),
+            replicate_hub: Arc::default(),
         };
         rt::spawn(fetch_trust(node.downgrade()));
         #[cfg(feature = "nodetrust")]
@@ -779,6 +793,7 @@ impl Node {
             tags: self.tags.clone(),
             wot: self.wot.clone(),
             payments: self.payments.clone(),
+            replicate_hub: self.replicate_hub.clone(),
         }
     }
 
@@ -1044,6 +1059,12 @@ impl Node {
 
     /// A copy of the ledger, to persist and pass back in [`Config::ledger`] next run.
     /// Open connections, relay reservations and channel traffic.
+    /// Flow control right now: every channel's window and unread frames, and while we serve
+    /// replicator streams, their queues. Cheap; for watching that buffers stay bounded.
+    pub fn flow(&self) -> Flow {
+        Flow { channels: self.channel_flow(), replicate: replicate::flow(self) }
+    }
+
     pub async fn status(&self) -> Result<Status> {
         let (reply, rx) = oneshot::channel();
         self.command(Command::Status { reply }).await?;

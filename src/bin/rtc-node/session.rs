@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
@@ -203,6 +203,30 @@ impl Drop for OpenChannel {
     }
 }
 
+/// What `GET /admin/flow` shows of a session; registered in [`App::session_gauges`] while it lives.
+pub struct SessionGauges {
+    version: u8,
+    recv_credit: AtomicBool,
+    out: mpsc::WeakSender<Message>,
+    /// A v2 session's onion-only node: its channels aren't the main node's.
+    onion: std::sync::Mutex<Option<Node>>,
+}
+
+impl SessionGauges {
+    pub fn json(&self) -> Value {
+        // What waits for the WebSocket: bounded by OUT_QUEUE.
+        let out_queued = self.out.upgrade().map_or(0, |out| OUT_QUEUE - out.capacity());
+        let onion = self.onion.lock().expect("gauges lock poisoned").as_ref().map(Node::flow);
+        json!({
+            "version": self.version,
+            "recvCredit": self.recv_credit.load(Ordering::Relaxed),
+            "outQueued": out_queued,
+            "outQueue": OUT_QUEUE,
+            "onion": onion,
+        })
+    }
+}
+
 /// Who connected, as the WebSocket request said.
 pub struct Client {
     /// The page's `Origin`; `None` for native programs.
@@ -242,6 +266,7 @@ struct Session {
     hello: bool,
     /// `hello` asked for receive credit: channels send the client only what it has credit for.
     recv_credit: bool,
+    gauges: Arc<SessionGauges>,
 }
 
 pub async fn run(socket: WebSocket, app: Arc<App>, version: u8, client: Client) {
@@ -259,6 +284,12 @@ pub async fn run(socket: WebSocket, app: Arc<App>, version: u8, client: Client) 
     let mut stop = app.stop.clone();
     let mut hint = app.hint.clone();
     let mut revoked = app.auth.revoked.subscribe();
+    let gauges = Arc::new(SessionGauges { version, recv_credit: AtomicBool::new(false), out: out.downgrade(), onion: Default::default() });
+    {
+        let mut registered = app.session_gauges.lock().expect("gauges lock poisoned");
+        registered.retain(|g| g.strong_count() > 0);
+        registered.push(Arc::downgrade(&gauges));
+    }
     let mut session = Session {
         app,
         version,
@@ -275,6 +306,7 @@ pub async fn run(socket: WebSocket, app: Arc<App>, version: u8, client: Client) 
         next_ch: 1,
         hello: false,
         recv_credit: false,
+        gauges,
     };
     let mut events: Option<tokio::sync::broadcast::Receiver<Arc<str>>> = None;
 
@@ -410,6 +442,7 @@ impl Session {
                     Some(Value::Bool(on)) => *on,
                     Some(_) => return Err(api_error("bad_request", "recvCredit must be a boolean")),
                 };
+                self.gauges.recv_credit.store(self.recv_credit, Ordering::Relaxed);
                 if self.version == 1 {
                     self.regular = Some(Regular { node: node.clone(), policy: TorPolicy::Auto });
                     self.hello = true;
@@ -619,7 +652,9 @@ impl Session {
         let node = self.app.node.clone();
         self.regular = regular.map(|tor| Regular { node, policy: if tor { TorPolicy::Auto } else { TorPolicy::Never } });
         if onion_only {
-            self.onion = Some(Onion::start(&self.app).await?);
+            let onion = Onion::start(&self.app).await?;
+            *self.gauges.onion.lock().expect("gauges lock poisoned") = Some(onion.node.clone());
+            self.onion = Some(onion);
         }
         self.hello = true;
         let mut ok = self.identities().await?;

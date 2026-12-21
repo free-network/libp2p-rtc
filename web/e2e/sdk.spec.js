@@ -41,6 +41,19 @@ test('a browser opens a channel to another browser through a relay', async ({ br
   }, [relay, ECHO, peerId, hint]);
   expect(echoed).toBe('ping from the other tab');
 
+  // flow(): the channel, with nothing left unacknowledged or unread once the echo is back.
+  const flow = await b.evaluate(async (ECHO) => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    for (;;) {
+      const flow = window.node.flow();
+      const ch = flow.channels.find((c) => c.protocol === ECHO);
+      if (ch && ch.unacked === 0) return flow;
+      await sleep(100);
+    }
+  }, ECHO);
+  expect(flow.replicate).toBeNull();
+  expect(flow.channels).toEqual([expect.objectContaining({ protocol: ECHO, opener: true, state: 'open', unacked: 0, unread: 0, resumes: 0 })]);
+
   // The graph comes from the node, as an SVG, with the relay in it.
   const svg = await b.evaluate(() => window.node.graph());
   expect(svg).toContain('<svg');

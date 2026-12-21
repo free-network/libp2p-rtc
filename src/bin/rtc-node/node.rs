@@ -60,6 +60,8 @@ pub struct App {
     pub auth: auth::Auth,
     /// Lag probes' results (`/admin/probes`).
     pub lag: Arc<lag::Lag>,
+    /// Every live session's gauges, for `/admin/flow`; dead ones are pruned as sessions start.
+    pub session_gauges: std::sync::Mutex<Vec<std::sync::Weak<crate::session::SessionGauges>>>,
 }
 
 async fn run(cli: Settings) -> Result<(), Fail> {
@@ -222,6 +224,7 @@ async fn serve(
         tor_dir,
         auth: auth::Auth::load(&state_dir, effective.token.clone())?,
         lag: Arc::new(lag::Lag::load(&state_dir)),
+        session_gauges: Default::default(),
     });
 
     let onion_only = effective.onion_only.unwrap_or(false);
@@ -291,6 +294,7 @@ async fn serve(
         .route("/admin/graph", get(admin::graph))
         .route("/admin/graph.svg", get(admin::graph_svg))
         .route("/admin/probes", get(admin::probes))
+        .route("/admin/flow", get(admin::flow))
         .route("/admin/config", patch(admin::change))
         .route("/admin/relays/{id}/block", axum::routing::post(admin::block_relay).delete(admin::block_relay))
         .route("/admin/trust/{id}", axum::routing::put(admin::set_trust).delete(admin::set_trust))

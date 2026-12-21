@@ -371,9 +371,12 @@ struct Attach {
     say_hello: bool,
 }
 
+/// A channel's peer, tor policy, where its resumes go, and its gauges.
+type Registered = (PeerId, TorPolicy, mpsc::Sender<Attach>, Arc<Gauges>);
+
 /// Channels that can be resumed, by id, and addresses we know for peers.
 pub(crate) struct Resumable {
-    channels: HashMap<[u8; 16], (PeerId, TorPolicy, mpsc::Sender<Attach>)>,
+    channels: HashMap<[u8; 16], Registered>,
     /// ponytail: grows with every peer dialled; prune if a node dials many short-lived peers.
     pub(crate) addrs: HashMap<PeerId, Vec<Multiaddr>>,
     /// Peers that lost a connection. yamux doesn't wake streams of a connection we closed
@@ -386,7 +389,7 @@ pub(crate) struct Resumable {
 impl Resumable {
     /// Whether a channel to `peer` asked for Tor only, so its Tor connection must stay.
     pub(crate) fn wants_tor(&self, peer: PeerId) -> bool {
-        self.channels.values().any(|(p, policy, _)| *p == peer && *policy == TorPolicy::Only)
+        self.channels.values().any(|(p, policy, _, _)| *p == peer && *policy == TorPolicy::Only)
     }
 }
 
@@ -401,6 +404,11 @@ impl Node {
     /// [`CloseReason::PeerShutdown`]); new ones end at once. Waits up to two seconds for the peers
     /// to take it. [`Node::shutdown`] does this itself; call it first to say you're restarting, or
     /// before tearing down what holds the channels.
+    /// Every open channel's flow control (see [`ChannelFlow`]).
+    pub(crate) fn channel_flow(&self) -> Vec<ChannelFlow> {
+        lock(&self.resumable).channels.values().map(|(peer, _, _, gauges)| gauges.flow(*peer)).collect()
+    }
+
     pub async fn say_goodbye(&self, restarting: bool) {
         lock(&self.resumable).going_away.send_replace(Some(restarting));
         let deadline = crate::rt::Instant::now() + GOODBYE * 2;
@@ -469,7 +477,7 @@ async fn accept_channel(
             return;
         }
     };
-    let resume = lock(&node.resumable).channels.get(&id).filter(|(p, _, _)| *p == peer).map(|(_, policy, tx)| (*policy, tx.clone()));
+    let resume = lock(&node.resumable).channels.get(&id).filter(|(p, _, _, _)| *p == peer).map(|(_, policy, tx, _)| (*policy, tx.clone()));
     // A resumed channel keeps its own policy; a new one gets its protocol's.
     let policy = resume.as_ref().map(|(policy, _)| *policy).or(sink.as_ref().map(|(_, policy)| *policy)).unwrap_or_default();
     let allowed = match policy {
@@ -528,6 +536,67 @@ struct Consumed {
     /// Bytes of the DATA counted in `count`.
     bytes: AtomicU64,
     notify: Notify,
+}
+
+/// What [`Node::flow`] reads of a channel, shared with its driver and handles.
+struct Gauges {
+    protocol: StreamProtocol,
+    opener: bool,
+    credit: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+    latest: Arc<LatestQueue>,
+    consumed: Arc<Consumed>,
+    /// Frames (DATA, SKIP, FIN) and DATA bytes received from the peer; minus `consumed`, unread.
+    received: AtomicU64,
+    received_bytes: AtomicU64,
+    resumes: AtomicU64,
+    state: watch::Receiver<ChannelState>,
+}
+
+/// One channel's flow control, for [`Node::flow`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ChannelFlow {
+    pub peer: PeerId,
+    pub protocol: String,
+    /// We opened it.
+    pub opener: bool,
+    /// `open`, `stalled` (waiting to resume) or `closing`.
+    pub state: &'static str,
+    /// Messages sent (or queued to send) that the peer's app hasn't read yet: at most [`WINDOW`].
+    pub unacked: usize,
+    /// Their bytes: at most [`WINDOW_BYTES`], or one larger message alone.
+    pub unacked_bytes: usize,
+    /// Messages [`ChannelWriter::send_latest`] holds back while the window is full: at most [`WINDOW`].
+    pub latest_queued: usize,
+    /// Frames received that our app hasn't read yet. The peer can't send more than
+    /// `2 * WINDOW + 1` ahead (messages, a SKIP before each, FIN).
+    pub unread: u64,
+    pub unread_bytes: u64,
+    /// Times it moved to a new stream.
+    pub resumes: u64,
+}
+
+impl Gauges {
+    fn flow(&self, peer: PeerId) -> ChannelFlow {
+        let (received, consumed) = (self.received.load(Ordering::Relaxed), self.consumed.count.load(Ordering::Relaxed));
+        let (received_bytes, consumed_bytes) = (self.received_bytes.load(Ordering::Relaxed), self.consumed.bytes.load(Ordering::Relaxed));
+        ChannelFlow {
+            peer,
+            protocol: self.protocol.to_string(),
+            opener: self.opener,
+            state: match &*self.state.borrow() {
+                ChannelState::Open => "open",
+                ChannelState::Stalled => "stalled",
+                ChannelState::Closed(_) => "closing",
+            },
+            unacked: WINDOW.saturating_sub(self.credit.available_permits()),
+            unacked_bytes: WINDOW_BYTES.saturating_sub(self.bytes.available_permits()),
+            latest_queued: lock(&self.latest.state).queue.len(),
+            unread: received.saturating_sub(consumed),
+            unread_bytes: received_bytes.saturating_sub(consumed_bytes),
+            resumes: self.resumes.load(Ordering::Relaxed),
+        }
+    }
 }
 
 enum Outbound {
@@ -845,6 +914,7 @@ struct Driver {
     bytes_acked_to_peer: u64,
     state: watch::Sender<ChannelState>,
     attach: mpsc::Receiver<Attach>,
+    gauges: Arc<Gauges>,
 }
 
 impl Driver {
@@ -858,7 +928,19 @@ impl Driver {
         let bytes = Arc::new(Semaphore::new(WINDOW_BYTES));
         let latest = Arc::new(LatestQueue::default());
         let _tag = node.tag(peer, protocol.to_string());
-        lock(&node.resumable).channels.insert(id, (peer, policy, attach_tx));
+        let gauges = Arc::new(Gauges {
+            protocol: protocol.clone(),
+            opener,
+            credit: credit.clone(),
+            bytes: bytes.clone(),
+            latest: latest.clone(),
+            consumed: consumed.clone(),
+            received: AtomicU64::new(0),
+            received_bytes: AtomicU64::new(0),
+            resumes: AtomicU64::new(0),
+            state: state_rx.clone(),
+        });
+        lock(&node.resumable).channels.insert(id, (peer, policy, attach_tx, gauges.clone()));
         let channel = Channel {
             reader: ChannelReader { inbound: inbound_rx, consumed: consumed.clone(), state: state_rx.clone(), finished: false },
             writer: ChannelWriter { peer, protocol: protocol.clone(), outbound: outbound_tx, credit: credit.clone(), bytes: bytes.clone(), latest: latest.clone(), state: state_rx, closed: false },
@@ -890,12 +972,14 @@ impl Driver {
             bytes_acked_to_peer: 0,
             state,
             attach,
+            gauges,
         };
         (channel, driver)
     }
 
     async fn run(mut self, first: Attach) {
         let mut next = Some(first);
+        let mut started = false;
         let end = loop {
             let attach = match next.take() {
                 Some(attach) => attach,
@@ -905,6 +989,10 @@ impl Driver {
                 },
             };
             let Ok(link) = self.attach(attach).await else { continue };
+            if started {
+                self.gauges.resumes.fetch_add(1, Ordering::Relaxed);
+            }
+            started = true;
             self.state.send_if_modified(|s| std::mem::replace(s, ChannelState::Open) != ChannelState::Open);
             match self.pump(link).await {
                 Pumped::Done => break None,
@@ -1076,6 +1164,8 @@ impl Driver {
             Frame::Data(message) => {
                 self.received += 1;
                 self.received_bytes += message.len() as u64;
+                self.gauges.received.store(self.received, Ordering::Relaxed);
+                self.gauges.received_bytes.store(self.received_bytes, Ordering::Relaxed);
                 // What an honest sender has unacknowledged: WINDOW messages, a SKIP before each,
                 // and FIN; in bytes WINDOW_BYTES, or one larger message alone.
                 if self.received - self.acked_to_peer > 2 * WINDOW as u64 + 1
@@ -1092,6 +1182,7 @@ impl Driver {
             }
             Frame::Skip(lost) if !self.peer_fin => {
                 self.received += 1;
+                self.gauges.received.store(self.received, Ordering::Relaxed);
                 if self.reader_gone || self.inbound.send(Inbound::Gap(lost)).is_err() {
                     self.consumed.count.fetch_add(1, Ordering::Relaxed);
                     self.ack(link).await?;
@@ -1099,6 +1190,7 @@ impl Driver {
             }
             Frame::Fin if !self.peer_fin => {
                 self.received += 1;
+                self.gauges.received.store(self.received, Ordering::Relaxed);
                 self.peer_fin = true;
                 if self.reader_gone || self.inbound.send(Inbound::Fin).is_err() {
                     self.consumed.count.fetch_add(1, Ordering::Relaxed);

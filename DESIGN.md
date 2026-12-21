@@ -163,7 +163,10 @@ so browsers dial them directly rather than all crowding onto one relay.
   on tasks of their own: a write into a connection the peer has closed, unnoticed (as over Tor),
   can hang, and must not keep the driver from taking the peer's resume on a new stream. Through rtc-node "the app" is
   the node's client only if its session uses receive credit (`recvCredit`); otherwise the node
-  acknowledges what it has written to the WebSocket, which a browser reads without limit. Wire format and resumption: [PROTOCOL.md](PROTOCOL.md).
+  acknowledges what it has written to the WebSocket, which a browser reads without limit.
+  `Node::flow()` (rtc-node: `GET /admin/flow`, web: `flow()`) reports each channel's
+  unacknowledged and unread frames and the relay's replicator queues, so tests and operators can
+  see the bounds hold. Wire format and resumption: [PROTOCOL.md](PROTOCOL.md).
 - **Raw streams** are the stream's bytes as they are, for other libp2p implementations'
   protocols. They don't resume.
 - Per-message reliability options from WebRTC (`maxRetransmits`, unordered) are not offered;

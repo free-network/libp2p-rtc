@@ -5,6 +5,7 @@
 //!   GET   /admin/graph.svg  the connection graph, rendered by the node (`Node::graph`)
 //!   GET   /admin/graph   a page polling it (`?token=` for --admin-token)
 //!   GET   /admin/probes  the lag probes of the last week (lag.rs), oldest first
+//!   GET   /admin/flow    flow control now: channels' windows, replicator queues, sessions
 //!   GET   /              the admin web UI (ui/index.html), built on these endpoints
 //!   PATCH /admin/config  JSON object of settings to change; `null` removes a key. Written to the
 //!                        config file, then the node restarts with it. Flags still win.
@@ -114,6 +115,20 @@ pub async fn show(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<So
         "channels": crate::session::OPEN_CHANNELS.load(Ordering::Relaxed),
     }))
     .into_response()
+}
+
+/// Flow control right now (PROTOCOL.md, *Admin API*): cheap enough to poll every few seconds.
+pub async fn flow(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
+    if let Err(denied) = authorize(&app, from, &headers) {
+        return denied;
+    }
+    let sessions: Vec<Value> = {
+        let gauges = app.session_gauges.lock().expect("gauges lock poisoned");
+        gauges.iter().filter_map(std::sync::Weak::upgrade).map(|g| g.json()).collect()
+    };
+    let mut flow = serde_json::to_value(app.node.flow()).expect("flow serializes");
+    flow["sessions"] = sessions.into();
+    Json(flow).into_response()
 }
 
 // The pages need no auth: they're static, and fetch /admin like any other client.
