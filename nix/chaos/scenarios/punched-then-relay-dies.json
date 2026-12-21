@@ -1,0 +1,27 @@
+{
+ "name": "punched-then-relay-dies",
+ "description": "Channels upgraded from relayed to direct keep going when their relay dies; relayed ones move to another relay.",
+ "minutes": 6,
+ "faults": [
+  {
+   "id": "f1",
+   "kind": "relay-kill",
+   "targets": [
+    "r1"
+   ],
+   "at": 120,
+   "duration": 60,
+   "params": {}
+  },
+  {
+   "id": "f2",
+   "kind": "relay-kill",
+   "targets": [
+    "r2"
+   ],
+   "at": 220,
+   "duration": 60,
+   "params": {}
+  }
+ ]
+}

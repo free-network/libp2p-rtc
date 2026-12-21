@@ -40,8 +40,8 @@ better fidelity, because every fault is a `tc`/`nft` rule anyway. Instead:
   - `chaos-browser@<name>` for a browser node.
 - Chutney runs in the WAN namespace, and every node's `--tor-config` points at it. Tor is
   always on, so without this, 21 Arti clients would retry the real network.
-- `rtc-collector` runs in the lab, and the nodes send lag reports to it. Its view goes into the
-  report as a second signal of path health.
+- The lag collector isn't in the lab: nodes send their reports over Tor, which isn't worth the
+  load here. Opens per NAT class (success and time) are the path-health signal instead.
 - Known limits: the namespaces share one kernel clock, so clock skew needs `libfaketime` per
   unit. Contention for the shared CPU is itself noise, so CPU starvation is a deliberate fault
   (cgroup `CPUQuota`), not an accident.
@@ -99,7 +99,6 @@ from RSS. The counters are useful in production too.
     MiB), frames received but not yet read by the app, and resumes so far;
   - per replicator stream on a relay: each subscriber's queued frames and bytes (cap 32 / 256
     KiB), plus the relay-wide queued bytes (cap 64 MiB);
-  - for a publisher or subscriber: the stream's current relay.
 - **rtc-node.**
   - `GET /admin/flow` returns that snapshot, plus per session: `recvCredit` on or off, and the
     credit outstanding per channel.
@@ -136,7 +135,8 @@ What runs:
   Each stream has 6–8 subscribers across the NAT classes and the browsers, and subscribers join
   and leave all run long. Every stream has a header, so late joiners can be checked.
 - **Slow clients.** Two agents read at 10 KB/s with `recvCredit: true`. One agent runs without
-  receive credit, so the old ACK-on-write path stays covered. B4 is a browser that reads slowly.
+  receive credit, so the old ACK-on-write path stays covered. (The web SDK reads as messages
+  come, so browsers can't be slow readers; B4 is CPU-throttled instead.)
 - **Session churn.** Native agents drop the WebSocket now and then and reconnect. Browser agents
   reload the page, which is a fresh node with the same key.
 
@@ -155,11 +155,11 @@ WAN), a start, a duration and a heal. All of it is recorded in the timeline.
 | outages around the 60 s resume limit | 45 s, then 75 s | timed partition |
 | NAT | rebinding (`conntrack -F` on the router); the client's IP changes (Wi-Fi → LTE: new address, new NAT) | `conntrack`, `ip addr` |
 | process | SIGKILL; SIGSTOP for 30 s then SIGCONT (frozen, not dead); a graceful restart (the GOAWAY path); a relay killed mid-stream | `systemctl kill` |
-| browser | tab frozen for 30 s then resumed; the tab hidden (timer throttling); CPU throttled 6×; `context.setOffline`; a page reload | CDP `Page.setWebLifecycleState`, `Emulation.setCPUThrottlingRate`, Playwright |
+| browser | tab frozen, then resumed; CPU throttled 6×; `context.setOffline`; a page reload | CDP `Page.setWebLifecycleState`, `Emulation.setCPUThrottlingRate`, Playwright |
 | resources | CPU starved (`CPUQuota=5%`); a memory cap (`MemoryMax`, OOM); a full state-dir disk (small tmpfs); a low fd limit | systemd cgroup properties |
 | relay economics | quota exhausted mid-transfer; credit running out; replicator limits lowered until FULL and the 64 MiB total are hit | `PATCH /admin/config` |
 | time | clock skew of ±5 min on one node | `libfaketime` |
-| DNS / Tor | resolver down; chutney relays killed; a slow Tor | `nft`, `systemctl` |
+| Tor | the whole private Tor network frozen | `pkill -STOP tor` |
 
 **Scheduler.**
 - The seed makes a timeline: at most N faults at once (default 3), each from the catalogue with
@@ -195,10 +195,9 @@ the run on any violation.
 | slow subscriber | It slows nobody: the p99 latency of the other subscribers stays within bounds. |
 | flow bounds | From `/admin/flow` and `node.flow()`: unacked ≤ 16 frames / 4 MiB per channel; a subscriber queue ≤ 32 frames / 256 KiB; relay total ≤ 64 MiB; with `recvCredit`, outstanding credit ≤ the window. |
 | memory | RSS stays under a cap. This is a backstop for buffers that the counters don't cover. |
-| leaks | Once settled, flow snapshots show no channels or streams the agents don't know about, and fds go back to the baseline. |
+| leaks | After the mesh check, each node's last flow snapshot has no channels left but other agents' late echo checks. |
 | crashes | No `panicked` in any journal or browser console; no unexpected restart. |
 | final mesh | After the settle, a sample of 100 random pairs, browsers included, each open a channel and echo 1 MiB. |
-| metering | Credit spent and receipts add up on both ends. |
 
 ## Reports
 
@@ -272,6 +271,15 @@ Each step is its own commit, with docs in the same change (AGENTS.md).
 10. **Soak loop script** for reagent-test.
 11. **Docs:** DESIGN.md gets a testing section, and the deck gets a slide on the lab and the
     nightly job.
+
+## Left out, and why
+
+- **Metering:** neither side exposes per-transfer receipts to compare, so "credit adds up" has
+  no oracle yet. Relay quota and credit faults still run; their errors must surface as errors.
+- **Publisher upload vs. subscriber count:** needs per-stream byte counts on the publisher.
+- **Hidden tabs, DNS faults:** CDP has no page-visibility switch, and the lab has no DNS.
+- **fd baselines:** connection churn makes fd counts noisy; the channel-leak check covers what
+  matters.
 
 ## Open questions
 

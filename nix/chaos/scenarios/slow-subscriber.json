@@ -1,0 +1,19 @@
+{
+ "name": "slow-subscriber",
+ "description": "Subscribers behind a 64 kbit/s link lose frames, and slow nobody else down.",
+ "minutes": 5,
+ "faults": [
+  {
+   "id": "f1",
+   "kind": "rate",
+   "targets": [
+    "ns3"
+   ],
+   "at": 60,
+   "duration": 180,
+   "params": {
+    "kbit": 64
+   }
+  }
+ ]
+}

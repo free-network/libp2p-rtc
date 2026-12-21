@@ -1,0 +1,27 @@
+{
+ "name": "replicator-relay-in-grace",
+ "description": "A replicator relay dies within the publisher's 30 s grace, then another beyond it: listeners hear the stream again.",
+ "minutes": 6,
+ "faults": [
+  {
+   "id": "f1",
+   "kind": "relay-kill",
+   "targets": [
+    "r1"
+   ],
+   "at": 90,
+   "duration": 20,
+   "params": {}
+  },
+  {
+   "id": "f2",
+   "kind": "relay-kill",
+   "targets": [
+    "r2"
+   ],
+   "at": 200,
+   "duration": 45,
+   "params": {}
+  }
+ ]
+}

@@ -7,3 +7,7 @@ result-*
 /examples/call/playwright-report
 /_site
 /slides
+# The chaos lab's reports (nix run .#chaos, nix/chaos/soak.sh)
+/chaos-out/
+/soak/
+__pycache__/

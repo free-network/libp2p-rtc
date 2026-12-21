@@ -220,6 +220,10 @@ summary{cursor:pointer;font-weight:600}table{border-collapse:collapse;margin:.5r
     );
     let _ = write!(s, r#"<h1>Chaos lab: <span class="{verdict}">{verdict}</span></h1><p class="muted">seed {} · commit <code>{}</code> · {} findings · {} faults</p>"#, timeline.seed, esc(&timeline.commit), findings.len(), timeline.faults.len());
     let _ = write!(s, "<p>Replay: <code>{}</code></p>", esc(replay));
+    if health["lab_load"]["overloaded"] == true {
+        let top: Vec<String> = health["lab_load"]["cpu_top"].as_array().into_iter().flatten().map(|u| format!("{} {} s", u["unit"].as_str().unwrap_or("?"), u["cpu_s"])).collect();
+        let _ = write!(s, r#"<p class="fail">The lab VM was overloaded (load {} on {} cores): {} stall and latency findings in overloaded stretches were left out. Most CPU: {}.</p>"#, health["lab_load"]["peak"], health["lab_load"]["cores"], health["lab_load"]["timing_findings_left_out"], esc(&top.join(", ")));
+    }
     if !regressions.is_empty() {
         s.push_str("<h2>Health regressions</h2><ul>");
         for r in regressions {

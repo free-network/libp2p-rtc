@@ -1,0 +1,37 @@
+{
+ "name": "hung-write-silent-close",
+ "description": "A connection that dies without a word (as over Tor): writes must not keep a channel from resuming (9348edc).",
+ "minutes": 6,
+ "faults": [
+  {
+   "id": "f1",
+   "kind": "blackhole",
+   "targets": [
+    "c1"
+   ],
+   "at": 60,
+   "duration": 40,
+   "params": {}
+  },
+  {
+   "id": "f2",
+   "kind": "freeze",
+   "targets": [
+    "p2"
+   ],
+   "at": 140,
+   "duration": 30,
+   "params": {}
+  },
+  {
+   "id": "f3",
+   "kind": "blackhole",
+   "targets": [
+    "ns1"
+   ],
+   "at": 210,
+   "duration": 70,
+   "params": {}
+  }
+ ]
+}

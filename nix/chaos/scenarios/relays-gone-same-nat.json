@@ -1,0 +1,37 @@
+{
+ "name": "relays-gone-same-nat",
+ "description": "Every relay unreachable: c1 and c2, behind one NAT, still reach each other on their LAN (mDNS).",
+ "minutes": 5,
+ "faults": [
+  {
+   "id": "f1",
+   "kind": "blackhole",
+   "targets": [
+    "r1"
+   ],
+   "at": 60,
+   "duration": 90,
+   "params": {}
+  },
+  {
+   "id": "f2",
+   "kind": "blackhole",
+   "targets": [
+    "r2"
+   ],
+   "at": 60,
+   "duration": 90,
+   "params": {}
+  },
+  {
+   "id": "f3",
+   "kind": "blackhole",
+   "targets": [
+    "r3"
+   ],
+   "at": 60,
+   "duration": 90,
+   "params": {}
+  }
+ ]
+}

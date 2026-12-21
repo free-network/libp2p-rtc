@@ -104,6 +104,11 @@ struct Run {
     agents: BTreeMap<String, Vec<Value>>,
     findings: BTreeMap<String, Finding>,
     health: serde_json::Map<String, Value>,
+    /// The lab VM's load average over time, and its cores.
+    load: Vec<(u64, f64)>,
+    cores: u64,
+    /// Timing findings left out because the lab itself was overloaded then.
+    suppressed: std::cell::Cell<u64>,
 }
 
 fn t(v: &Value) -> u64 {
@@ -117,7 +122,13 @@ fn read_jsonl(path: &Path) -> Vec<Value> {
 pub fn run(dir: &Path, out: &Path, previous: Option<&Path>, repro: Option<&Path>) -> Result<bool, String> {
     let timeline: Timeline = serde_json::from_slice(&std::fs::read(dir.join("timeline.json")).map_err(|e| format!("timeline.json: {e}"))?).map_err(|e| e.to_string())?;
     let nodes: BTreeMap<String, NodeInfo> = std::fs::read(dir.join("nodes.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let mut run = Run { timeline, nodes, chans: BTreeMap::new(), agents: BTreeMap::new(), findings: BTreeMap::new(), health: serde_json::Map::new() };
+    let mut run = Run { timeline, nodes, chans: BTreeMap::new(), agents: BTreeMap::new(), findings: BTreeMap::new(), health: serde_json::Map::new(), load: Vec::new(), cores: 0, suppressed: std::cell::Cell::new(0) };
+    for r in read_jsonl(&dir.join("mem.jsonl")) {
+        if let Some(load) = r["load"].as_f64() {
+            run.load.push((t(&r), load));
+            run.cores = r["cores"].as_u64().unwrap_or(run.cores);
+        }
+    }
     for entry in std::fs::read_dir(dir.join("agents")).map_err(|e| format!("agents/: {e}"))? {
         let path = entry.map_err(|e| e.to_string())?.path();
         let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else { continue };
@@ -252,7 +263,9 @@ impl Run {
                 found.push(("silent-loss", "messages never arrived and nobody got an error", at, nodes.clone(), format!("{uid}: seq {missing_from}–{} of {sent} never arrived; {ends}", sent - 1), uid.clone()));
             }
             // Liveness: no progress for longer than T while messages were outstanding, outside faults.
-            if let Some(stall) = self.stall(&sends, &recvs, &nodes) {
+            if let Some(stall) = self.stall(&sends, &recvs, &nodes)
+                && !self.left_out(stall.0, stall.0 + stall.1)
+            {
                 found.push(("stall", "a channel stopped moving with no fault to blame", stall.0, nodes.clone(), format!("{uid}: nothing arrived for {} s with {} outstanding", stall.1 / 1000, stall.2), uid.clone()));
             }
             // A channel still open after the drain hangs.
@@ -271,7 +284,7 @@ impl Run {
         if nodes.iter().any(|n| self.nodes.get(n).is_some_and(|i| i.slow)) {
             return None;
         }
-        let limit = self.timeline.t_ms;
+        let limit = self.limit(nodes);
         let mut events: Vec<(u64, i64)> = sends.iter().map(|r| (t(r), 1)).chain(recvs.iter().map(|r| (t(r), -1))).collect();
         events.sort();
         let (mut outstanding, mut since) = (0i64, 0u64);
@@ -287,6 +300,28 @@ impl Run {
             outstanding += delta;
         }
         None
+    }
+
+    /// Whether the lab VM was overloaded (load past twice its cores) at some point in `[from, to]`:
+    /// stalls and latency then say more about the lab than about the code.
+    fn overloaded(&self, from: u64, to: u64) -> bool {
+        let limit = 2.0 * self.cores.max(1) as f64;
+        // Samples come every 5 s: take the one just before `from` too.
+        let before = self.load.iter().rev().find(|(at, _)| *at <= from);
+        before.into_iter().chain(self.load.iter().filter(|(at, _)| (from..=to).contains(at))).any(|(_, load)| *load > limit)
+    }
+
+    /// [`Run::overloaded`], counting the finding it leaves out.
+    fn left_out(&self, from: u64, to: u64) -> bool {
+        let over = self.overloaded(from, to);
+        self.suppressed.set(self.suppressed.get() + u64::from(over));
+        over
+    }
+
+    /// How long `nodes` may go without progress: T, three times that over Tor's slower circuits.
+    fn limit(&self, nodes: &[String]) -> u64 {
+        let tor = nodes.iter().any(|n| self.nodes.get(n).is_some_and(|i| i.class == "tor"));
+        if tor { self.timeline.t_ms * 3 } else { self.timeline.t_ms }
     }
 
     /// Whether either agent's WebSocket session went down in `[from, to]`.
@@ -403,7 +438,9 @@ impl Run {
                         }
                         last = Some(seq);
                         lost = 0;
-                        if self.faults_at(t(r), self.timeline.t_ms).is_empty() {
+                        // Over Tor, latency is Tor's: recorded, not judged.
+                        let tor = self.nodes.get(&c.agent).is_some_and(|i| i.class == "tor");
+                        if !tor && self.faults_at(t(r), self.timeline.t_ms).is_empty() && !self.overloaded(t(r).saturating_sub(r["lat"].as_u64().unwrap_or(0)), t(r)) {
                             latencies.entry(c.agent.clone()).or_default().push(r["lat"].as_u64().unwrap_or(0));
                         }
                     }
@@ -414,8 +451,9 @@ impl Run {
             let end = c.end.as_ref().map_or(self.timeline.run_until, t).min(self.timeline.run_until);
             let opened = c.records.first().map_or(0, t);
             let mut since = opened;
+            let limit = self.limit(&[c.agent.clone(), stream.clone()]);
             for at in progress.into_iter().chain(std::iter::once(end)) {
-                if at > since + self.timeline.t_ms && self.faults_during(since, at).is_empty() && !self.session_broke(std::slice::from_ref(&c.agent), since, at) {
+                if at > since + limit && self.faults_during(since, at).is_empty() && !self.session_broke(std::slice::from_ref(&c.agent), since, at) && !self.left_out(since, at) {
                     found.push((since, c.agent.clone(), stream.clone(), format!("no frame for {} s", (at - since) / 1000), "replicate-stall"));
                     break;
                 }
@@ -539,12 +577,29 @@ impl Run {
             self.finding("crash", "a node crashed or panicked", Instance { at: c["at"].as_u64().unwrap_or(0), nodes: vec![node], detail: c["what"].as_str().unwrap_or("?").to_owned(), uid: None, faults: Vec::new() });
         }
         let mut peak: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        let (mut load_peak, mut cores) = (0.0f64, 0u64);
+        let mut cpu: BTreeMap<String, u64> = BTreeMap::new();
         for r in read_jsonl(&dir.join("mem.jsonl")) {
+            if let (Some(unit), Some(ns)) = (r["unit"].as_str(), r["cpu_ns"].as_u64()) {
+                let e = cpu.entry(unit.trim_end_matches(".service").to_owned()).or_default();
+                *e = (*e).max(ns);
+                continue;
+            }
+            if let Some(load) = r["load"].as_f64() {
+                load_peak = load_peak.max(load);
+                cores = r["cores"].as_u64().unwrap_or(cores);
+                continue;
+            }
             let e = peak.entry(r["node"].as_str().unwrap_or("?").to_owned()).or_default();
             if r["bytes"].as_u64().unwrap_or(0) > e.0 {
                 *e = (r["bytes"].as_u64().unwrap_or(0), t(&r));
             }
         }
+        // Timing findings mean less on a lab that was itself starved of CPU.
+        let mut top: Vec<(u64, String)> = cpu.into_iter().map(|(unit, ns)| (ns / 1_000_000_000, unit)).collect();
+        top.sort_unstable_by(|a, b| b.cmp(a));
+        let top: Vec<Value> = top.into_iter().take(8).map(|(secs, unit)| json!({ "unit": unit, "cpu_s": secs })).collect();
+        self.health.insert("lab_load".into(), json!({ "peak": load_peak, "cores": cores, "overloaded": cores > 0 && load_peak > 2.0 * cores as f64, "cpu_top": top, "timing_findings_left_out": self.suppressed.get() }));
         let cap = 768 << 20;
         for (node, (bytes, at)) in &peak {
             self.health.insert(format!("mem_peak_mib.{node}"), (bytes >> 20).into());

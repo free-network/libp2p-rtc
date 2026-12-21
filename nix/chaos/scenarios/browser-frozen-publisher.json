@@ -1,0 +1,17 @@
+{
+ "name": "browser-frozen-publisher",
+ "description": "The browser that publishes is frozen past the resume limit, then thaws.",
+ "minutes": 5,
+ "faults": [
+  {
+   "id": "f1",
+   "kind": "browser-freeze",
+   "targets": [
+    "b1"
+   ],
+   "at": 60,
+   "duration": 90,
+   "params": {}
+  }
+ ]
+}

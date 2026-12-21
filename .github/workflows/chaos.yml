@@ -1,0 +1,74 @@
+name: Chaos lab
+
+# 21 rtc-nodes and 4 browsers under seeded network faults (plans/chaos-net.md): every named
+# scenario, a random run with the date as its seed, then reproduce and shrink what failed. The
+# report is the `chaos-report-<date>` artifact; open its index.html.
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "Seed (default: today's date)"
+        required: false
+      minutes:
+        description: "Minutes of the random run"
+        default: "20"
+
+jobs:
+  chaos:
+    runs-on: ubuntu-latest
+    # Scenarios, the random run, a rerun and up to an hour of shrinking.
+    timeout-minutes: 340
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v32
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+          extra_nix_config: system-features = nixos-test benchmark big-parallel kvm
+
+      - name: Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Last run's report
+        # For the health trends; the first run has none.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last=$(gh run list -w chaos.yml --status completed -L 1 --json databaseId -q '.[0].databaseId')
+          [ -n "$last" ] && gh run download "$last" --pattern 'chaos-report-*' --dir previous || true
+
+      - name: Run
+        id: run
+        run: |
+          seed="${{ inputs.seed }}"
+          seed="${seed:-$(date +%Y%m%d)}"
+          echo "date=$(date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+          previous=$(find previous -path '*/random/report.json' 2>/dev/null | head -1)
+          nix run .#chaos -- --seed "$seed" --minutes "${{ inputs.minutes || 20 }}" ${previous:+--previous "$previous"} || touch chaos-failed
+
+      - name: Summary
+        if: always()
+        run: cat chaos-out/summary.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "No report: the lab broke before writing one." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: chaos-report-${{ steps.run.outputs.date }}
+          path: chaos-out
+
+      - name: Verdict
+        run: test ! -e chaos-failed

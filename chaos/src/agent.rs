@@ -148,13 +148,13 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         // Keep the sender: dropping it would make `changed()` fail for everyone.
         std::future::pending::<()>().await;
     });
-    while !ctx.mesh_done.load(Ordering::Relaxed) {
+    // Until the lab says stop: other agents' mesh checks may still reach our node.
+    while !ctx.cfg.dir.join("stop").exists() {
         match Conn::connect(&ctx).await {
             Ok(conn) => session(ctx.clone(), conn).await,
             Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
         }
     }
-    ctx.log.rec("phase", json!({ "name": "done" }));
     Ok(())
 }
 
@@ -370,6 +370,11 @@ async fn session(ctx: Arc<Ctx>, conn: Arc<Conn>) {
                 None => break,
             },
             _ = closed.changed() => break,
+            () = tokio::time::sleep(Duration::from_secs(1)) => {
+                if ctx.cfg.dir.join("stop").exists() {
+                    break;
+                }
+            }
             () = &mut churn, if !ctx.stopped() => {
                 ctx.log.rec("session", json!({ "up": false, "reason": "churn" }));
                 // Dropping our sender ends the writer, which closes the WebSocket.
@@ -378,11 +383,8 @@ async fn session(ctx: Arc<Ctx>, conn: Arc<Conn>) {
                 break;
             }
         }
-        if ctx.mesh_done.load(Ordering::Relaxed) {
-            break;
-        }
     }
-    if !ctx.mesh_done.load(Ordering::Relaxed) {
+    if !ctx.cfg.dir.join("stop").exists() {
         ctx.log.rec("session", json!({ "up": false, "reason": "closed" }));
     }
     for task in tasks {
@@ -576,6 +578,9 @@ async fn subscriber(ctx: Arc<Ctx>, conn: Arc<Conn>, stream: String) {
 /// After the drain: the mesh check, then the agent is done.
 async fn finish(ctx: Arc<Ctx>, conn: Arc<Conn>) {
     tokio::time::sleep(Duration::from_millis(ctx.cfg.drain_until.saturating_sub(now_ms()))).await;
+    if ctx.mesh_done.load(Ordering::Relaxed) {
+        return; // done in an earlier session
+    }
     ctx.log.rec("phase", json!({ "name": "mesh" }));
     let session = ctx.session.load(Ordering::Relaxed);
     let all = peers(&ctx.cfg.dir);
@@ -601,7 +606,7 @@ async fn finish(ctx: Arc<Ctx>, conn: Arc<Conn>) {
         ctx.log.rec("flow", json!({ "flow": flow, "last": true }));
     }
     ctx.mesh_done.store(true, Ordering::Relaxed);
-    let _ = conn.out.send(Message::Close(None));
+    ctx.log.rec("phase", json!({ "name": "done" }));
 }
 
 // --- One channel ---
@@ -678,8 +683,10 @@ impl Chan {
         if !self.ctx.cfg.recv_credit || self.kind == "sub" {
             return;
         }
-        if let Some(rate) = self.ctx.cfg.slow_rate {
-            tokio::time::sleep(Duration::from_millis(len as u64 * 1000 / rate.max(1))).await;
+        // Slow while the run lasts; the drain must be able to finish.
+        if let Some(rate) = self.ctx.cfg.slow_rate.filter(|_| !self.ctx.stopped()) {
+            // At most 5 s a message, so a big one can't hold the reader past the run's end.
+            tokio::time::sleep(Duration::from_millis((len as u64 * 1000 / rate.max(1)).min(5_000))).await;
         }
         self.owed += 1;
         if self.owed >= 8 || self.rx.is_empty() {
@@ -767,10 +774,11 @@ impl Chan {
                     self.send_message(&payload);
                     if burst > 0 {
                         burst -= 1;
-                    } else if self.ctx.rand(0, 100) < 5 {
+                    } else if self.ctx.rand(0, 100) < 2 {
                         burst = 20; // fills the window
                     }
-                    let pause = if burst > 0 { 0 } else { self.ctx.rand(0, 500) };
+                    // ponytail: paced so 25 nodes fit 4 cores; heavier load is the soak's to try.
+                    let pause = if burst > 0 { 0 } else { self.ctx.rand(200, 1500) };
                     next_send = tokio::time::Instant::now() + Duration::from_millis(pause);
                 }
                 () = async { match deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending().await } }, if !closing => {

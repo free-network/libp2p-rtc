@@ -42,6 +42,7 @@
                   ./web/Cargo.toml
                   ./web/src
                   ./collector
+                  ./chaos
                 ];
               };
               cargoLock = {
@@ -52,12 +53,15 @@
               # so overrideAttrs { buildFeatures = …; } has no effect.
               buildFeatures = features;
               checkFeatures = features;
-              # rtc-node and the lag collector (collector/): the end-to-end test runs both.
+              # rtc-node, the lag collector (collector/) and the chaos lab's agent and oracle
+              # (chaos/): the end-to-end tests run them.
               cargoBuildFlags = [
                 "-p"
                 "libp2p-rtc"
                 "-p"
                 "rtc-collector"
+                "-p"
+                "rtc-chaos"
               ];
               # The tests' rtc-nodes run Tor; Arti refuses the sandbox's build dir as too open.
               ARTI_FS_DISABLE_PERMISSION_CHECKS = "yes";
@@ -103,6 +107,8 @@
                   ./web/src
                   ./collector/Cargo.toml
                   ./collector/src
+                  ./chaos/Cargo.toml
+                  ./chaos/src
                   ./web/ts
                   ./web/package.json
                   ./web/tsconfig.json
@@ -135,7 +141,24 @@
           # cargo-zigbuild's Apple targets, which link -framework SystemConfiguration etc.
           macosx-sdk = (import nixpkgs { system = "aarch64-darwin"; }).apple-sdk_26.src;
         }
-        // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+        // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") (
+          let
+            chaos =
+              mode:
+              import ./nix/chaos.nix {
+                inherit pkgs mode;
+                package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+                web = self.packages.${pkgs.stdenv.hostPlatform.system}.web;
+                commit = self.shortRev or self.dirtyShortRev or "";
+              };
+          in
+          {
+            # The chaos lab (nix/chaos.nix): `.driver` runs it outside the sandbox (`nix run .#chaos`).
+            chaos = chaos "nightly";
+            chaos-smoke = chaos "smoke";
+          }
+        )
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # The contributor deck (docs/slides/design.md) as HTML + PDF, built offline by
           # docs/slides/build.sh: `nix build .#slides`.
           slides = pkgs.runCommand "libp2p-rtc-slides" {
@@ -159,12 +182,52 @@
       # services.rtc-collector (nix/collector-module.nix): the lag collector, from `package`.
       nixosModules.collector = ./nix/collector-module.nix;
 
-      checks = forAll (pkgs: {
-        vm = import ./nix/vm-test.nix {
-          inherit pkgs;
-          package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-        };
-      });
+      checks = forAll (
+        pkgs:
+        {
+          vm = import ./nix/vm-test.nix {
+            inherit pkgs;
+            package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          };
+        }
+        // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+          # The chaos lab, short: one random run with a fixed seed (plans/chaos-net.md).
+          chaos-smoke = self.packages.${pkgs.stdenv.hostPlatform.system}.chaos-smoke;
+        }
+      );
+
+      # The chaos lab's nightly run, replays and soaks, outside the sandbox (the driver reads the
+      # environment): `CHAOS_SEED=7 nix run .#chaos [-- --scenario NAME] [--only f1,f2]
+      # [--minutes N] [--previous report.json]`; the report lands in ./chaos-out/.
+      apps = forAll (
+        pkgs:
+        let
+          driver = self.packages.${pkgs.stdenv.hostPlatform.system}.chaos.driver;
+          run = pkgs.writeShellScript "chaos" ''
+            while [ $# -gt 0 ]; do
+              case "$1" in
+                --seed) export CHAOS_SEED="$2"; shift 2 ;;
+                --minutes) export CHAOS_MINUTES="$2"; shift 2 ;;
+                --scenario) export CHAOS_SCENARIO="$2"; shift 2 ;;
+                --only) export CHAOS_ONLY="$2"; shift 2 ;;
+                --previous) export CHAOS_PREVIOUS="$(realpath "$2")"; shift 2 ;;
+                --scenarios) export CHAOS_SCENARIOS="$2"; shift 2 ;;
+                --shrink-minutes) export CHAOS_SHRINK_MINUTES="$2"; shift 2 ;;
+                # The VM's CPUs (default 4, as on CI's runners): more makes timing findings firmer.
+                --cores) export QEMU_OPTS="''${QEMU_OPTS:-} -smp $2"; shift 2 ;;
+                *) echo "unknown argument $1" >&2; exit 2 ;;
+              esac
+            done
+            exec ${driver}/bin/nixos-test-driver -o "$PWD"
+          '';
+        in
+        pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+          chaos = {
+            type = "app";
+            program = "${run}";
+          };
+        }
+      );
 
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
@@ -208,7 +271,7 @@
         # The contributor deck: `nix develop .#slides -c docs/slides/build.sh [--png]`.
         slides = pkgs.mkShell ({
           packages = [ pkgs.marp-cli pkgs.mermaid-cli ];
-        } // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+        } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # The browser Marp renders PDF/PNG with (mermaid-cli brings its own).
           CHROME_PATH = "${pkgs.chromium}/bin/chromium";
         });

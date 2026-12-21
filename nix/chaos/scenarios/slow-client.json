@@ -1,0 +1,19 @@
+{
+ "name": "slow-client",
+ "description": "Slow readers under receive credit, their peers behind a thin pipe: the peers wait, nobody's buffers grow (58cead2).",
+ "minutes": 5,
+ "faults": [
+  {
+   "id": "f1",
+   "kind": "rate",
+   "targets": [
+    "nb"
+   ],
+   "at": 60,
+   "duration": 150,
+   "params": {
+    "kbit": 256
+   }
+  }
+ ]
+}
