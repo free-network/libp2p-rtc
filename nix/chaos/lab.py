@@ -704,7 +704,8 @@ def run(seed, minutes, dir, scenario=None, only=None):
     drain_until = run_until + DRAIN_S * 1000
     rng = random.Random(seed)
     names = list(NODES)
-    mesh = {n: rng.sample([m for m in names if m != n], 4) for n in names}
+    # A Tor-only node dials onions only, and a browser has no onion: it opens to them instead.
+    mesh = {n: rng.sample([m for m in names if m != n and not (n[0] == "t" and m[0] == "b")], 4) for n in names}
     relay_ws = [f"/dns4/r{i + 1}.local/tcp/4002/ws/p2p/{a.split('/p2p/')[1]}" for i, a in enumerate(addrs[::2])]
     for name_ in names:
         cfg = agent_config(name_, seed, run_until, drain_until, mesh)
