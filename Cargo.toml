@@ -13,6 +13,10 @@ exclude = ["vendor"]
 # Streams on a chosen connection, inbound streams with their connection (vendor/libp2p-stream/PATCHED.md).
 [patch.crates-io]
 libp2p-stream = { path = "vendor/libp2p-stream" }
+# Streams dropped unclosed are reset, as on yamux (vendor/libp2p-quic/PATCHED.md).
+libp2p-quic = { path = "vendor/libp2p-quic" }
+# A reset stream reads as an error, not a clean end (vendor/yamux/PATCHED.md).
+yamux = { path = "vendor/yamux" }
 
 [dependencies]
 axum = { version = "0.8.9", features = ["ws"], optional = true }

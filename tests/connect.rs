@@ -330,6 +330,32 @@ async fn raw_streams_carry_bytes_as_they_are() {
     assert!(a.status().await.unwrap().traffic[&b.peer_id()].sent >= 15);
 }
 
+/// A raw stream dropped before it's closed is cut off, not ended: the peer reads an error, never a
+/// clean end of half the bytes. On QUIC and on TCP (yamux) alike (vendor/libp2p-quic/PATCHED.md).
+/// Found by the chaos lab (plans/chaos-net.md).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_raw_stream_is_an_error_for_the_peer() {
+    use futures::{AsyncReadExt, AsyncWriteExt};
+    for transport in ["/quic-v1", "/tcp/"] {
+        let (a, _a_events) = Node::start(config()).await.unwrap();
+        let (b, _b_events) = Node::start(config()).await.unwrap();
+        let mut b_in = b.accept_raw("/test/raw/1").unwrap();
+        let addrs: Vec<Multiaddr> = b.listen_addrs().await.unwrap().into_iter().filter(|a| a.to_string().contains(transport)).collect();
+        a.dial(b.peer_id(), addrs).await.unwrap();
+
+        let mut a_stream = timeout(T, a.open_raw(b.peer_id(), "/test/raw/1")).await.unwrap().unwrap();
+        a_stream.write_all(b"the first half").await.unwrap();
+        a_stream.flush().await.unwrap();
+        let mut b_stream = timeout(T, b_in.next()).await.unwrap().unwrap();
+        let mut first = [0u8; 14];
+        timeout(T, b_stream.read_exact(&mut first)).await.unwrap().unwrap();
+        drop(a_stream);
+        let mut rest = Vec::new();
+        let end = timeout(T, b_stream.read_to_end(&mut rest)).await.unwrap();
+        assert!(end.is_err(), "{transport}: a clean end ({end:?}) after {} bytes of an abandoned stream", rest.len());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn channels_resume_after_the_connection_breaks() {
     let (a, _a_events) = Node::start(config()).await.unwrap();

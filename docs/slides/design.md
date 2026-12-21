@@ -168,7 +168,7 @@ First consumer: **Spore** (its radio and data channels).
 | `android/` | the Android app: rtc-node in the background, dashboard, access for other apps |
 | `nix/` | NixOS modules (relay, collector), the NAT VM test, a private Tor network |
 | `examples/` | the video call app, Docker Compose files |
-| `vendor/` | a patched `libp2p-stream` (open a stream on a chosen connection) |
+| `vendor/` | patched `libp2p-stream` (open a stream on a chosen connection); `libp2p-quic`, `yamux` (a stream cut off is reset, an error for the peer) |
 
 ---
 
@@ -471,7 +471,7 @@ One libp2p stream per channel, so libp2p negotiates the protocol. Frames: `u8 ty
 | `6` GOAWAY | `u8` restarting: the sender's node is stopping, the channel ends now |
 
 - ACK means *read by the app*, not *arrived*: the **window: 16 frames, 4 MiB** bounds memory on both sides (a bigger message goes alone). A sender past it gets RESET. `Node::flow()` shows each channel's `unacked` and `unread`.
-- `raw` framing: the stream's bytes as they are, for other libp2p implementations. No resumption.
+- `raw` framing: the stream's bytes as they are, for other libp2p implementations. No resumption; one cut off is reset, never a clean end for the peer.
 - `live` (`send_latest`): sends never wait; when the peer is behind, the **oldest unsent** are dropped and it gets a `gap`.
 
 ---
@@ -724,9 +724,22 @@ flowchart LR
 | `tests/tor.rs` | onion-only refuses leaking settings; live Tor (`--ignored`) |
 | `tests/onion_relay.rs` | onion pipes on loopback (TCP for Tor): channels, billing both ways, refusals |
 | `nix/vm-test.nix` (`nix flake check`) | real cone and symmetric NATs, relay quota, a private Tor network (chutney), an onion pipe |
+| `nix/chaos.nix` (`nix run .#chaos`, nightly) | the chaos lab: 25 nodes under seeded faults, every message checked (next slide) |
 | `web/e2e`, `examples/call/e2e` | Playwright: browsers through a relay; the call app |
 
 Run with `cargo test --workspace`. Don't run `cargo fmt` on the repo.
+
+---
+
+<!-- _class: small -->
+
+## The chaos lab (`plans/chaos-net.md`)
+
+- **One VM, 25 namespaces** (`nix/chaos.nix`): 3 relays, public peers, cone / symmetric / double / UDP-less NATs, Tor-only nodes (chutney), and 4 browsers (Chromium, the web SDK over plain `/ws` to `r<n>.local`).
+- **Workload:** `rtc-chaos agent` drives each rtc-node like an app (`nix/chaos/browser/agent.js` in browsers): reliable, live and raw channels, replicator streams with joining and leaving listeners, slow readers with `recvCredit`, session churn. Every message carries uid, seq, time and hash (`chaos/schema.md`).
+- **Faults** (`nix/chaos/lab.py`, seeded): netem loss/latency/reorder/corruption, rate caps, MTU and PMTU blackholes, flaps, silent vs refusing blackholes, UDP cut, WAN partitions, outages around the 60 s resume limit, NAT rebinding and IP changes, kill/freeze/restart, frozen or offline tabs, CPU/memory/disk/fd limits, relay quotas, clock skew, a frozen Tor network. Named scenarios in `nix/chaos/scenarios/`.
+- **Oracle:** `rtc-chaos check`: exactly-once in-order delivery or an error, liveness after heals, live gaps reported exactly, replicator order and failover, `/admin/flow` within the windows, no leaks, no crashes, a final echo mesh.
+- **Report:** one finding per bug (signature: invariant + fault kinds), a chart and the logs around it, the replay command, reproduced 2/2 or flaky, and the smallest fault set (delta debugging) as a ready scenario.
 
 ---
 
@@ -749,6 +762,7 @@ flowchart LR
 
 - Nodes update themselves from the nightly release within the hour, relays included: **a broken nightly reaches the whole network**, which is what the 10-minute trial and rollback guard against.
 - The nightly is a moving tag; the binary's commit is in `--version` and crash reports.
+- **`chaos.yml`**, nightly: the chaos lab (previous slides) with the date as seed; the report is the `chaos-report-<date>` artifact, its findings in the job summary.
 
 ---
 

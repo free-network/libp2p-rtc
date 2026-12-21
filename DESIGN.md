@@ -168,7 +168,8 @@ so browsers dial them directly rather than all crowding onto one relay.
   unacknowledged and unread frames and the relay's replicator queues, so tests and operators can
   see the bounds hold. Wire format and resumption: [PROTOCOL.md](PROTOCOL.md).
 - **Raw streams** are the stream's bytes as they are, for other libp2p implementations'
-  protocols. They don't resume.
+  protocols. They don't resume. One cut off before it was closed is reset, so its peer reads an
+  error, not a clean end (patched `libp2p-quic` and `yamux`, `vendor/`).
 - Per-message reliability options from WebRTC (`maxRetransmits`, unordered) are not offered;
   streams on QUIC don't block each other, which covers the reason those options usually exist.
 - Spore uses its own protocols through rtc-node: `/spore/p2p/1` for data channels and
@@ -381,6 +382,14 @@ Browsers (wasm) have no Tor; relays dial onion addresses for them (*Onion relay*
    `plans/lag-watching.md`; wire format: PROTOCOL.md, *Lag reports*.
 8. **Relay trust (built).** Local relay scores and manual blocks, user-set trust edges, and
    flags shared and counted by trust: `plans/trust.md`.
+9. **Chaos lab (built).** 21 rtc-nodes and 4 browser nodes in network namespaces of one VM
+   (`nix/chaos.nix`), behind cone, symmetric, double, UDP-less and Tor-only NATs, keep channels,
+   raw streams and replicator streams busy (`rtc-chaos agent`, `chaos/`) under a seeded schedule
+   of network, process, browser and resource faults (`nix/chaos/lab.py`). An oracle
+   (`rtc-chaos check`) checks every message, flow counter (`/admin/flow`) and crash, and writes a
+   report with one finding per bug, its replay command and the smallest fault set that still
+   triggers it. Nightly in CI (`chaos.yml`), as soaks (`nix/chaos/soak.sh`), and short in
+   `nix flake check` (`chaos-smoke`). Design: `plans/chaos-net.md`.
 
 ## Risks and open questions
 
