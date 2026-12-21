@@ -5362,6 +5362,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtc-chaos"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "data-encoding",
+ "futures",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+]
+
+[[package]]
 name = "rtc-collector"
 version = "0.1.0"
 dependencies = [
