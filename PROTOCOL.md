@@ -473,7 +473,11 @@ punching), both sides keep the channel state for 60 s and tell their sessions `s
    most a window. (Nodes from before this counted frames received, which let the sender send
    another window with each resume; their HELLO still works with these, both ways.)
 4. A HELLO with an unknown id and a non-zero count is answered with RESET, and the channel closes
-   with `reset`. This happens when the peer restarted or the channel already ended there.
+   with `reset`. This happens when the peer restarted or the channel already ended there. A count
+   of 0 is what opening a channel says too, and what an opener that only sends says on resuming:
+   so a node remembers the ids of the last 4096 channels that ended on it, and answers RESET to a
+   HELLO for one of those as well, rather than starting a new channel mid-stream. (After a
+   restart it remembers none: a channel resumed into it with a count of 0 starts over there.)
 5. After 60 s without resuming, the channel closes with `resume_timeout`.
 
 yamux doesn't wake the streams of a connection the local node closed itself, which is what

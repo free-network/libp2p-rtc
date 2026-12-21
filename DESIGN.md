@@ -159,7 +159,9 @@ so browsers dial them directly rather than all crowding onto one relay.
   the connection breaks: the old stream is replaced by a new one, which may be on a different
   connection. That covers the relayed connection closing after hole punching. A driver task per
   channel keeps unacknowledged frames, and ACKs mean "read by the app", so the window (16 messages, 4 MiB)
-  bounds memory on both sides, across resumes too (a resuming HELLO counts what the app read). A peer that sends past it is reset. The stream is read and written
+  bounds memory on both sides, across resumes too (a resuming HELLO counts what the app read). A peer that sends past it is reset. A node
+  remembers the last 4096 channels that ended on it and refuses to resume them: a sender that read
+  nothing resumes with the same HELLO that opens a channel. The stream is read and written
   on tasks of their own: a write into a connection the peer has closed, unnoticed (as over Tor),
   can hang, and must not keep the driver from taking the peer's resume on a new stream. Through rtc-node "the app" is
   the node's client only if its session uses receive credit (`recvCredit`); otherwise the node

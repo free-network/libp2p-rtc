@@ -238,6 +238,8 @@ fn byte_permits(len: usize) -> u32 {
 }
 /// How long a channel waits to be resumed after its stream broke.
 pub const RESUME_TIMEOUT: Duration = Duration::from_secs(60);
+/// How many ended channels a node remembers, to refuse resuming them (see [`Resumable`]).
+const ENDED: usize = 4096;
 /// How long the other side has to answer HELLO.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause between attempts to reopen a broken channel.
@@ -379,6 +381,11 @@ type Registered = (PeerId, TorPolicy, mpsc::Sender<Attach>, Arc<Gauges>);
 /// Channels that can be resumed, by id, and addresses we know for peers.
 pub(crate) struct Resumable {
     channels: HashMap<[u8; 16], Registered>,
+    /// Channels that ended here, newest last. An opener that has read nothing resumes with the
+    /// HELLO that opens a channel, so this is how it's told apart once the channel is gone.
+    /// ponytail: the last ENDED ids only; a node that ends more channels than that while a peer
+    /// is still catching up forgets them (a node restart forgets them all).
+    ended: VecDeque<[u8; 16]>,
     /// ponytail: grows with every peer dialled; prune if a node dials many short-lived peers.
     pub(crate) addrs: HashMap<PeerId, Vec<Multiaddr>>,
     /// Peers that lost a connection. yamux doesn't wake streams of a connection we closed
@@ -397,7 +404,7 @@ impl Resumable {
 
 impl Default for Resumable {
     fn default() -> Self {
-        Self { channels: HashMap::new(), addrs: HashMap::new(), closed: broadcast::channel(64).0, going_away: watch::channel(None).0 }
+        Self { channels: HashMap::new(), ended: VecDeque::new(), addrs: HashMap::new(), closed: broadcast::channel(64).0, going_away: watch::channel(None).0 }
     }
 }
 
@@ -479,7 +486,11 @@ async fn accept_channel(
             return;
         }
     };
-    let resume = lock(&node.resumable).channels.get(&id).filter(|(p, _, _, _)| *p == peer).map(|(_, policy, tx, _)| (*policy, tx.clone()));
+    let (resume, ended) = {
+        let resumable = lock(&node.resumable);
+        let resume = resumable.channels.get(&id).filter(|(p, _, _, _)| *p == peer).map(|(_, policy, tx, _)| (*policy, tx.clone()));
+        (resume, resumable.ended.contains(&id))
+    };
     // A resumed channel keeps its own policy; a new one gets its protocol's.
     let policy = resume.as_ref().map(|(policy, _)| *policy).or(sink.as_ref().map(|(_, policy)| *policy)).unwrap_or_default();
     let allowed = match policy {
@@ -498,7 +509,7 @@ async fn accept_channel(
                 tracing::debug!(%peer, "channel is busy resuming, dropping the extra stream: {e}");
             }
         }
-        (None, Some((sink, policy))) if received == 0 => {
+        (None, Some((sink, policy))) if received == 0 && !ended => {
             let (channel, driver) = Driver::new(node.clone(), id, peer, protocol, false, policy);
             match sink.try_send(channel) {
                 Ok(()) => {
@@ -507,7 +518,7 @@ async fn accept_channel(
                 Err(_) => refuse(attach.stream, peer, &node.meter).await,
             }
         }
-        // Unregistered, or resuming a channel we've forgotten.
+        // Unregistered, or resuming a channel that ended here or that we've forgotten.
         (None, _) => refuse(attach.stream, peer, &node.meter).await,
     }
 }
@@ -1009,7 +1020,14 @@ impl Driver {
                 Pumped::Ended(reason) => break Some(reason),
             }
         };
-        lock(&self.node.resumable).channels.remove(&self.id);
+        {
+            let mut resumable = lock(&self.node.resumable);
+            resumable.channels.remove(&self.id);
+            if resumable.ended.len() == ENDED {
+                resumable.ended.pop_front();
+            }
+            resumable.ended.push_back(self.id);
+        }
         self.state.send_replace(ChannelState::Closed(end));
         self.credit.close();
         self.bytes.close();

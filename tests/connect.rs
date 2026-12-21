@@ -401,6 +401,31 @@ async fn resuming_never_lets_the_peer_send_past_the_window() {
     assert_eq!(timeout(T, b_ch.recv()).await.unwrap().unwrap(), None);
 }
 
+/// A channel that already ended on the acceptor can't be resumed into a new one: the opener's
+/// HELLO says 0 frames read when it only ever sent, which is what opening a channel says too.
+/// Found by the chaos lab (plans/chaos-net.md): the acceptor's app got a new channel that began
+/// mid-stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn resuming_a_channel_the_acceptor_ended_is_reset() {
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let mut a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let mut a_state = a_ch.state();
+    let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+    a_ch.send(b"one").await.unwrap();
+    assert_eq!(timeout(T, b_ch.recv()).await.unwrap().unwrap().unwrap(), b"one");
+    // B gives up on the channel while the connection is down: A never hears of it.
+    let mut b_state = b_ch.state();
+    b.disconnect(a.peer_id()).await.unwrap();
+    timeout(T, b_state.wait_for(|s| *s == libp2p_rtc::ChannelState::Stalled)).await.unwrap().unwrap();
+    b_ch.reset();
+    let end = timeout(T, a_state.wait_for(|s| matches!(s, libp2p_rtc::ChannelState::Closed(_)))).await.expect("A's channel never ended").unwrap().clone();
+    assert_eq!(end, libp2p_rtc::ChannelState::Closed(Some(libp2p_rtc::CloseReason::Reset)));
+    assert!(timeout(Duration::from_secs(1), b_in.next()).await.is_err(), "B's app got A's resumed channel as a new one");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn channels_resume_after_the_connection_breaks() {
     let (a, _a_events) = Node::start(config()).await.unwrap();

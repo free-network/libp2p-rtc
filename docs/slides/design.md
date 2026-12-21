@@ -493,8 +493,8 @@ sequenceDiagram
 Reconnecting tries known addresses, then discovery. Only the opener opens the new stream.
 
 - HELLO counts what the app *read*, like an ACK: resuming never hands the sender credit for unread frames, so a reader holds at most a window however often it resumes.
-- Unknown id with a non-zero count → RESET (the peer restarted).
-- yamux doesn't wake streams of a connection we closed ourselves, so on every connection close each channel writes a repeated ACK: a dead stream fails at once and stalls.
+- RESET for an unknown id with a count > 0 (peer restarted), or one of the last 4096 that ended here (count 0 is also an open).
+- yamux doesn't wake streams of a connection we closed: each channel writes a repeated ACK on any close; a dead stream fails and stalls.
 
 ---
 
