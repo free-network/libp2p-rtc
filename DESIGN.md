@@ -291,7 +291,7 @@ libp2p's QUIC transport doesn't expose datagrams, so there is no unreliable path
   when its relay goes away, and relays tell the publisher who subscribes. A publisher can leave a
   header (codec setup, a keyframe) that relays send each new subscriber first, and ask relays
   to mirror the stream from the one it uploads to, so it reaches more than 64 listeners while
-  it uploads once (`/replicate/2`). Subscribers start on a random relay of the ticket's.
+  it uploads once (`/replicate/2`). Subscribers start on a random relay of the ticket's, never themselves (a node can't dial itself).
   Spore's radio uses
   it, falling back to direct channels. Wire format: PROTOCOL.md, *Replicator streams*; design notes: `plans/replicator.md`.
 

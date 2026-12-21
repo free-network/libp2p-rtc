@@ -1572,7 +1572,12 @@ impl Node {
     /// Listens to the stream in `ticket`. Fails if none of its relays has the stream. If the
     /// relay goes away, tries the ticket's relays again for a minute before giving up.
     pub async fn subscribe(&self, ticket: &Ticket) -> Result<Subscription> {
-        let relays = relays_of(&ticket.relays);
+        // A node can't dial itself: a relay of the ticket's listens through the others.
+        let mut relays = relays_of(&ticket.relays);
+        relays.retain(|(relay, _)| *relay != self.peer_id);
+        if relays.is_empty() && !ticket.relays.is_empty() {
+            return Err(Error::Replicate("the ticket's only relay is this node: subscribe from another one".into()));
+        }
         // From a random relay of the ticket's, so subscribers spread over them.
         let start = usize::from(random::<1>()[0]) % relays.len().max(1);
         let (at, r, w) = self.subscribe_any(ticket.id, &relays, start).await?;

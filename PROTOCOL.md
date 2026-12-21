@@ -326,7 +326,9 @@ for it.
 - **If a relay goes away,** the node moves the stream to another relay and sends a `ticket`
   event; share the new ticket. If the relay comes back within 30 s, the node takes its stream
   over again there, and subscribers see only a `gap`.
-- **`subscribe`** starts on a random relay of the ticket's, so subscribers spread over them. It fails with `bad_ticket` or `replicate_failed` (e.g. `unknown`: no relay in the
+- **`subscribe`** starts on a random relay of the ticket's, so subscribers spread over them. A
+  node that is one of them listens through the others, and fails with `replicate_failed` if it
+  is the only one. It fails with `bad_ticket` or `replicate_failed` (e.g. `unknown`: no relay in the
   ticket has the stream). Frames arrive as binary messages, losses as `gap` events, the end as
   `eof` then `closed`. If the relay connection breaks, the node subscribes again on the
   ticket's relays for a minute before the channel closes with `replicate_failed`. Sending on a

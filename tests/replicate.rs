@@ -388,6 +388,35 @@ async fn a_mirror_relay_copies_the_stream_from_the_one_we_upload_to() {
     assert_eq!(next(&mut sub).await, None, "the end reaches the mirror's subscribers");
 }
 
+/// A relay node listens to a stream it carries itself through the ticket's other relay: a node
+/// can't dial itself. Found by the chaos lab (plans/chaos-net.md).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_listens_through_the_tickets_other_relay() {
+    let ((a, a_addr), (_b, b_addr)) = (relay(generous()).await, relay(generous()).await);
+    let publisher = node().await;
+    let options = PublishOptions { relays: 1, candidates: vec![a_addr.clone(), b_addr.clone()], mirrors: 1, ..PublishOptions::default() };
+    let mut publication = timeout(T, publisher.publish(options)).await.expect("timed out").unwrap();
+    let ticket = publication.ticket();
+    assert_eq!(ticket.relays.len(), 2);
+    for _ in 0..5 {
+        // Whichever relay it starts at, A never dials itself.
+        // (A is a relay of the stream's, so the publisher doesn't list it as a listener.)
+        let mut sub = subscribe(&a, &ticket).await;
+        let heard = async {
+            loop {
+                publication.send(b"hi").await.unwrap();
+                if let Ok(frame) = timeout(Duration::from_millis(200), sub.next()).await {
+                    return frame.map(|f| f.unwrap());
+                }
+            }
+        };
+        assert_eq!(timeout(T, heard).await.expect("A hears the stream"), Some(Frame::Data(b"hi".to_vec())));
+    }
+    let only_a = Ticket { relays: vec![a_addr], ..ticket };
+    let err = timeout(T, a.subscribe(&only_a)).await.expect("timed out").err().expect("no relay but itself");
+    assert!(err.to_string().contains("only relay is this node"), "{err}");
+}
+
 /// Spore's first tune-in: a fresh listener node with auto-relay on the stream's relay subscribes at
 /// once, and opens a channel to the broadcaster (reachable through the relay) to say it listens.
 #[tokio::test(flavor = "multi_thread")]
