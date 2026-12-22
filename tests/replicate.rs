@@ -481,6 +481,7 @@ async fn a_listener_in_debt_pays_it_off_and_keeps_listening() {
     let publisher = node().await;
     let mut publication = publish(&publisher, &relay_addr).await;
     let ticket = publication.ticket();
+    publication.set_header(b"codec").await.unwrap();
     let sending = tokio::spawn(async move {
         for i in 0u32.. {
             if publication.send(&i.to_be_bytes()).await.is_err() {
@@ -491,15 +492,17 @@ async fn a_listener_in_debt_pays_it_off_and_keeps_listening() {
     });
     let (listener, _events) = Node::start(listener_config).await.unwrap();
     let mut sub = subscribe(&listener, &ticket).await;
-    // Frames start once it has paid, and then keep coming.
+    // Frames start once it has paid, the header (held back while it was out of credit) first,
+    // and then keep coming.
     let first = timeout(T, async {
         loop {
-            if let Some(Ok(Frame::Data(_))) = sub.next().await {
-                return;
+            match sub.next().await {
+                Some(Ok(Frame::Gap(_))) => {}
+                other => return other.map(|f| f.unwrap()),
             }
         }
     });
-    first.await.expect("never heard the stream");
+    assert_eq!(first.await.expect("never heard the stream"), Some(Frame::Header(b"codec".to_vec())));
     for _ in 0..100 {
         match timeout(Duration::from_secs(2), sub.next()).await {
             Ok(Some(Ok(_))) => {}

@@ -353,7 +353,7 @@ len` (big-endian) and `len` bytes, at most 64 KiB. Kinds:
 | 7 | `PAY` | relay | credit is running out: buy some (`/libp2p-rtc/metering/1`). `u64` BE: what the peer owes beyond what it gave (empty from older relays). Sent again every 10 s while credit stays short |
 | 8 | `JOINED` | relay | to the publisher: a subscriber's PeerId (bytes). Also, for each current subscriber, after a `CREATE` that takes the stream over again |
 | 9 | `LEFT` | relay | to the publisher: that subscription ended |
-| 10 | `HEADER` | publisher, relay | (`/2` only) a sealed header: the relay keeps the latest, sends it to each new subscriber right after `OK`, and to current ones when it changes |
+| 10 | `HEADER` | publisher, relay | (`/2` only) a sealed header: the relay keeps the latest, sends it to each new subscriber right after `OK`, and to current ones when it changes. One it can't send for want of credit goes before the subscriber's next frame: none goes before it |
 | 11 | `MIRROR` | publisher | (`/2` only, first message) `id ‖ (u16 len ‖ multiaddr)…`: subscribe to stream `id` on the relay at those addresses and copy it. `OK`, or `ERROR` `taken`, `full` or `upstream` |
 
 - **Versions:** relays serve `/1` and `/2`; publishers and subscribers try `/2` first. `/2` adds

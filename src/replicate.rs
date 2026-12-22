@@ -991,15 +991,8 @@ async fn forward(
 ) -> std::io::Result<()> {
     write_msg(w, OK, &[]).await?;
     let mut asked = None;
-    if let Some(header) = header {
-        let credit = relay.charge(peer, header.len() + 5);
-        if let Some(owed) = relay.ask_to_pay(peer, credit, &mut asked) {
-            write_msg(w, PAY, &owed).await?;
-        }
-        if credit != Credit::Out {
-            write_msg(w, HEADER, &header).await?;
-        }
-    }
+    // The header not sent yet, for want of credit: nothing goes before it.
+    let mut owed = header;
     loop {
         let (frames, ended, broken) = {
             let mut state = lock_queue(queue);
@@ -1012,13 +1005,26 @@ async fn forward(
         }
         // The whole backlog in one write: flushing each frame can't keep up with a burst.
         let mut batch = Vec::new();
-        for (kind, frame) in frames {
+        let mut send = |kind: u8, frame: &[u8]| {
             let credit = relay.charge(peer, frame.len() + 5);
-            if let Some(owed) = relay.ask_to_pay(peer, credit, &mut asked) {
-                push_msg(&mut batch, PAY, &owed);
+            if let Some(due) = relay.ask_to_pay(peer, credit, &mut asked) {
+                push_msg(&mut batch, PAY, &due);
             }
             if credit != Credit::Out {
-                push_msg(&mut batch, kind, &frame);
+                push_msg(&mut batch, kind, frame);
+            }
+            credit != Credit::Out
+        };
+        for (kind, frame) in owed.take().map(|header| (HEADER, header)).into_iter().chain(frames) {
+            if kind == DATA
+                && let Some(header) = owed.take()
+                && !send(HEADER, &header)
+            {
+                owed = Some(header);
+                continue;
+            }
+            if !send(kind, &frame) && kind == HEADER {
+                owed = Some(frame);
             }
         }
         if !batch.is_empty() {
