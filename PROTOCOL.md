@@ -493,7 +493,9 @@ connection closes. When another connection to the same peer closes, it writes a 
 which fails on a dead stream; it also writes one as soon as it has a stream (opened or resumed),
 so a connection that closed before it was listening is caught too. A connection that goes quiet
 without closing (a peer gone behind Tor, a path silently dropped) is closed after 3 pings in a row
-fail (15 s apart, 20 s timeout), so its channels stall too.
+fail (15 s apart, 20 s timeout), so its channels stall too. Its channels stall at once: libp2p's
+close can wait forever to flush to the dead path, so from then on the node no longer counts the
+connection, and new streams and dials ignore it.
 
 ## Node behaviour
 

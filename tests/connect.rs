@@ -569,11 +569,40 @@ async fn a_connection_that_goes_quiet_is_closed_and_its_channels_stall() {
     let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
     a_ch.send(b"one").await.unwrap();
     assert_eq!(timeout(T, b_ch.recv()).await.unwrap().unwrap().unwrap(), b"one");
+    // Raw streams B drains, so that once frozen A's writes fill the sockets: closing the connection
+    // then never finishes (yamux can't flush its GoAway), as over a Tor stream gone dead.
+    let mut b_raw = b.accept_raw("/test/fill/1").unwrap();
+    tokio::spawn(async move {
+        while let Some(mut s) = b_raw.next().await {
+            tokio::spawn(async move { while futures::AsyncReadExt::read(&mut s, &mut [0u8; 65536]).await.is_ok_and(|n| n > 0) {} });
+        }
+    });
+    for _ in 0..64 {
+        let mut s = a.open_raw(b.peer_id(), "/test/fill/1").await.unwrap();
+        tokio::spawn(async move { while futures::AsyncWriteExt::write_all(&mut s, &[0u8; 65536]).await.is_ok() {} });
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
     freeze.send(true).unwrap();
     timeout(Duration::from_secs(120), a_state.wait_for(|s| *s != libp2p_rtc::ChannelState::Open))
         .await
         .expect("A's channel never noticed its connection went quiet")
         .unwrap();
+    // And it resumes as soon as B is reachable another way.
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    a_ch.send(b"two").await.unwrap();
+    // The resume already under way may first spend up to 20 s looking B up.
+    assert_eq!(timeout(Duration::from_secs(60), b_ch.recv()).await.expect("the channel never resumed").unwrap().unwrap(), b"two");
+}
+
+/// Two dials to one peer at once: the one that fails must not fail the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_dial_does_not_fail_another_in_flight() {
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let refused: Multiaddr = "/ip4/127.0.0.1/tcp/1".parse().unwrap();
+    let (bad, good) = tokio::join!(a.dial(b.peer_id(), vec![refused]), a.dial(b.peer_id(), b.listen_addrs().await.unwrap()));
+    assert!(bad.is_err());
+    good.expect("the good dial was failed with the refused one");
 }
 
 #[tokio::test(flavor = "multi_thread")]
