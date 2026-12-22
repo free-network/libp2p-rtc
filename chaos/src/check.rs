@@ -175,6 +175,27 @@ impl Run {
                 c.records.push(r.clone());
             }
         }
+        // A browser page that reloads (a fault) takes its channels with it, unrecorded: their ids
+        // start with the page's boot time. They end, with an error, where the next boot begins.
+        // Records still on their way to the host are lost too (see `reloaded`).
+        for (agent, records) in self.agents.iter().filter(|(a, _)| a.starts_with('b')) {
+            let mut boot: Option<&str> = None;
+            for r in records {
+                let Some(this) = r["chan"].as_str().and_then(|c| c.split(':').next()) else { continue };
+                if let Some(old) = boot.filter(|b| *b != this) {
+                    let reload = json!({ "ev": "end", "t": t(r), "error": { "code": "reload", "message": "the browser page reloaded" } });
+                    for c in self.chans.values_mut().filter(|c| c.agent == *agent && c.end.is_none() && c.records.first().and_then(|f| f["chan"].as_str()).is_some_and(|id| id.split(':').next() == Some(old))) {
+                        c.end = Some(reload.clone());
+                    }
+                }
+                boot = Some(this);
+            }
+        }
+    }
+
+    /// Whether `c` was cut off by its browser page reloading: its last records may be missing.
+    fn reloaded(c: &Chan) -> bool {
+        c.end.as_ref().is_some_and(|e| e["error"]["code"] == "reload")
     }
 
     /// Faults active at `at`, or healed less than `after` ms before it.
@@ -249,7 +270,7 @@ impl Run {
             let (sent, received) = (sends.len() as u64, recvs.len() as u64);
             let errored = sender.end.as_ref().is_some_and(Self::is_error) || receiver.and_then(|c| c.end.as_ref()).is_some_and(Self::is_error);
             let last_send = t(sends.last().unwrap());
-            if received > sent {
+            if received > sent && !Self::reloaded(sender) {
                 found.push(("phantom", "more messages arrived than were sent", last_send, nodes.clone(), format!("{uid}: {received} received, {sent} sent"), uid.clone()));
             } else if received < sent && !errored {
                 let missing_from = recvs.len();
