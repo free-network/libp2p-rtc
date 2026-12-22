@@ -136,7 +136,9 @@ async function rel(chan, lifetime) {
     const message = await chan.send(randomBytes(size()));
     try {
       await channel.write(message);
-    } catch {
+    } catch (e) {
+      // Recorded as sent, but the SDK refused it: the oracle doesn't count it.
+      rec('unsent', { chan: chan.chan, uid: hex(chan.sendUid), seq: chan.sent - 1, error: String(e?.message ?? e) });
       break;
     }
     if (burst > 0) burst--;
@@ -155,7 +157,7 @@ async function live(chan, lifetime) {
   while (!channel.closed && !stopped() && Date.now() < deadline) {
     if (channel.credit > 0) {
       const message = await chan.send(randomBytes(200));
-      channel.sendLatest(message);
+      if (!channel.sendLatest(message)) rec('unsent', { chan: chan.chan, uid: hex(chan.sendUid), seq: chan.sent - 1, error: 'sendLatest refused it' });
     }
     await sleep(20);
   }

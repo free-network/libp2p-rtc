@@ -30,6 +30,7 @@ SHA-256 of those bytes (32).
 | `opened` | `kind`, `to`, `ms` | an `open` succeeded, after `ms` |
 | `open_failed` | `kind`, `to`, `error` | `open`/`subscribe`/`publish` failed |
 | `send` | `uid`, `seq`, `len` | a message was handed to the node |
+| `unsent` | `uid`, `seq`, `error` | browsers: the SDK refused the message just recorded as `send` (not counted as sent) |
 | `recv` | `uid`, `seq`, `len`, `ok`, `lat` | a message arrived; `ok`: the hash matched; `lat`: ms since `ts` |
 | `gap` | `uid?`, `kind`, `lost` | the node reported lost frames (live channels, subscriptions) |
 | `header` | `stream` | a subscription's next frame is the publisher's header |

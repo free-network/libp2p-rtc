@@ -193,6 +193,12 @@ impl Run {
         }
     }
 
+    /// What `c` sent: its `send` records but those the SDK then refused (`unsent`, browsers).
+    fn sends(c: &Chan) -> Vec<&Value> {
+        let unsent: Vec<&Value> = c.records.iter().filter(|r| r["ev"] == "unsent").map(|r| &r["seq"]).collect();
+        c.records.iter().filter(|r| r["ev"] == "send" && !unsent.contains(&&r["seq"])).collect()
+    }
+
     /// Whether `c` was cut off by its browser page reloading: its last records may be missing.
     fn reloaded(c: &Chan) -> bool {
         c.end.as_ref().is_some_and(|e| e["error"]["code"] == "reload")
@@ -244,7 +250,7 @@ impl Run {
         let mut found = Vec::new();
         for (_, sender) in self.senders("rel") {
             let uid = sender.send_uid.clone().unwrap();
-            let sends: Vec<&Value> = sender.records.iter().filter(|r| r["ev"] == "send").collect();
+            let sends = Self::sends(sender);
             if sends.is_empty() {
                 continue;
             }
@@ -288,6 +294,12 @@ impl Run {
                 && !self.left_out(stall.0, stall.0 + stall.1)
             {
                 found.push(("stall", "a channel stopped moving with no fault to blame", stall.0, nodes.clone(), format!("{uid}: nothing arrived for {} s with {} outstanding", stall.1 / 1000, stall.2), uid.clone()));
+            }
+            // The SDK refusing a write on a channel that then ended cleanly hid an error.
+            if let Some(r) = sender.records.iter().find(|r| r["ev"] == "unsent")
+                && !errored
+            {
+                found.push(("refused-write", "a write was refused on a channel that ended without an error", t(r), nodes.clone(), format!("{uid}: seq {}: {}", r["seq"], r["error"].as_str().unwrap_or_default()), uid.clone()));
             }
             // A channel still open after the drain hangs.
             if sender.end.is_none() {
@@ -381,7 +393,7 @@ impl Run {
             // A clean end on both sides: every frame arrived or was reported dropped.
             let sender = self.chans.values().find(|s| s.kind == "live" && s.send_uid.as_deref() == Some(uid.as_str()));
             if let (Some(sender), Some(end)) = (sender, &c.end) {
-                let sent = sender.records.iter().filter(|r| r["ev"] == "send").count() as u64;
+                let sent = Self::sends(sender).len() as u64;
                 if !Self::is_error(end) && sender.end.as_ref().is_some_and(|e| !Self::is_error(e)) && received + lost_total != sent {
                     found.push((t(end), c.agent.clone(), c.to.clone(), format!("{uid}: {sent} sent, {received} received, {lost_total} reported dropped"), uid.clone(), "live-gap"));
                 }
