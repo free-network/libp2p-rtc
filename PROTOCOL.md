@@ -435,6 +435,7 @@ The stream carries frames of the form `u8 type | u32 BE length | body`:
 | `4` RESET | empty: abort the channel |
 | `5` SKIP | `u64 BE`: the sender dropped this many messages here (live). Counts as one frame |
 | `6` GOAWAY | `u8`: 1 if the sender's node is restarting, 0 if it's shutting down. The channel ends |
+| `7` RESUME | as HELLO: the opener's first frame on a new stream for a channel it has (see *Resumption*) |
 
 - Both sides send HELLO first. The opener picks a random channel id and starts its count at 0.
   An acceptor answers RESET if the protocol isn't accepted any more.
@@ -464,21 +465,26 @@ When the stream breaks (connection lost, or the relayed connection is closed aft
 punching), both sides keep the channel state for 60 s and tell their sessions `stalled`.
 
 1. Each side reconnects to the other: on addresses it knows, then through discovery.
-2. Only the side that originally opened the channel opens a new stream. Its HELLO carries the same
-   channel id and its count of frames its app has read (as an ACK would), not of frames received.
+2. Only the side that originally opened the channel opens a new stream. It starts with RESUME
+   (not HELLO), which carries the same channel id and its count of frames its app has read (as an
+   ACK would), not of frames received.
 3. The acceptor matches the id (and the peer), replies with its own HELLO, and both sides resend
    every frame after the other's count. Sessions are told `resumed`. Frames a side received but
    its app hasn't read yet come again; it drops those copies. So a HELLO, like an ACK, gives the
    sender credit only for what was read, and however often a channel resumes, a reader holds at
    most a window. (Nodes from before this counted frames received, which let the sender send
    another window with each resume; their HELLO still works with these, both ways.)
-4. A HELLO with an unknown id and a non-zero count is answered with RESET, and the channel closes
-   with `reset`. This happens when the peer restarted or the channel already ended there. A count
-   of 0 is what opening a channel says too, and what an opener that only sends says on resuming:
-   so a node remembers the ids of the last 4096 channels that ended on it, and answers RESET to a
-   HELLO for one of those as well, rather than starting a new channel mid-stream. (After a
-   restart it remembers none: a channel resumed into it with a count of 0 starts over there.)
-5. After 60 s without resuming, the channel closes with `resume_timeout`.
+4. A RESUME with an unknown id is answered with RESET, and the channel closes with `reset`. This
+   happens when the peer restarted or the channel already ended there. RESUME never opens a
+   channel: a HELLO with count 0 does, and that is also what an opener that has read nothing
+   would resume with.
+5. Compatibility with nodes from before RESUME: they can't decode it and drop the stream, so an
+   opener whose RESUME gets no answer (the stream ends or errors, other than by timing out)
+   resumes with HELLO for the rest of that resume. They resume with HELLO themselves, which an
+   acceptor takes for a known id; for an unknown one it answers RESET to a non-zero count, and,
+   to a count of 0, it also answers RESET if the id is one of the last 4096 channels that ended on
+   it, rather than starting a new channel mid-stream.
+6. After 60 s without resuming, the channel closes with `resume_timeout`.
 
 yamux doesn't wake the streams of a connection the local node closed itself, which is what
 happens to the relayed connection after a hole punch. So whenever a connection to a peer closes,

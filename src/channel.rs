@@ -280,6 +280,8 @@ pub enum CloseReason {
 #[derive(Debug, PartialEq, Eq)]
 enum Frame {
     Hello { id: [u8; 16], received: u64 },
+    /// The opener's HELLO on a new stream for a channel it already has: never opens one.
+    Resume { id: [u8; 16], received: u64 },
     Data(Vec<u8>),
     Ack(u64),
     Fin,
@@ -300,6 +302,7 @@ impl Frame {
             Frame::Reset => (4, Vec::new()),
             Frame::Skip(n) => (5, n.to_be_bytes().to_vec()),
             Frame::GoAway { restarting } => (6, vec![u8::from(*restarting)]),
+            Frame::Resume { id, received } => (7, [&id[..], &received.to_be_bytes()].concat()),
         };
         let mut bytes = Vec::with_capacity(5 + body.len());
         bytes.push(kind);
@@ -319,6 +322,7 @@ impl Frame {
             (4, 0) => Frame::Reset,
             (5, 8) => Frame::Skip(u64_at(&body)),
             (6, 1) if body[0] <= 1 => Frame::GoAway { restarting: body[0] == 1 },
+            (7, 24) => Frame::Resume { id: body[..16].try_into().expect("16 bytes"), received: u64_at(&body[16..]) },
             _ => return Err(bad("malformed channel frame")),
         })
     }
@@ -469,7 +473,7 @@ impl Node {
     }
 }
 
-/// Reads the opener's HELLO and resumes the channel it names, or starts a new one.
+/// Reads the opener's HELLO (or RESUME) and resumes the channel it names, or starts a new one.
 /// `sink`: where new channels go, and the tor policy they get.
 async fn accept_channel(
     node: Node,
@@ -479,8 +483,9 @@ async fn accept_channel(
     mut stream: Stream,
     sink: Option<(mpsc::Sender<Channel>, TorPolicy)>,
 ) {
-    let (id, received) = match handshake(&mut stream, peer, &node.meter).await {
-        Ok(Some(Frame::Hello { id, received })) => (id, received),
+    let (id, received, resuming) = match handshake(&mut stream, peer, &node.meter).await {
+        Ok(Some(Frame::Hello { id, received })) => (id, received, false),
+        Ok(Some(Frame::Resume { id, received })) => (id, received, true),
         outcome => {
             tracing::debug!(%peer, %protocol, ?outcome, "dropping a stream without HELLO");
             return;
@@ -509,7 +514,9 @@ async fn accept_channel(
                 tracing::debug!(%peer, "channel is busy resuming, dropping the extra stream: {e}");
             }
         }
-        (None, Some((sink, policy))) if received == 0 && !ended => {
+        // Nodes from before RESUME resume with HELLO: one that has read nothing says 0, as an
+        // open does, so ended channels are remembered too.
+        (None, Some((sink, policy))) if !resuming && received == 0 && !ended => {
             let (channel, driver) = Driver::new(node.clone(), id, peer, protocol, false, policy);
             match sink.try_send(channel) {
                 Ok(()) => {
@@ -1329,6 +1336,7 @@ impl Driver {
         let deadline = crate::rt::Instant::now() + RESUME_TIMEOUT;
         let mut going_away = lock(&self.node.resumable).going_away.subscribe();
         let mut tries = 0u32;
+        let mut legacy = false;
         loop {
             let node = self.node.clone();
             // What our app has read (see `attach`).
@@ -1343,7 +1351,7 @@ impl Driver {
                 if !opener {
                     return std::future::pending().await;
                 }
-                reopen(&node, peer, protocol, id, received, policy).await
+                reopen(&node, peer, protocol, id, received, policy, legacy).await
             };
             tokio::select! {
                 () = crate::rt::sleep_until(deadline) => return Err(CloseReason::ResumeTimeout),
@@ -1355,6 +1363,11 @@ impl Driver {
                     Err(Reopen::Fatal(reason)) => return Err(reason),
                     Err(Reopen::Retry(why)) => {
                         tracing::debug!(peer = %self.peer, %why, "couldn't resume the channel yet");
+                        tries += 1;
+                    }
+                    Err(Reopen::Unanswered(why)) => {
+                        tracing::debug!(peer = %self.peer, %why, "no answer to RESUME: trying HELLO, as nodes before it resume");
+                        legacy = true;
                         tries += 1;
                     }
                 },
@@ -1369,6 +1382,8 @@ impl Driver {
 
 enum Reopen {
     Retry(String),
+    /// The peer dropped the stream on our RESUME without an answer: a node from before RESUME.
+    Unanswered(String),
     Fatal(CloseReason),
 }
 
@@ -1388,20 +1403,28 @@ async fn reopen(
     id: [u8; 16],
     received: u64,
     policy: TorPolicy,
+    legacy: bool,
 ) -> std::result::Result<Attach, Reopen> {
     let retry = |e: &dyn std::fmt::Display| Reopen::Retry(e.to_string());
+    // A node from before RESUME can't read it and drops the stream: no answer, but no timeout.
+    let unanswered = |why: String| if legacy { Reopen::Retry(why) } else { Reopen::Unanswered(why) };
     let mut stream = crate::rt::timeout(HANDSHAKE_TIMEOUT, node.open_stream(peer, protocol, policy))
         .await
         .map_err(|e| retry(&e))?
         .map_err(|e| retry(&e))?;
-    write_frame(&mut stream, &Frame::Hello { id, received }, peer, &node.meter).await.map_err(|e| retry(&e))?;
-    match handshake(&mut stream, peer, &node.meter).await.map_err(|e| retry(&e))? {
+    let hello = if legacy { Frame::Hello { id, received } } else { Frame::Resume { id, received } };
+    write_frame(&mut stream, &hello, peer, &node.meter).await.map_err(|e| retry(&e))?;
+    let answer = handshake(&mut stream, peer, &node.meter).await.map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => retry(&e),
+        _ => unanswered(e.to_string()),
+    })?;
+    match answer {
         Some(Frame::Hello { id: theirs, received: peer_received }) if theirs == id => {
             Ok(Attach { stream, peer_received, say_hello: false, told: received })
         }
         // The peer has forgotten the channel (it ended there, or the peer restarted).
         Some(Frame::Reset) => Err(Reopen::Fatal(CloseReason::Reset)),
-        None => Err(Reopen::Retry("stream closed during HELLO".into())),
+        None => Err(unanswered("stream closed during HELLO".into())),
         Some(other) => Err(Reopen::Fatal(CloseReason::Protocol(format!("answered {other:?} to HELLO")))),
     }
 }
@@ -1414,6 +1437,7 @@ mod tests {
     fn frames_round_trip_and_reject_garbage() {
         let frames = [
             Frame::Hello { id: [7; 16], received: 1 << 40 },
+            Frame::Resume { id: [7; 16], received: 3 },
             Frame::Data(b"hi".to_vec()),
             Frame::Data(Vec::new()),
             Frame::Ack(42),

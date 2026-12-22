@@ -462,17 +462,18 @@ One libp2p stream per channel, so libp2p negotiates the protocol. Frames: `u8 ty
 
 | type | body |
 |---|---|
-| `0` HELLO | 16-byte channel id, `u64` frames received |
+| `0` HELLO | 16-byte channel id, `u64` frames read |
 | `1` DATA | one message, ≤ 16 MiB |
 | `2` ACK | `u64` frames the receiving **app has read** |
 | `3` FIN | the sender sends no more |
 | `4` RESET | abort |
 | `5` SKIP | `u64`: the sender dropped this many here (live) |
 | `6` GOAWAY | `u8` restarting: the sender's node is stopping, the channel ends now |
+| `7` RESUME | as HELLO, on a new stream for a channel the opener has: never opens one |
 
-- ACK means *read by the app*, not *arrived*: the **window: 16 frames, 4 MiB** bounds memory on both sides (a bigger message goes alone). A sender past it gets RESET. `Node::flow()` shows each channel's `unacked` and `unread`.
+- ACK means *read by the app*, not *arrived*: the **window: 16 frames, 4 MiB** bounds memory on both sides (a bigger message goes alone); past it, RESET.
 - `raw` framing: the stream's bytes as they are, for other libp2p implementations. No resumption; one cut off is reset, never a clean end for the peer.
-- `live` (`send_latest`): sends never wait; when the peer is behind, the **oldest unsent** are dropped and it gets a `gap`.
+- `live` (`send_latest`): never waits; while the peer is behind, the **oldest unsent** are dropped and it gets a `gap`.
 
 ---
 
@@ -483,7 +484,7 @@ sequenceDiagram
   participant O as Opener
   participant A as Acceptor
   Note over O,A: stream breaks: both keep state 60 s, "stalled"
-  O->>A: reconnect, new stream: HELLO {same id, frames its app read}
+  O->>A: reconnect, new stream: RESUME {same id, frames its app read}
   A->>O: HELLO {its count}
   Note over O,A: resend frames after the other's count, "resumed"<br/>(copies of what a side holds unread are dropped)
 ```
@@ -493,7 +494,7 @@ sequenceDiagram
 Reconnecting tries known addresses, then discovery. Only the opener opens the new stream.
 
 - HELLO counts what the app *read*, like an ACK: resuming never hands the sender credit for unread frames, so a reader holds at most a window however often it resumes.
-- RESET for an unknown id with a count > 0 (peer restarted), or one of the last 4096 that ended here (count 0 is also an open).
+- RESUME for an unknown id → RESET (ended here, or the peer restarted). Older nodes drop RESUME unread: the opener falls back to HELLO.
 - yamux doesn't wake streams of a connection we closed: each channel writes a repeated ACK on any close and on a new stream; a dead one fails and stalls.
 
 ---
