@@ -517,6 +517,111 @@ async fn resuming_falls_back_to_hello_for_older_nodes() {
     assert_eq!(kinds, [0, 7, 0], "open, RESUME (dropped), then HELLO");
 }
 
+/// Two current nodes negotiate v2 of the channel protocol, where frame types a node doesn't know
+/// are skipped, not an error: later versions can add frames without breaking it.
+#[tokio::test(flavor = "multi_thread")]
+async fn channels_negotiate_v2_and_skip_frames_they_dont_know() {
+    use futures::{AsyncReadExt, AsyncWriteExt};
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    // B: a v2 acceptor frame by frame, on the name only v2 nodes offer.
+    let mut b_in = b.accept_raw(&format!("{FILES}+rtc/2")).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let acceptor = tokio::spawn(async move {
+        let mut s = b_in.next().await.unwrap();
+        let mut header = [0u8; 5];
+        s.read_exact(&mut header).await.unwrap();
+        let mut body = vec![0u8; u32::from_be_bytes(header[1..].try_into().unwrap()) as usize];
+        s.read_exact(&mut body).await.unwrap();
+        assert_eq!(header[0], 0, "HELLO first");
+        let hello = [&[0u8][..], &24u32.to_be_bytes(), &body[..16], &0u64.to_be_bytes()].concat();
+        let unknown = [&[200u8][..], &3u32.to_be_bytes(), b"new"].concat();
+        let data = [&[1u8][..], &1u32.to_be_bytes(), b"x"].concat();
+        s.write_all(&[hello, unknown, data].concat()).await.unwrap();
+        s.flush().await.unwrap();
+        s
+    });
+    let mut a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let _s = timeout(T, acceptor).await.unwrap().unwrap();
+    assert_eq!(timeout(T, a_ch.recv()).await.unwrap().unwrap().unwrap(), b"x");
+}
+
+/// A v2 peer understands RESUME: one that drops the stream unanswered is asked again with RESUME,
+/// never with the HELLO that v1 nodes from before RESUME need.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_v2_resume_never_falls_back_to_hello() {
+    use futures::{AsyncReadExt, AsyncWriteExt};
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept_raw(&format!("{FILES}+rtc/2")).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let acceptor = tokio::spawn(async move {
+        let mut kinds = Vec::new();
+        let mut open = None;
+        while kinds.len() < 3 {
+            let mut s = b_in.next().await.unwrap();
+            let mut header = [0u8; 5];
+            s.read_exact(&mut header).await.unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(header[1..].try_into().unwrap()) as usize];
+            s.read_exact(&mut body).await.unwrap();
+            kinds.push(header[0]);
+            if header[0] == 0 {
+                let hello = [&[0u8][..], &24u32.to_be_bytes(), &body[..16], &0u64.to_be_bytes()].concat();
+                s.write_all(&hello).await.unwrap();
+                s.flush().await.unwrap();
+                open = Some(s); // dropped streams after this one: no answer
+            }
+        }
+        drop(open);
+        kinds
+    });
+    let _a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    a.disconnect(b.peer_id()).await.unwrap();
+    let kinds = timeout(Duration::from_secs(30), acceptor).await.expect("A stopped resuming").unwrap();
+    assert_eq!(kinds, [0, 7, 7], "open, then RESUME again and again");
+}
+
+/// A v2 channel's stream that goes silent stalls the channel, even on a connection that's fine
+/// (it answers pings): KEEPALIVE every 5 s, and 30 s of silence is a dead stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_v2_channel_whose_peer_goes_silent_stalls() {
+    use futures::{AsyncReadExt, AsyncWriteExt};
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept_raw(&format!("{FILES}+rtc/2")).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let acceptor = tokio::spawn(async move {
+        let mut s = b_in.next().await.unwrap();
+        let mut kinds = Vec::new();
+        let started = std::time::Instant::now();
+        // Answer HELLO, then only read: B's app is there, its side of the stream silent.
+        while started.elapsed() < Duration::from_secs(12) {
+            let mut header = [0u8; 5];
+            s.read_exact(&mut header).await.unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(header[1..].try_into().unwrap()) as usize];
+            s.read_exact(&mut body).await.unwrap();
+            if header[0] == 0 {
+                let hello = [&[0u8][..], &24u32.to_be_bytes(), &body[..16], &0u64.to_be_bytes()].concat();
+                s.write_all(&hello).await.unwrap();
+                s.flush().await.unwrap();
+            }
+            kinds.push(header[0]);
+        }
+        (kinds, s)
+    });
+    let a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let mut a_state = a_ch.state();
+    let opened = std::time::Instant::now();
+    let (kinds, _s) = timeout(T, acceptor).await.unwrap().unwrap();
+    assert!(kinds.iter().filter(|k| **k == 8).count() >= 2, "A sent no KEEPALIVE: {kinds:?}");
+    timeout(Duration::from_secs(40), a_state.wait_for(|s| *s == libp2p_rtc::ChannelState::Stalled))
+        .await
+        .expect("A's channel never noticed the peer went silent")
+        .unwrap();
+    assert!(opened.elapsed() >= Duration::from_secs(25), "stalled before the silence was long enough");
+}
+
 /// A connection that goes quiet without closing (the peer gone over Tor, a path silently dropped)
 /// is closed once it stops answering pings, so its channels stall and can resume instead of
 /// waiting on it forever. Found by the chaos lab (plans/chaos-net.md).

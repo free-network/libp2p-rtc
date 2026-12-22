@@ -25,8 +25,8 @@ pub struct Handler {
 
     receiver: mpsc::Receiver<NewStream>,
     pending_upgrade: Option<(
-        StreamProtocol,
-        oneshot::Sender<Result<Stream, OpenStreamError>>,
+        Vec<StreamProtocol>,
+        oneshot::Sender<Result<(Stream, StreamProtocol), OpenStreamError>>,
     )>,
 }
 
@@ -74,11 +74,11 @@ impl ConnectionHandler for Handler {
 
         match self.receiver.poll_next_unpin(cx) {
             Poll::Ready(Some(new_stream)) => {
-                self.pending_upgrade = Some((new_stream.protocol.clone(), new_stream.sender));
+                self.pending_upgrade = Some((new_stream.protocols.clone(), new_stream.sender));
                 return Poll::Ready(swarm::ConnectionHandlerEvent::OutboundSubstreamRequest {
                     protocol: swarm::SubstreamProtocol::new(
                         Upgrade {
-                            supported_protocols: vec![new_stream.protocol],
+                            supported_protocols: new_stream.protocols,
                         },
                         (),
                     ),
@@ -110,19 +110,19 @@ impl ConnectionHandler for Handler {
                 protocol: (stream, actual_protocol),
                 info: (),
             }) => {
-                let Some((expected_protocol, sender)) = self.pending_upgrade.take() else {
+                let Some((offered, sender)) = self.pending_upgrade.take() else {
                     debug_assert!(
                         false,
                         "Negotiated an outbound stream without a back channel"
                     );
                     return;
                 };
-                debug_assert_eq!(expected_protocol, actual_protocol);
+                debug_assert!(offered.contains(&actual_protocol));
 
-                let _ = sender.send(Ok(stream));
+                let _ = sender.send(Ok((stream, actual_protocol)));
             }
             ConnectionEvent::DialUpgradeError(DialUpgradeError { error, info: () }) => {
-                let Some((p, sender)) = self.pending_upgrade.take() else {
+                let Some((offered, sender)) = self.pending_upgrade.take() else {
                     debug_assert!(
                         false,
                         "Received a `DialUpgradeError` without a back channel"
@@ -136,7 +136,7 @@ impl ConnectionHandler for Handler {
                     }
                     swarm::StreamUpgradeError::Apply(v) => libp2p_core::util::unreachable(v),
                     swarm::StreamUpgradeError::NegotiationFailed => {
-                        OpenStreamError::UnsupportedProtocol(p)
+                        OpenStreamError::UnsupportedProtocol(offered.into_iter().next_back().expect("one offered"))
                     }
                     swarm::StreamUpgradeError::Io(io) => OpenStreamError::Io(io),
                 };
@@ -152,6 +152,7 @@ impl ConnectionHandler for Handler {
 /// a [`ConnectionHandler`] to negotiate a new outbound stream.
 #[derive(Debug)]
 pub(crate) struct NewStream {
-    pub(crate) protocol: StreamProtocol,
-    pub(crate) sender: oneshot::Sender<Result<Stream, OpenStreamError>>,
+    /// In order of preference.
+    pub(crate) protocols: Vec<StreamProtocol>,
+    pub(crate) sender: oneshot::Sender<Result<(Stream, StreamProtocol), OpenStreamError>>,
 }

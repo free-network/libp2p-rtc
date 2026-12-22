@@ -46,22 +46,19 @@ impl Control {
         peer: PeerId,
         protocol: StreamProtocol,
     ) -> Result<Stream, OpenStreamError> {
+        Ok(self.open_stream_any(peer, vec![protocol]).await?.0)
+    }
+
+    /// Like [`Control::open_stream`], offering `protocols` in order of preference: the stream
+    /// and the one the peer took.
+    pub async fn open_stream_any(
+        &mut self,
+        peer: PeerId,
+        protocols: Vec<StreamProtocol>,
+    ) -> Result<(Stream, StreamProtocol), OpenStreamError> {
         tracing::debug!(%peer, "Requesting new stream");
-
-        let mut new_stream_sender = Shared::lock(&self.shared).sender(peer);
-
-        let (sender, receiver) = oneshot::channel();
-
-        new_stream_sender
-            .send(NewStream { protocol, sender })
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionReset, e))?;
-
-        let stream = receiver
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionReset, e))??;
-
-        Ok(stream)
+        let new_stream_sender = Shared::lock(&self.shared).sender(peer);
+        Self::request(new_stream_sender, protocols).await
     }
 
     /// Like [`Control::open_stream`], on one particular connection: fails if it has closed.
@@ -70,22 +67,35 @@ impl Control {
         connection: ConnectionId,
         protocol: StreamProtocol,
     ) -> Result<Stream, OpenStreamError> {
-        let mut new_stream_sender = Shared::lock(&self.shared)
+        Ok(self.open_stream_on_any(connection, vec![protocol]).await?.0)
+    }
+
+    /// [`Control::open_stream_any`] on one particular connection.
+    pub async fn open_stream_on_any(
+        &mut self,
+        connection: ConnectionId,
+        protocols: Vec<StreamProtocol>,
+    ) -> Result<(Stream, StreamProtocol), OpenStreamError> {
+        let new_stream_sender = Shared::lock(&self.shared)
             .connection_sender(connection)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "connection is closed"))?;
+        Self::request(new_stream_sender, protocols).await
+    }
 
+    async fn request(
+        mut new_stream_sender: mpsc::Sender<NewStream>,
+        protocols: Vec<StreamProtocol>,
+    ) -> Result<(Stream, StreamProtocol), OpenStreamError> {
         let (sender, receiver) = oneshot::channel();
 
         new_stream_sender
-            .send(NewStream { protocol, sender })
+            .send(NewStream { protocols, sender })
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::ConnectionReset, e))?;
 
-        let stream = receiver
+        receiver
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionReset, e))??;
-
-        Ok(stream)
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionReset, e))?
     }
 
     /// Accept inbound streams for the provided protocol.

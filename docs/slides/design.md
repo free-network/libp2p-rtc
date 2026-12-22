@@ -458,7 +458,7 @@ flowchart LR
 
 ## Message channels
 
-One libp2p stream per channel, so libp2p negotiates the protocol. Frames: `u8 type | u32 len (BE) | body`.
+A stream per channel, negotiated as `P+rtc/2` (v2) before `P` (v1). Frames `u8 type | u32 len | body`:
 
 | type | body |
 |---|---|
@@ -470,9 +470,10 @@ One libp2p stream per channel, so libp2p negotiates the protocol. Frames: `u8 ty
 | `5` SKIP | `u64`: the sender dropped this many here (live) |
 | `6` GOAWAY | `u8` restarting: the sender's node is stopping, the channel ends now |
 | `7` RESUME | as HELLO, on a new stream for a channel the opener has: never opens one |
+| `8` KEEPALIVE | v2: every 5 s; 30 s of silence stalls the channel |
 
-- ACK means *read by the app*, not *arrived*: the **window: 16 frames, 4 MiB** bounds memory on both sides (a bigger message goes alone); past it, RESET.
-- `raw` framing: the stream's bytes as they are, for other libp2p implementations. No resumption; one cut off is reset, never a clean end for the peer.
+- ACK means *read by the app*: the **window, 16 frames / 4 MiB**, bounds memory on both sides; past it, RESET.
+- `raw` framing: the stream's bytes as they are; no resumption, and one cut off is reset.
 - `live` (`send_latest`): never waits; while the peer is behind, the **oldest unsent** are dropped and it gets a `gap`.
 
 ---
@@ -494,7 +495,7 @@ sequenceDiagram
 Reconnecting tries known addresses, then discovery. Only the opener opens the new stream.
 
 - HELLO counts what the app *read*, like an ACK: resuming never hands the sender credit for unread frames, so a reader holds at most a window however often it resumes.
-- RESUME for an unknown id → RESET (ended here, or the peer restarted). Older nodes drop RESUME unread: the opener falls back to HELLO.
+- RESUME for an unknown id → RESET (ended here, or the peer restarted). v1 nodes from before RESUME drop it unread: the opener falls back to HELLO.
 - yamux doesn't wake streams of a connection we closed: a channel stalls when its own connection closes, and probes with a repeated ACK on others' and on a new stream.
 
 ---

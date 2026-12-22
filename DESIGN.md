@@ -162,6 +162,12 @@ so browsers dial them directly rather than all crowding onto one relay.
   bounds memory on both sides, across resumes too (a resuming HELLO counts what the app read). A peer that sends past it is reset. The opener
   resumes with RESUME, which never opens a channel (HELLO with count 0 does, which is what a sender
   that read nothing would resume with): a node that ended the channel or restarted answers RESET.
+  The version is negotiated before the first frame: the opener offers `P+rtc/2` before `P`
+  (`Control::open_stream_on_any` in `vendor/libp2p-stream`), so it knows whether the peer speaks v2,
+  where each side sends KEEPALIVE every 5 s and 30 s of silence on the stream stalls the channel.
+  That is what finds a dead stream on a connection that looks alive; noticing connections close
+  (below) only finds most of them sooner, and is all v1 has. v2 skips frame types it doesn't
+  know, so later frames need no new name.
   The stream is read and written
   on tasks of their own: a write into a connection the peer has closed, unnoticed (as over Tor),
   can hang, and must not keep the driver from taking the peer's resume on a new stream. Through rtc-node "the app" is

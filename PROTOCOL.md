@@ -424,6 +424,12 @@ with `io`), never a clean end of what arrived: on QUIC and on yamux alike (`vend
 
 ### `messages`
 
+There are two versions, told apart before the first frame. A message channel on protocol `P` is
+also offered as `P+rtc/2`: an opener proposes `P+rtc/2` first and `P` second, and an acceptor
+accepts both, so two current nodes speak v2 and a node that knows only `P` speaks v1. v2 differs
+from v1 in three ways, marked *v2* below: KEEPALIVE, frame types a node doesn't know are skipped
+(not an error), and a resume is always RESUME. Later additions take new frame types within v2.
+
 The stream carries frames of the form `u8 type | u32 BE length | body`:
 
 | type | body |
@@ -436,6 +442,7 @@ The stream carries frames of the form `u8 type | u32 BE length | body`:
 | `5` SKIP | `u64 BE`: the sender dropped this many messages here (live). Counts as one frame |
 | `6` GOAWAY | `u8`: 1 if the sender's node is restarting, 0 if it's shutting down. The channel ends |
 | `7` RESUME | as HELLO: the opener's first frame on a new stream for a channel it has (see *Resumption*) |
+| `8` KEEPALIVE | *v2*, empty: the sender is still there |
 
 - Both sides send HELLO first. The opener picks a random channel id and starts its count at 0.
   An acceptor answers RESET if the protocol isn't accepted any more.
@@ -458,6 +465,10 @@ The stream carries frames of the form `u8 type | u32 BE length | body`:
 - A node that shuts down or restarts sends GOAWAY on every channel first, so its peers don't
   wait for a resumption that can't come. Older nodes don't know the frame and see a broken
   stream instead.
+- *v2*: each side sends KEEPALIVE every 5 s, and a side that has received nothing at all on the
+  stream for 30 s (not a byte: a large message coming slowly counts) treats the stream as broken
+  and resumes. That is how a channel finds a dead stream on a connection that looks alive.
+- *v2*: a frame of a type above 8 is skipped. In v1 any unknown type is an error.
 
 ### Resumption
 
@@ -478,15 +489,18 @@ punching), both sides keep the channel state for 60 s and tell their sessions `s
    happens when the peer restarted or the channel already ended there. RESUME never opens a
    channel: a HELLO with count 0 does, and that is also what an opener that has read nothing
    would resume with.
-5. Compatibility with nodes from before RESUME: they can't decode it and drop the stream, so an
-   opener whose RESUME gets no answer (the stream ends or errors, other than by timing out)
-   resumes with HELLO for the rest of that resume. They resume with HELLO themselves, which an
+5. Compatibility with nodes from before RESUME, which speak v1: they can't decode it and drop the
+   stream, so a v1 opener whose RESUME gets no answer (the stream ends or errors, other than by
+   timing out) resumes with HELLO for the rest of that resume. In v2 the peer is known to take
+   RESUME, and an unanswered one is simply tried again. They resume with HELLO themselves, which an
    acceptor takes for a known id; for an unknown one it answers RESET to a non-zero count, and,
    to a count of 0, it also answers RESET if the id is one of the last 4096 channels that ended on
-   it, rather than starting a new channel mid-stream.
+   it, rather than starting a new channel mid-stream. In v2 a HELLO only ever opens a channel.
 6. After 60 s without resuming, the channel closes with `resume_timeout`.
 
-yamux doesn't wake the streams of a connection the local node closed itself, which is what
+KEEPALIVE (v2) is what guarantees a dead stream is found. What follows finds most of them
+sooner, and is all v1 channels have. yamux doesn't wake the streams of a connection the local
+node closed itself, which is what
 happens to the relayed connection after a hole punch, and a write to such a stream can hang
 rather than fail. So a channel knows the connection its stream is on, and stalls as soon as that
 connection closes. When another connection to the same peer closes, it writes a repeated ACK,
