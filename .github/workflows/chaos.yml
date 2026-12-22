@@ -61,7 +61,8 @@ jobs:
 
       - name: Summary
         if: always()
-        run: cat chaos-out/summary.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "No report: the lab broke before writing one." >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          cat chaos-out/summary.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "No report: the lab broke before writing one." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the report
         if: always()
