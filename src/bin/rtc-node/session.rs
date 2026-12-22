@@ -46,6 +46,8 @@ impl From<Error> for ApiError {
             Error::OpenChannel(_) => "open_failed",
             Error::BadTicket(_) => "bad_ticket",
             Error::Replicate(_) => "replicate_failed",
+            Error::BadTopic(_) | Error::BadDomain(_) => "bad_request",
+            Error::Publish(_) => "publish_failed",
             Error::Channel(reason) => return reason.clone().into(),
             Error::Shutdown => "shutdown",
             _ => "internal",
@@ -262,6 +264,8 @@ struct Session {
     channels: HashMap<u32, ChanEntry>,
     /// Per protocol, its accept tasks (one per identity).
     protocols: HashMap<String, Vec<AbortHandle>>,
+    /// Per app topic, the tasks forwarding its messages (one per identity).
+    topics: HashMap<String, AbortOnDrop>,
     next_ch: u32,
     hello: bool,
     /// `hello` asked for receive credit: channels send the client only what it has credit for.
@@ -303,6 +307,7 @@ pub async fn run(socket: WebSocket, app: Arc<App>, version: u8, client: Client) 
         ctl,
         channels: HashMap::new(),
         protocols: HashMap::new(),
+        topics: HashMap::new(),
         next_ch: 1,
         hello: false,
         recv_credit: false,
@@ -591,6 +596,66 @@ impl Session {
                 }
                 self.reply(id, json!({})).await;
             }
+            "topic_subscribe" => {
+                let topic = str_field("topic")?.to_owned();
+                self.may_use_topic(&topic)?;
+                if !self.topics.contains_key(&topic) {
+                    let mut tasks = Vec::new();
+                    for (ident, node, _) in self.nodes() {
+                        let mut subscription = node.topic_subscribe(&topic).await?;
+                        let (out, version) = (self.out.clone(), self.version);
+                        let task = tokio::spawn(async move {
+                            while let Some(m) = subscription.next().await {
+                                let mut ev = json!({ "ev": "topic", "topic": m.topic, "from": m.source.map(|p| p.to_string()), "data": data_encoding::BASE64.encode(&m.data) });
+                                if version >= 2 {
+                                    ev["as"] = ident.name().into();
+                                }
+                                if out.send(event(ev)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        });
+                        tasks.push(task.abort_handle());
+                    }
+                    self.topics.insert(topic, AbortOnDrop(tasks));
+                }
+                self.reply(id, json!({})).await;
+            }
+            "topic_unsubscribe" => {
+                let topic = str_field("topic")?;
+                self.topics.remove(topic).ok_or_else(|| api_error("not_subscribed", topic))?;
+                self.reply(id, json!({})).await;
+            }
+            "topic_publish" => {
+                let topic = str_field("topic")?.to_owned();
+                self.may_use_topic(&topic)?;
+                let data = data_encoding::BASE64.decode(str_field("data")?.as_bytes()).map_err(|_| api_error("bad_request", "data must be base64"))?;
+                let node = self.node_as(request)?;
+                tokio::spawn(async move {
+                    let result = node.topic_publish(&topic, data).await.map(|()| json!({})).map_err(Into::into);
+                    let _ = ctl.send(Ctl::Reply { id, result });
+                });
+            }
+            "sign" => {
+                let domain = str_field("domain")?;
+                if let Some(a) = self.authorized.as_ref().filter(|_| self.version >= 3)
+                    && !a.scopes.allow_sign(domain)
+                {
+                    return Err(api_error("forbidden", format!("this app may not sign for {domain}")));
+                }
+                let data = data_encoding::BASE64.decode(str_field("data")?.as_bytes()).map_err(|_| api_error("bad_request", "data must be base64"))?;
+                let node = self.node_as(request)?;
+                let signature = node.sign(domain, &data)?;
+                let ok = json!({ "signature": data_encoding::BASE64.encode(&signature), "peerId": node.peer_id().to_string() });
+                self.reply(id, ok).await;
+            }
+            "verify" => {
+                let peer = peer_field()?;
+                let decode = |name: &str| data_encoding::BASE64.decode(str_field(name)?.as_bytes()).map_err(|_| api_error("bad_request", format!("{name} must be base64")));
+                let (data, signature) = (decode("data")?, decode("signature")?);
+                let valid = libp2p_rtc::sign::verify(&peer, str_field("domain")?, &data, &signature);
+                self.reply(id, json!({ "valid": valid })).await;
+            }
             "graph" => {
                 self.may_see_status_or_err()?;
                 let node = self.node_as(request)?;
@@ -683,11 +748,11 @@ impl Session {
         let auth_text = |name: &str| auth.get(name).and_then(Value::as_str).map(str::to_owned);
         let app_name: String = text("app").unwrap_or_else(|| "An app".into()).chars().take(60).collect();
         let scopes = match request.get("scopes") {
-            None | Some(Value::Null) => crate::auth::Scopes { protocols: vec![], status: false },
+            None | Some(Value::Null) => crate::auth::Scopes { protocols: vec![], status: false, topics: vec![], sign: vec![] },
             Some(v) => serde_json::from_value::<crate::auth::Scopes>(v.clone()).map_err(|e| api_error("bad_request", format!("scopes: {e}")))?,
         };
-        if scopes.protocols.iter().any(|p| !p.starts_with('/')) {
-            return Err(api_error("bad_request", "protocol prefixes start with /"));
+        if scopes.protocols.iter().chain(&scopes.topics).chain(&scopes.sign).any(|p| !p.starts_with('/')) {
+            return Err(api_error("bad_request", "protocol, topic and signature prefixes start with /"));
         }
         let origin = self.client.origin.clone();
         let return_to = match (text("returnTo"), text("state")) {
@@ -768,6 +833,14 @@ impl Session {
             Some(a) if self.version >= 3 && !a.scopes.allow_protocol(protocol) => {
                 Err(api_error("forbidden", format!("this app may not use {protocol}")))
             }
+            _ => Ok(()),
+        }
+    }
+
+    /// v3: whether the grant covers app topic `topic`.
+    fn may_use_topic(&self, topic: &str) -> Result<(), ApiError> {
+        match &self.authorized {
+            Some(a) if self.version >= 3 && !a.scopes.allow_topic(topic) => Err(api_error("forbidden", format!("this app may not use topic {topic}"))),
             _ => Ok(()),
         }
     }
@@ -1069,6 +1142,15 @@ fn frame(ch: u32, payload: &[u8]) -> Message {
     bytes.extend_from_slice(&ch.to_be_bytes());
     bytes.extend_from_slice(payload);
     Message::Binary(bytes.into())
+}
+
+/// Tasks that end with their owner (a session's topic subscription).
+struct AbortOnDrop(Vec<AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.iter().for_each(AbortHandle::abort);
+    }
 }
 
 fn event(value: Value) -> Message {

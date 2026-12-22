@@ -35,11 +35,25 @@ pub struct Scopes {
     pub protocols: Vec<String>,
     /// `status`, `graph` and `node` events.
     pub status: bool,
+    /// App topic prefixes it may subscribe and publish to (grants from before topics have none).
+    #[serde(default)]
+    pub topics: Vec<String>,
+    /// Signature domain prefixes it may have the node sign under (`sign`).
+    #[serde(default)]
+    pub sign: Vec<String>,
 }
 
 impl Scopes {
     pub fn all() -> Self {
-        Scopes { protocols: vec!["/".into()], status: true }
+        Scopes { protocols: vec!["/".into()], status: true, topics: vec!["/".into()], sign: vec!["/".into()] }
+    }
+
+    pub fn allow_sign(&self, domain: &str) -> bool {
+        self.sign.iter().any(|prefix| domain.starts_with(prefix.as_str()))
+    }
+
+    pub fn allow_topic(&self, topic: &str) -> bool {
+        self.topics.iter().any(|prefix| topic.starts_with(prefix.as_str()))
     }
 
     pub fn allow_protocol(&self, protocol: &str) -> bool {
@@ -392,6 +406,8 @@ pub async fn approve_page(State(app): State<Arc<App>>, ConnectInfo(from): Connec
         None => "a program on this machine".into(),
     };
     let protocols = p.scopes.protocols.iter().map(|pr| format!("<li>channels on <code>{}</code>…</li>", escape(pr))).collect::<String>();
+    let protocols = protocols + &p.scopes.topics.iter().map(|t| format!("<li>messages on topics <code>{}</code>…</li>", escape(t))).collect::<String>();
+    let protocols = protocols + &p.scopes.sign.iter().map(|d| format!("<li>signatures as this node, for <code>{}</code>…</li>", escape(d))).collect::<String>();
     let status = if p.scopes.status { "<li>who this node is connected to (status, graph)</li>" } else { "" };
     page(
         StatusCode::OK,
@@ -473,7 +489,7 @@ mod tests {
 
         // Approved with a redirect: the code works once, from the same origin, and yields the token.
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let scopes = Scopes { protocols: vec!["/app/".into()], status: false };
+        let scopes = Scopes { protocols: vec!["/app/".into()], status: false, topics: vec!["/app/".into()], sign: vec![] };
         let origin = Some("http://localhost:5173".to_owned());
         let return_to = Some(("http://localhost:5173/cb".to_owned(), "s t".to_owned()));
         let id = auth.request("App".into(), origin.clone(), scopes.clone(), return_to, tx);

@@ -20,6 +20,7 @@ use libp2p::StreamProtocol;
 use tokio::sync::{mpsc, oneshot};
 
 mod announce;
+pub mod sign;
 #[cfg(feature = "nodetrust")]
 mod trust;
 #[cfg(feature = "nodetrust")]
@@ -168,6 +169,12 @@ pub enum Error {
     Replicate(String),
     #[error("invalid ticket: {0}")]
     BadTicket(String),
+    #[error("invalid signature domain: {0}")]
+    BadDomain(String),
+    #[error("invalid topic: {0}")]
+    BadTopic(String),
+    #[error("publishing failed: {0}")]
+    Publish(String),
     #[error("the node has shut down")]
     Shutdown,
 }
@@ -447,8 +454,65 @@ enum Command {
     Hint { policy: TorPolicy, reply: oneshot::Sender<String> },
     /// A peer's addresses from the peers topic or the DHT; empty if none were found.
     Resolve { peer: PeerId, reply: oneshot::Sender<Vec<Multiaddr>> },
+    /// App topics (see [`Node::topic_subscribe`]).
+    TopicSubscribe { topic: String, id: u64, tx: mpsc::Sender<TopicMessage> },
+    TopicUnsubscribe { topic: String, id: u64 },
+    TopicPublish { topic: String, data: Vec<u8>, reply: oneshot::Sender<Result<()>> },
     /// Stops the swarm; replies once its listeners are closed.
     Shutdown(oneshot::Sender<()>),
+}
+
+/// App topics live under this gossipsub prefix, so they never collide with the node's own.
+const APP_TOPIC_PREFIX: &str = "/libp2p-rtc/app";
+/// Messages an app topic subscription buffers before it drops new ones (gossip is lossy anyway).
+const TOPIC_QUEUE: usize = 256;
+/// The largest app topic message: gossipsub's limit (64 KiB) less its framing and signature.
+pub const MAX_TOPIC_MESSAGE: usize = 60 * 1024;
+
+fn app_topic(topic: &str) -> Result<gossipsub::IdentTopic> {
+    if !topic.starts_with('/') || topic.len() > 256 || topic.chars().any(char::is_control) {
+        return Err(Error::BadTopic(format!("{topic:?}: must start with / and be at most 256 printable characters")));
+    }
+    Ok(gossipsub::IdentTopic::new(format!("{APP_TOPIC_PREFIX}{topic}")))
+}
+
+/// A message heard on an app topic.
+#[derive(Debug, Clone)]
+pub struct TopicMessage {
+    pub topic: String,
+    /// Who published it, as gossipsub reports it. Unsigned (floodsub) messages are accepted, so
+    /// this is a claim, not proof: apps that need to know the author sign their payloads.
+    pub source: Option<PeerId>,
+    pub data: Vec<u8>,
+}
+
+/// Messages on one app topic, until dropped (which unsubscribes, once no other subscription
+/// on this node holds the topic). See [`Node::topic_subscribe`].
+pub struct TopicSubscription {
+    topic: String,
+    id: u64,
+    rx: mpsc::Receiver<TopicMessage>,
+    /// Weak: a subscription doesn't keep the node running.
+    commands: mpsc::WeakSender<Command>,
+}
+
+impl TopicSubscription {
+    /// The next message; `None` once the node has shut down.
+    pub async fn next(&mut self) -> Option<TopicMessage> {
+        self.rx.recv().await
+    }
+
+    pub fn topic(&self) -> &str {
+        &self.topic
+    }
+}
+
+impl Drop for TopicSubscription {
+    fn drop(&mut self) {
+        if let Some(commands) = self.commands.upgrade() {
+            let _ = commands.try_send(Command::TopicUnsubscribe { topic: self.topic.clone(), id: self.id });
+        }
+    }
 }
 
 type Shared<T> = Arc<Mutex<T>>;
@@ -617,6 +681,8 @@ impl TorPolicy {
 #[derive(Clone)]
 pub struct Node {
     peer_id: PeerId,
+    /// For app signatures ([`Node::sign`]).
+    keypair: Keypair,
     commands: mpsc::Sender<Command>,
     streams: libp2p_stream::Control,
     ledger: Shared<Ledger>,
@@ -639,6 +705,7 @@ pub struct Node {
 #[derive(Clone)]
 struct WeakNode {
     peer_id: PeerId,
+    keypair: Keypair,
     commands: mpsc::WeakSender<Command>,
     streams: libp2p_stream::Control,
     ledger: Shared<Ledger>,
@@ -659,6 +726,7 @@ impl WeakNode {
     fn upgrade(&self) -> Option<Node> {
         Some(Node {
             peer_id: self.peer_id,
+            keypair: self.keypair.clone(),
             commands: self.commands.upgrade()?,
             streams: self.streams.clone(),
             ledger: self.ledger.clone(),
@@ -786,6 +854,7 @@ impl Node {
         rt::spawn(event_loop.run());
         let node = Node {
             peer_id,
+            keypair: config.keypair.clone(),
             commands,
             streams,
             ledger,
@@ -847,6 +916,7 @@ impl Node {
     fn downgrade(&self) -> WeakNode {
         WeakNode {
             peer_id: self.peer_id,
+            keypair: self.keypair.clone(),
             commands: self.commands.downgrade(),
             streams: self.streams.clone(),
             ledger: self.ledger.clone(),
@@ -865,6 +935,13 @@ impl Node {
 
     pub fn peer_id(&self) -> PeerId {
         self.peer_id
+    }
+
+    /// Signs `data` for an app under `domain` (starting with `/`) with our identity key; anyone
+    /// checks it against our `PeerId` with [`sign::verify`]. See [`sign::message`] for what is
+    /// signed: never something the node itself signs, whatever the app passes.
+    pub fn sign(&self, domain: &str, data: &[u8]) -> Result<Vec<u8>> {
+        sign::sign(&self.keypair, domain, data)
     }
 
     /// Addresses this node listens on (with `/p2p/<id>` appended), for publishing to peers.
@@ -1051,6 +1128,30 @@ impl Node {
         };
         let (reply, rx) = oneshot::channel();
         self.command(Command::Reserve { relay_addr, relay, reply }).await?;
+        rx.await.map_err(|_| Error::Shutdown)?
+    }
+
+    /// Subscribes to an app topic (any name starting with `/`, e.g. `/myapp/search/1`): messages
+    /// peers publish on it, flooded over the gossipsub mesh. Only nodes subscribed to a topic
+    /// forward it, so its subscribers need connections to each other (open a channel to keep one).
+    pub async fn topic_subscribe(&self, topic: &str) -> Result<TopicSubscription> {
+        app_topic(topic)?;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(TOPIC_QUEUE);
+        self.command(Command::TopicSubscribe { topic: topic.to_owned(), id, tx }).await?;
+        Ok(TopicSubscription { topic: topic.to_owned(), id, rx, commands: self.commands.downgrade() })
+    }
+
+    /// Publishes `data` (at most [`MAX_TOPIC_MESSAGE`] bytes) on an app topic; we needn't be
+    /// subscribed. With no subscribed peer around, nobody hears it, and that is not an error.
+    pub async fn topic_publish(&self, topic: &str, data: Vec<u8>) -> Result<()> {
+        app_topic(topic)?;
+        if data.len() > MAX_TOPIC_MESSAGE {
+            return Err(Error::Publish(format!("{} bytes is over the limit of {MAX_TOPIC_MESSAGE}", data.len())));
+        }
+        let (reply, rx) = oneshot::channel();
+        self.command(Command::TopicPublish { topic: topic.to_owned(), data, reply }).await?;
         rx.await.map_err(|_| Error::Shutdown)?
     }
 
@@ -1800,6 +1901,8 @@ struct EventLoop {
     dht_known: bool,
     /// DHT lookups in flight.
     resolving: HashMap<kad::QueryId, (PeerId, oneshot::Sender<Vec<Multiaddr>>)>,
+    /// App topics we're subscribed to: the app's name and its subscriptions.
+    app_topics: HashMap<gossipsub::TopicHash, (String, Vec<(u64, mpsc::Sender<TopicMessage>)>)>,
 }
 
 /// What a relay announced, for the app: its family only if it checks out (decoding dropped one
@@ -1897,6 +2000,7 @@ impl EventLoop {
             newcomers: (false, false),
             dht_known: false,
             resolving: HashMap::new(),
+            app_topics: HashMap::new(),
         }
     }
 
@@ -2049,6 +2153,32 @@ impl EventLoop {
                 self.swarm.close_connection(id);
             }
             Command::PublishFlag(signed) => self.publish(wot::flags_topic(), signed),
+            Command::TopicSubscribe { topic, id, tx } => {
+                let ident = app_topic(&topic).expect("checked by Node::topic_subscribe");
+                let entry = self.app_topics.entry(ident.hash()).or_insert_with(|| (topic, Vec::new()));
+                if entry.1.is_empty() {
+                    self.swarm.behaviour_mut().gossipsub.subscribe(&ident).expect("subscribing to a valid topic");
+                }
+                entry.1.push((id, tx));
+            }
+            Command::TopicUnsubscribe { topic, id } => {
+                let ident = app_topic(&topic).expect("checked by Node::topic_subscribe");
+                if let Some((_, subs)) = self.app_topics.get_mut(&ident.hash()) {
+                    subs.retain(|(sub, _)| *sub != id);
+                    if subs.is_empty() {
+                        self.app_topics.remove(&ident.hash());
+                        self.swarm.behaviour_mut().gossipsub.unsubscribe(&ident);
+                    }
+                }
+            }
+            Command::TopicPublish { topic, data, reply } => {
+                let ident = app_topic(&topic).expect("checked by Node::topic_publish");
+                let result = match self.swarm.behaviour_mut().gossipsub.publish(ident, data) {
+                    Ok(_) | Err(gossipsub::PublishError::NoPeersSubscribedToTopic | gossipsub::PublishError::Duplicate) => Ok(()),
+                    Err(e) => Err(Error::Publish(e.to_string())),
+                };
+                let _ = reply.send(result);
+            }
             Command::FetchTrust { peer } => {
                 let proof = lock(&self.wot).edge_to(&peer);
                 if let Some(proof) = proof {
@@ -2346,6 +2476,10 @@ impl EventLoop {
                     self.on_announcement(propagation_source, &message.data);
                 } else if message.topic == wot::flags_topic().hash() {
                     lock(&self.wot).hear_flag(&message.data);
+                } else if let Some((topic, subs)) = self.app_topics.get_mut(&message.topic) {
+                    let heard = TopicMessage { topic: topic.clone(), source: message.source, data: message.data.clone() };
+                    // A full queue drops the message; a closed one is a subscription on its way out.
+                    subs.retain(|(_, tx)| !matches!(tx.try_send(heard.clone()), Err(mpsc::error::TrySendError::Closed(_))));
                 }
                 #[cfg(feature = "nodetrust")]
                 if message.topic == nodetrust::discovery::topic().hash()

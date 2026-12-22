@@ -725,3 +725,65 @@ async fn apps_publish_a_stream_that_a_relay_copies_to_subscribers() {
     ws.event("eof", Some(ch_s)).await;
     assert_eq!(ws.event("closed", Some(ch_s)).await["error"], Value::Null);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apps_flood_topics_sign_and_v3_keeps_them_to_their_prefixes() {
+    let (a, b) = (NodeProc::start("topic-a"), NodeProc::start("topic-b"));
+    let (mut wa, mut wb) = (Client::new(a.ws, "").await, Client::new(b.ws, "").await);
+    wa.request(json!({ "op": "hello", "version": 1 })).await;
+    let b_hello = wb.request(json!({ "op": "hello", "version": 1 })).await;
+    // A channel connects the nodes; gossipsub runs over that connection.
+    wb.request(json!({ "op": "register", "protocol": ECHO })).await;
+    wa.request(json!({ "op": "open", "peer": b_hello["peerId"], "protocol": ECHO, "hint": b_hello["hint"] })).await;
+    wb.request(json!({ "op": "topic_subscribe", "topic": "/test/search/1" })).await;
+    wa.request(json!({ "op": "topic_subscribe", "topic": "/test/search/1" })).await;
+
+    let heard = timeout(T, async {
+        loop {
+            wa.request(json!({ "op": "topic_publish", "topic": "/test/search/1", "data": data_encoding::BASE64.encode(b"hi") })).await;
+            let wait = timeout(Duration::from_millis(500), wb.event("topic", None));
+            if let Ok(ev) = wait.await {
+                break ev;
+            }
+        }
+    })
+    .await
+    .expect("B never heard A");
+    assert_eq!(heard["topic"], "/test/search/1");
+    assert_eq!(data_encoding::BASE64.decode(heard["data"].as_str().unwrap().as_bytes()).unwrap(), b"hi");
+    let bad = wa.try_request(json!({ "op": "topic_publish", "topic": "nope", "data": "" })).await;
+    assert_eq!(bad["err"]["code"], "bad_request");
+    wb.request(json!({ "op": "topic_unsubscribe", "topic": "/test/search/1" })).await;
+    assert_eq!(wb.try_request(json!({ "op": "topic_unsubscribe", "topic": "/test/search/1" })).await["err"]["code"], "not_subscribed");
+
+    // v3: topics outside the grant's prefixes are forbidden.
+    let mut app = v3_client(a.ws, Some(APP_ORIGIN)).await;
+    let hello = json!({ "op": "hello", "version": 3, "regular": { "tor": false }, "app": "Topics",
+                        "scopes": { "protocols": ["/test/"], "status": false, "topics": ["/test/"] } });
+    let challenge = app.request(hello).await["challenge"].clone();
+    let (_, _, page) = browser(a.ws, "GET", &challenge["ui"].as_str().unwrap().split_once(&a.ws.to_string()).unwrap().1.to_owned(), None).await;
+    assert!(page.contains("messages on topics <code>/test/</code>"), "{page}");
+    decide(a.ws, &challenge["ui"], "approve").await;
+    assert_eq!(app.event("auth", None).await["granted"], true);
+    app.request(json!({ "op": "topic_subscribe", "topic": "/test/x/1" })).await;
+    assert_eq!(app.try_request(json!({ "op": "topic_subscribe", "topic": "/other/1" })).await["err"]["code"], "forbidden");
+    assert_eq!(app.try_request(json!({ "op": "topic_publish", "topic": "/other/1", "data": "" })).await["err"]["code"], "forbidden");
+    assert_eq!(app.try_request(json!({ "op": "sign", "domain": "/test/x", "data": "" })).await["err"]["code"], "forbidden", "no sign scope");
+
+    // Signatures: by the node's key, checkable by anyone against its id, for their domain only.
+    let data = data_encoding::BASE64.encode(b"entry");
+    let signed = wa.request(json!({ "op": "sign", "domain": "/test/dir/1", "data": data })).await;
+    let peer = signed["peerId"].clone();
+    let check = |domain: &str| json!({ "op": "verify", "peer": peer, "domain": domain, "data": data, "signature": signed["signature"] });
+    assert_eq!(wb.request(check("/test/dir/1")).await["valid"], true);
+    assert_eq!(wb.request(check("/test/other/1")).await["valid"], false);
+    assert_eq!(wa.try_request(json!({ "op": "sign", "domain": "nope", "data": data })).await["err"]["code"], "bad_request");
+    let mut signer = v3_client(a.ws, Some(APP_ORIGIN)).await;
+    let hello = json!({ "op": "hello", "version": 3, "regular": { "tor": false }, "app": "Signer",
+                        "scopes": { "protocols": [], "status": false, "sign": ["/test/"] } });
+    let challenge = signer.request(hello).await["challenge"].clone();
+    decide(a.ws, &challenge["ui"], "approve").await;
+    assert_eq!(signer.event("auth", None).await["granted"], true);
+    signer.request(json!({ "op": "sign", "domain": "/test/dir/1", "data": data })).await;
+    assert_eq!(signer.try_request(json!({ "op": "sign", "domain": "/other/1", "data": data })).await["err"]["code"], "forbidden");
+}

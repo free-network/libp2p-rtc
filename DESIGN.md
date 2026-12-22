@@ -184,6 +184,12 @@ so browsers dial them directly rather than all crowding onto one relay.
   held kept its port.
 - Per-message reliability options from WebRTC (`maxRetransmits`, unordered) are not offered;
   streams on QUIC don't block each other, which covers the reason those options usually exist.
+- **App topics** (`Node::topic_subscribe`, `topic_publish`; rtc-node `topic_*`): small messages
+  flooded on gossipsub under `/libp2p-rtc/app<topic>`, for queries that must reach many peers
+  (freeseek's search). Lossy and unsigned by the node; answers come back on channels.
+- **App signatures** (`Node::sign`, `sign::verify`; rtc-node `sign`, `verify`, v3 `scopes.sign`): the
+  node's key signs app data under a domain, behind a fixed prefix so no app can get the node's own
+  records signed.
 - Spore uses its own protocols through rtc-node: `/spore/p2p/1` for data channels and
   `/spore/radio/1` for radio.
 

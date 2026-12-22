@@ -77,6 +77,11 @@ back in any order. `hello` must be the first request; anything sent before it is
 | `credit` | `ch`, `messages` | `{}`: we've read this many frames of `ch` and take as many more (`recvCredit` sessions, see *Flow control*) |
 | `close` | `ch` | `{}`: half-close, we send nothing more |
 | `reset` | `ch` | `{}`: abort both directions |
+| `topic_subscribe` | `topic` | `{}`: `topic` events for the app topic `topic` from now on (again: no-op) |
+| `topic_unsubscribe` | `topic` | `{}` |
+| `topic_publish` | `topic`, `data` (base64), `as?` | `{}`: floods `data` to the topic's subscribers (see *App topics*) |
+| `sign` | `domain`, `data` (base64), `as?` | `signature` (base64), `peerId`: the node's app signature (see *App signatures*) |
+| `verify` | `peer`, `domain`, `data`, `signature` (base64) | `valid`: whether it is `peer`'s app signature |
 | `status` | | the node's `Status` (connections, reservations, traffic, relays) |
 | `graph` | | `svg`: the connection graph as a standalone SVG document |
 
@@ -114,6 +119,7 @@ reply, or after its `incoming` event for inbound channels.
 {"ev":"closed","ch":9,"error":null}   // finished: id is free. error: null or {code, message}
 {"ev":"hint","hint":"rtc1.…"}         // our addresses changed: publish the new hint
 {"ev":"ticket","ch":3,"ticket":"rts1.…"} // a published stream moved relays: share the new ticket
+{"ev":"topic","topic":"/app/search/1","from":"12D3…","data":"…"} // heard on a subscribed app topic (data base64; v2+ adds "as")
 {"ev":"subscribed","ch":3,"peer":"12D3…"}   // a peer subscribed to our published stream
 {"ev":"unsubscribed","ch":3,"peer":"12D3…"} // and stopped
 {"ev":"header","ch":5}                // the next binary frame on ch 5 is the publisher's header
@@ -125,6 +131,37 @@ reply, or after its `incoming` event for inbound channels.
 `node` events are the library's `Event`s (connected, disconnected, hole punched, reserved,
 reachability, relay announced) and go to every session. They're informational: an app doesn't
 have to act on them.
+
+### App topics
+
+Small messages flooded to every node subscribed to a topic, over the gossipsub mesh: for
+queries that should reach many peers, such as a file search, whose answers then come back on
+channels. A topic name starts with `/` (at most 256 characters); the node keeps app topics apart
+from its own. Messages are at most 60 KiB (`publish_failed` beyond), arrive at most once, may be
+lost, and are never stored: a subscriber hears only what is published while it is subscribed.
+Only subscribed nodes forward a topic, so its subscribers must be connected to each other; an
+app keeps a few such connections up by holding a channel open to peers of its own.
+`from` is who gossipsub says published it. Nodes accept unsigned (floodsub) messages too,
+so it is a claim: sign payloads that need an author. Our own messages don't come back to us.
+A subscription's queue holds 256 messages; while the client reads slower, newer ones are dropped.
+
+### App signatures
+
+`sign` signs with the node's identity key (that of `as`), so peers can check that data comes
+from that `PeerId`: an app publishing a directory entry for its node, say. What is signed is
+never only the app's data:
+
+```
+"libp2p-rtc app signature\0" || u32be(len(domain)) || domain || data
+```
+
+`domain` starts with `/` (at most 256 characters) and names what is signed, e.g.
+`/freeseek/directory/1`. The fixed prefix keeps app signatures apart from everything the node
+signs itself (peer records, relay announcements, flags, receipts), and the domain keeps apps
+apart from each other, which is what `scopes.sign` grants. Ed25519 `PeerId`s carry their public
+key, so a verifier without libp2p takes the key from the id and checks the ed25519 signature over
+the bytes above; `verify` does it for clients without ed25519. Rust: `Node::sign`,
+`libp2p_rtc::sign::{message, verify}`.
 
 ### Flow control
 
@@ -231,7 +268,9 @@ Version 3 is version 2 with permissions: the node decides what each app may do, 
 
 - **`scopes.protocols`**: protocol prefixes the app may `register` and `open`, e.g. `"/spore/"`.
   **`scopes.status`**: whether it may use `status` and `graph` and gets `node` events (they show
-  who the node talks to). Anything else fails with `forbidden`.
+  who the node talks to). **`scopes.topics`** (optional): app topic prefixes it may
+  `topic_subscribe` and `topic_publish`, e.g. `"/spore/"`. **`scopes.sign`** (optional): signature
+  domain prefixes it may `sign` under. Anything else fails with `forbidden`.
 - **`auth.token`**: a grant's token from an earlier approval, or the node's `--token`, which grants
   everything (for apps that start their own node). A grant's token only counts with the same
   `Origin` it was approved for (none, for native programs). `?token=` on the URL is the same as
