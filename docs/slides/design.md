@@ -168,7 +168,7 @@ First consumer: **Spore** (its radio and data channels).
 | `android/` | the Android app: rtc-node in the background, dashboard, access for other apps |
 | `nix/` | NixOS modules (relay, collector), the NAT VM test, a private Tor network |
 | `examples/` | the video call app, Docker Compose files |
-| `vendor/` | patched `libp2p-stream`, `libp2p-quic`, `yamux`: what and why in each `PATCHED.md` |
+| `vendor/` | patched `libp2p-stream`, `libp2p-quic`, `libp2p-relay`, `yamux`: each has a `PATCHED.md` |
 
 ---
 
@@ -366,7 +366,7 @@ libp2p's own defaults (128 KiB, 2 min) only cover hole-punch coordination.
 ## Metering is reciprocity, not payment
 
 - **Ledger:** per peer, bytes it gave us (relayed for us, or bought with proof-of-work) minus bytes we gave it. We relay while `balance + free_allowance > 0`.
-- **Receipts:** every second the payer signs `(relay, payer, epoch, cumulative bytes)`. Cumulative, so replays change nothing.
+- **The relay counts** each side's bytes as it forwards them; past the allowance it refuses new circuits, one allowance further it cuts them. Payers still sign receipts each second, for older relays; relays only check them.
 - **Proof-of-work** buys credit when it runs out, at most 2^31 hashes (~2 CPU-min) per relay per hour:
 
 ```mermaid
@@ -536,7 +536,7 @@ flowchart LR
 - **Address** `/…/p2p/<relay>/p2p-circuit/onion3/<addr>:<port>/p2p/<peer>`; a browser's `dial` rewrites bare `/onion3` addresses through ≤ 2 relays announcing `onion`.
 - **Request:** 35-byte onion address + port; **answer:** one byte (ok, off, no credit, full, unreachable, timeout), then the raw pipe.
 - **Onion only, libp2p only:** never clearnet; the first bytes must be multistream-select's header.
-- **Billed like a circuit, both ways:** receipts for what the browser sends; what the relay pipes back it counts, and the browser counts the same.
+- **Billed like a circuit, both ways:** the relay counts what the browser sends and what it pipes back; the browser counts the same.
 - The relay learns the browser's IP and the onion address, never the peer's IP.
 
 ---
@@ -721,7 +721,7 @@ flowchart LR
 | unit tests in `src/` | framing, records, ledger, tickets, queue limits, update trial |
 | `tests/connect.rs` | dialling, relays, hole punching on loopback, channels and resumption |
 | `tests/discovery.rs`, `tests/autorelay.rs` | records, DHT, peer exchange, mesh; RelayBook and reservations |
-| `tests/metering.rs` | receipts, credit, proof-of-work |
+| `tests/metering.rs` | relay counting, credit, cut circuits, proof-of-work |
 | `tests/replicate.rs` | fan-out, slow subscribers, tickets, takeover, failover, who subscribes |
 | `tests/rtc_node.rs` | rtc-node processes over the client protocol |
 | `tests/tor.rs` | onion-only refuses leaking settings; live Tor (`--ignored`) |

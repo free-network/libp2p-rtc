@@ -1557,6 +1557,18 @@ fn behaviour(
                 .circuit_src_per_ip(n(300), Duration::from_secs(1));
                 config.reservation_rate_limiters.push(gate(l.terms.clone()));
                 config.circuit_src_rate_limiters.push(gate(l.terms.clone()));
+                // We charge what we carry, as we carry it: each side for what it sends. One far past
+                // its allowance has its circuits cut (see `Ledger::may_keep_relaying`).
+                let (ledger, terms) = (ledger.clone(), l.terms.clone());
+                config.circuit_bytes = Some(Arc::new(move |sender: PeerId, _: PeerId, bytes: u64| {
+                    let mut ledger = lock(&ledger);
+                    ledger.record_relayed(sender, bytes);
+                    let keep = ledger.may_keep_relaying(&sender, &terms);
+                    if !keep {
+                        tracing::info!(peer = %sender, "cutting a circuit: credit used up");
+                    }
+                    keep
+                }));
                 relay::Behaviour::new(peer_id, config)
             })
             .into(),
@@ -1713,7 +1725,7 @@ impl Metering {
         use metering::Response;
         let mut ledger = lock(&self.ledger);
         let result = match request {
-            metering::Request::Receipt(signed) => ledger.apply_receipt(us, peer, &signed).map(|_| Response::Accepted),
+            metering::Request::Receipt(signed) => Ledger::check_receipt(us, peer, &signed).map(|_| Response::Accepted),
             metering::Request::Challenge { bytes } => match &self.terms {
                 Some(terms) if self.relaying.load(Ordering::Relaxed) => {
                     ledger.issue_challenge(us, peer, bytes, terms).map(Response::Challenge)

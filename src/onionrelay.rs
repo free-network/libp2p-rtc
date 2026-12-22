@@ -290,8 +290,8 @@ mod relay {
         tw.flush().await?;
         let left = AtomicU64::new(state.relay.max_bytes.saturating_sub(head.len() as u64));
         let ledger = &state.ledger;
-        let up = pump(&mut r, &mut tw, &left, |_| {});
-        // The peer pays for what it sends with receipts; what comes back we count and charge.
+        // We count and charge both ways: what the peer sends, and what comes back for it.
+        let up = pump(&mut r, &mut tw, &left, |n| lock(ledger).record_relayed(peer, n as u64));
         let down = pump(&mut tr, &mut w, &left, |n| lock(ledger).record_piped_for(peer, n as u64));
         let piped = rt::timeout(state.relay.max_duration, futures::future::try_join(up, down)).await;
         drop(slot);

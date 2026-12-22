@@ -404,9 +404,9 @@ reaches onion-only peers. Native nodes dial onion addresses themselves.
   and `max_circuit_duration`.
   The relay admits a pipe as it admits a circuit: while relaying, and while the client's balance
   plus the free allowance is positive. Pipes count toward its load.
-- **Billing:** what the client sends counts as it does on a circuit (its receipts). What the
-  relay pipes back counts too. The relay counts those bytes itself, since the onion peer can't
-  pay, and the client counts the same bytes as it reads them. Both sides keep them in the
+- **Billing:** the relay counts the bytes itself, both ways, as on a circuit. What the client
+  sends it pays for; what the relay pipes back it pays for too, since the onion peer can't, and
+  the client counts the same bytes as it reads them. Both sides keep them in the
   ledger (`piped_for_them` and `piped_for_us` in `ledger.json`), so a client pays them off with
   proof-of-work like any other debt.
 - **Privacy:** the relay connects to the onion address over Tor, on circuits of its own, so

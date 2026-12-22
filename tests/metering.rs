@@ -48,8 +48,9 @@ async fn disconnected(events: &mut UnboundedReceiver<Event>, peer: PeerId) {
 async fn relay_meters_peers_and_accepts_proof_of_work() {
     let mut relay_config = config();
     relay_config.relay = Some(RelayLimits {
-        // 1 MiB free; PoW at 4 KiB per expected hash, so a few MiB of credit takes ~1000 hashes.
-        terms: Terms { free_allowance: MIB, pow_bytes_per_hash: 4096, ..Terms::default() },
+        // 2 MiB free (a circuit is cut at 4 MiB owed); PoW at 4 KiB per expected hash, so a few
+        // MiB of credit takes ~1000 hashes.
+        terms: Terms { free_allowance: 2 * MIB, pow_bytes_per_hash: 4096, ..Terms::default() },
         ..RelayLimits::default()
     });
     relay_config.relay_only_when_reachable = false;
@@ -62,7 +63,7 @@ async fn relay_meters_peers_and_accepts_proof_of_work() {
     let circuit = timeout(T, b.reserve(relay_addr)).await.expect("timed out").unwrap();
     let (a, mut a_events) = Node::start(config()).await.unwrap();
 
-    // Within the allowance: 3 MiB through the relay.
+    // 3 MiB through the relay: past the allowance, short of the cut.
     timeout(T, a.dial(b.peer_id(), vec![circuit.clone()])).await.expect("timed out").unwrap();
     let mut a_ch = a.open_channel(b.peer_id(), "/test/bulk/1").await.unwrap();
     let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
@@ -77,9 +78,9 @@ async fn relay_meters_peers_and_accepts_proof_of_work() {
     }
     timeout(T, receiving).await.expect("timed out").unwrap();
 
-    // A's receipts reach the relay: it owes ~3 MiB; A records that the relay carried 3 MiB for it.
-    wait_for("the relay to record A's receipts", || relay.balance(&a.peer_id()) <= -3 * i128::from(MIB)).await;
-    assert!(a.balance(&relay.peer_id()) >= 3 * i128::from(MIB));
+    // The relay counts what A sent: A owes ~3 MiB; A records that the relay carried 3 MiB for it.
+    wait_for("the relay to charge A", || relay.balance(&a.peer_id()) <= -3 * i128::from(MIB)).await;
+    wait_for("A to count the same", || a.balance(&relay.peer_id()) >= 3 * i128::from(MIB)).await;
 
     // Past the allowance: a new circuit is refused.
     a.disconnect(b.peer_id()).await.unwrap();
@@ -90,7 +91,7 @@ async fn relay_meters_peers_and_accepts_proof_of_work() {
     // Repay with proof-of-work, and the relay serves again.
     let credited = timeout(T, a.buy_credit(relay.peer_id(), 4 * MIB)).await.expect("timed out").unwrap();
     assert!(credited >= 4 * MIB, "credited {credited}");
-    assert!(relay.balance(&a.peer_id()) > -i128::from(MIB));
+    assert!(relay.balance(&a.peer_id()) > -2 * i128::from(MIB));
     timeout(T, a.dial(b.peer_id(), vec![circuit])).await.expect("timed out").unwrap();
 }
 
@@ -115,4 +116,43 @@ async fn a_payment_stops_when_the_payer_shuts_down() {
     payer.shutdown().await;
     let result = timeout(Duration::from_secs(10), paying).await.expect("the payment went on after shutdown").unwrap();
     assert!(result.is_err(), "{result:?}");
+}
+
+/// The relay counts what a circuit carries as it goes, so a sender doesn't get past its credit on a
+/// circuit it opened while it had some: a whole allowance past it, the circuit is cut.
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_cuts_a_circuit_whose_sender_runs_out_of_credit() {
+    let mut relay_config = config();
+    relay_config.relay = Some(RelayLimits { terms: Terms { free_allowance: MIB, ..Terms::default() }, ..RelayLimits::default() });
+    relay_config.relay_only_when_reachable = false;
+    let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
+    let relay_addr: Multiaddr = relay.listen_addrs().await.unwrap().remove(0);
+    relay.add_external_addr(relay_addr.iter().take(3).collect()).await.unwrap();
+
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept("/test/bulk/1").unwrap();
+    let circuit = timeout(T, b.reserve(relay_addr)).await.expect("timed out").unwrap();
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    timeout(T, a.dial(b.peer_id(), vec![circuit])).await.expect("timed out").unwrap();
+    let mut a_ch = a.open_channel(b.peer_id(), "/test/bulk/1").await.unwrap();
+    let mut a_state = a_ch.state();
+    let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+    let received = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counted = received.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(m)) = b_ch.recv().await {
+            counted.fetch_add(m.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    tokio::spawn(async move {
+        for _ in 0..128 {
+            if a_ch.send(&[7u8; 64 * 1024]).await.is_err() {
+                return;
+            }
+        }
+    });
+    timeout(T, a_state.wait_for(|s| *s != libp2p_rtc::ChannelState::Open)).await.expect("the circuit was never cut").unwrap();
+    let got = received.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(got < 4 * MIB, "B got {got} bytes: well past the cut at 2 MiB owed");
+    assert!(relay.balance(&a.peer_id()) <= -2 * i128::from(MIB) + 64 * 1024);
 }

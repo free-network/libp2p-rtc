@@ -1,7 +1,7 @@
 # libp2p-rtc
 
 A WebRTC-like peer link on [rust-libp2p](https://github.com/libp2p/rust-libp2p): direct or
-relayed connections, NAT hole punching (DCUtR), relays metered by signed byte receipts with
+relayed connections, NAT hole punching (DCUtR), relays that meter what they carry, with
 proof-of-work repayment, reliable message channels, live streams to many listeners that relays
 copy from one upload (replicator streams), and Tor (always on)
 (Arti onion services) with an onion-only privacy mode.

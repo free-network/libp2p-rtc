@@ -174,8 +174,12 @@ impl Terms {
 /// One counterparty's account.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Account {
-    /// Bytes we relayed for them, from their receipts: latest cumulative count per epoch.
+    /// Bytes we relayed for them by their receipts, from before relays counted themselves: still
+    /// owed, but it no longer grows (see `relayed`).
     pub relayed_for_them: HashMap<u64, u64>,
+    /// Bytes they sent through us, as a relay (circuits and onion pipes): counted by us.
+    #[serde(default)]
+    pub relayed: u64,
     /// Bytes they relayed for us, from the receipts we issued: latest count per our epoch.
     pub relayed_for_us: HashMap<u64, u64>,
     /// Credit they bought from us with proof-of-work.
@@ -211,7 +215,14 @@ impl Account {
     /// Positive: they've given us more than we've given them.
     pub fn balance(&self) -> i128 {
         let given: u64 = self.relayed_for_us.values().sum::<u64>().saturating_add(self.pow_credit).saturating_add(self.piped_for_us);
-        let taken: u64 = self.relayed_for_them.values().sum::<u64>().saturating_add(self.pow_paid).saturating_add(self.replicated).saturating_add(self.piped_for_them);
+        let taken: u64 = self
+            .relayed_for_them
+            .values()
+            .sum::<u64>()
+            .saturating_add(self.relayed)
+            .saturating_add(self.pow_paid)
+            .saturating_add(self.replicated)
+            .saturating_add(self.piped_for_them);
         i128::from(given) - i128::from(taken)
     }
 }
@@ -256,8 +267,21 @@ impl Ledger {
         self.balance(peer) + i128::from(terms.free_allowance) > 0
     }
 
-    /// Records a receipt a payer sent us (we're the relay). Returns the newly credited bytes.
-    pub fn apply_receipt(&mut self, us: PeerId, from: PeerId, signed: &SignedReceipt) -> Result<u64, MeteringError> {
+    /// Whether a circuit `peer` sends on may go on: a whole allowance past [`Ledger::may_relay_for`],
+    /// so a peer that pays when refused (or told `PAY`) has time to, before anything is cut.
+    pub fn may_keep_relaying(&self, peer: &PeerId, terms: &Terms) -> bool {
+        self.balance(peer) + 2 * i128::from(terms.free_allowance) > 0
+    }
+
+    /// Records bytes `peer` sent through us, as a relay.
+    pub fn record_relayed(&mut self, peer: PeerId, bytes: u64) {
+        let account = self.accounts.entry(peer).or_default();
+        account.relayed = account.relayed.saturating_add(bytes);
+    }
+
+    /// Checks a receipt a payer sent us (we're the relay). Payers send them for relays from before
+    /// relays counted themselves; we charge what we count (`record_relayed`), not what they say.
+    pub fn check_receipt(us: PeerId, from: PeerId, signed: &SignedReceipt) -> Result<(), MeteringError> {
         let receipt = signed.verify()?;
         if receipt.relay != us {
             return Err(MeteringError::WrongRelay(receipt.relay));
@@ -265,10 +289,7 @@ impl Ledger {
         if receipt.payer != from {
             return Err(MeteringError::WrongPayer(receipt.payer));
         }
-        let seen = self.accounts.entry(from).or_default().relayed_for_them.entry(receipt.epoch).or_default();
-        let delta = receipt.bytes.saturating_sub(*seen);
-        *seen = (*seen).max(receipt.bytes);
-        Ok(delta)
+        Ok(())
     }
 
     /// Records a receipt we issued to `relay` for bytes it carried for us.
@@ -372,21 +393,33 @@ mod tests {
     }
 
     #[test]
-    fn receipts_are_signed_cumulative_and_replay_safe() {
+    fn receipts_are_checked_but_the_relay_charges_what_it_counts() {
         let (payer, payer_id, relay) = ids();
         let mut ledger = Ledger::default();
         let receipt = |bytes| Receipt { relay, payer: payer_id, epoch: 7, bytes }.sign(&payer);
 
-        assert_eq!(ledger.apply_receipt(relay, payer_id, &receipt(1000)), Ok(1000));
-        assert_eq!(ledger.apply_receipt(relay, payer_id, &receipt(1500)), Ok(500));
-        assert_eq!(ledger.apply_receipt(relay, payer_id, &receipt(1000)), Ok(0), "old receipt replayed");
-        assert_eq!(ledger.balance(&payer_id), -1500);
-
+        assert_eq!(Ledger::check_receipt(relay, payer_id, &receipt(1000)), Ok(()));
         let mut forged = receipt(1);
         forged.receipt.bytes = 0;
-        assert_eq!(ledger.apply_receipt(relay, payer_id, &forged), Err(MeteringError::BadSignature));
-        assert_eq!(ledger.apply_receipt(PeerId::random(), payer_id, &receipt(9)), Err(MeteringError::WrongRelay(relay)));
-        assert_eq!(ledger.apply_receipt(relay, PeerId::random(), &receipt(9)), Err(MeteringError::WrongPayer(payer_id)));
+        assert_eq!(Ledger::check_receipt(relay, payer_id, &forged), Err(MeteringError::BadSignature));
+        assert_eq!(Ledger::check_receipt(PeerId::random(), payer_id, &receipt(9)), Err(MeteringError::WrongRelay(relay)));
+        assert_eq!(Ledger::check_receipt(relay, PeerId::random(), &receipt(9)), Err(MeteringError::WrongPayer(payer_id)));
+
+        // A payer that sends no receipts (or understates them) is charged all the same.
+        ledger.record_relayed(payer_id, 1500);
+        assert_eq!(ledger.balance(&payer_id), -1500);
+    }
+
+    #[test]
+    fn circuits_are_cut_a_whole_allowance_after_admission_stops() {
+        let (_, payer_id, _) = ids();
+        let terms = Terms { free_allowance: 1000, ..Terms::default() };
+        let mut ledger = Ledger::default();
+        ledger.record_relayed(payer_id, 1500);
+        assert!(!ledger.may_relay_for(&payer_id, &terms), "no new circuits");
+        assert!(ledger.may_keep_relaying(&payer_id, &terms), "time to pay before the circuit is cut");
+        ledger.record_relayed(payer_id, 500);
+        assert!(!ledger.may_keep_relaying(&payer_id, &terms));
     }
 
     #[test]
@@ -403,13 +436,12 @@ mod tests {
 
     #[test]
     fn allowance_then_debt_then_pow_repays() {
-        let (payer, payer_id, relay) = ids();
+        let (_, payer_id, relay) = ids();
         let terms = Terms { free_allowance: 1000, pow_bytes_per_hash: 64, ..Terms::default() };
         let mut ledger = Ledger::default();
         assert!(ledger.may_relay_for(&payer_id, &terms), "newcomers get the allowance");
 
-        let used = Receipt { relay, payer: payer_id, epoch: 1, bytes: 5000 }.sign(&payer);
-        ledger.apply_receipt(relay, payer_id, &used).unwrap();
+        ledger.record_relayed(payer_id, 5000);
         assert!(!ledger.may_relay_for(&payer_id, &terms), "4000 bytes over the allowance");
 
         let challenge = ledger.issue_challenge(relay, payer_id, 8000, &terms).unwrap();
@@ -459,11 +491,10 @@ mod tests {
 
     #[test]
     fn one_challenge_settles_a_debt_beyond_the_per_challenge_limit() {
-        let (payer, payer_id, relay) = ids();
+        let (_, payer_id, relay) = ids();
         let terms = Terms { free_allowance: 0, pow_bytes_per_hash: 1024, max_pow_bytes: 4096, ..Terms::default() };
         let mut ledger = Ledger::default();
-        let used = Receipt { relay, payer: payer_id, epoch: 1, bytes: 100_000 }.sign(&payer);
-        ledger.apply_receipt(relay, payer_id, &used).unwrap();
+        ledger.record_relayed(payer_id, 100_000);
         let challenge = ledger.issue_challenge(relay, payer_id, 100_000, &terms).unwrap();
         assert!(challenge.bytes >= 100_000, "the whole debt in one challenge: {}", challenge.bytes);
         assert_eq!(ledger.redeem(payer_id, challenge.nonce, challenge.solve()), Ok(challenge.bytes));

@@ -246,9 +246,18 @@ That is the enforcement half of "metered". The accounting half is built too (`sr
 protocol `/libp2p-rtc/metering/1`). "Metered" means **reciprocity** (bandwidth for bandwidth),
 not payment:
 
+- **The relay counts.** It charges each side of a circuit for the bytes it sends, as it forwards
+  them (a hook in `vendor/libp2p-relay`'s circuit copy), and an onion pipe's client for both
+  ways. The relay is the one giving credit, so its own count decides: nothing depends on the
+  peer reporting honestly or its reports arriving. Past the allowance it refuses new circuits;
+  a whole allowance further (`may_keep_relaying`) it cuts the circuit, so a circuit opened with
+  credit can't run on far past it, and a payer has time to pay first.
 - **Receipts.** Every second, a peer that sent anything through a relay signs `(relay, payer,
-  epoch, cumulative bytes)` with its libp2p key and sends it to the relay. Cumulative counters
-  make receipts idempotent and replay-safe; the epoch is random per run.
+  epoch, cumulative bytes)` with its libp2p key and sends it to the relay. Relays from before
+  they counted themselves charged by these; relays now only check them. The payer keeps its own
+  side of the ledger from them. Cumulative counters make receipts idempotent and replay-safe;
+  the epoch is random per run. Signed, they could prove service to third parties (cross-peer
+  credit, below); the relay's own count can't.
 - **Ledger.** Each node keeps a bilateral credit ledger per peer (`ledger.json` in rtc-node):
   what the peer gave us (bytes it relayed for us, or bought with proof-of-work) minus bytes we
   relayed for it. We relay for a peer while its balance plus the free allowance (16 MiB) is
@@ -256,7 +265,7 @@ not payment:
   vouching for each other.
 - **Onion pipes** (see *Tor*) cost what a circuit does, and the return path too: the relay
   counts the bytes it pipes back to the peer, and the peer keeps the same count, since the
-  onion side can't pay. Both go into the ledger like receipts.
+  onion side can't pay. Both go into the ledger.
 - **Proof-of-work.** A peer out of credit buys more by solving a SHA-256 challenge from the relay
   (1 byte per hash by default: CPU is cheap next to bandwidth). The hash covers the relay's and
   the payer's peer ids, so work can't be passed on. A payer solves at most 2^31 hashes (about
@@ -362,9 +371,9 @@ Browsers (wasm) have no Tor; relays dial onion addresses for them (*Onion relay*
   service. Admission is the circuits': relaying, credit, and limits (16 pipes, 2 per peer, 8 Tor
   dials at once, 60 s per dial), with the circuit limits on bytes and duration per pipe. Pipes
   count toward the announced load. Every relay serves them by default (rtc-node:
-  `onion-relay`). Billing is a circuit's, both ways: the client's receipts cover what it sends,
-  and the bytes the relay pipes back (the peer behind Tor can't pay) the relay charges and the
-  client counts the same, so its debt is paid off like any other.
+  `onion-relay`). Billing is a circuit's, both ways: the relay charges the client what it sends,
+  and the bytes it pipes back (the peer behind Tor can't pay), which the client counts the same,
+  so its debt is paid off like any other.
 - **State:** Arti keeps keys and guard state in `OnionConfig::state_dir`; the onion address is
   derived from the stored key, so keep the directory to keep the address. SQLite is bundled
   (`static-sqlite`) so Windows and macOS need no system library.
@@ -385,7 +394,7 @@ Browsers (wasm) have no Tor; relays dial onion addresses for them (*Onion relay*
 2. **Spore backend (built).** Spore drives an rtc-node (its own, or a local one) over protocol
    v3, on its own protocols.
 3. **Audio (built)** over streams as above, and radio over replicator streams.
-4. **Metering (built)**: receipts, ledger, proof-of-work, relay selection by credit and RTT.
+4. **Metering (built)**: relay-side counting, receipts, ledger, proof-of-work, relay selection by credit and RTT.
 5. **Datagrams** upstream.
 6. **Tor (built, always on)** on `arti-client`, with onion-only mode; every node, relays
    included, publishes an onion address, and relays pipe onion connections for browsers.
