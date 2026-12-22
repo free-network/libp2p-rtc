@@ -71,6 +71,8 @@ pkgs.testers.runNixOSTest {
     ];
     environment.systemPackages = tools ++ [ lab ];
     services.journald.settings.Journal.SystemMaxUse = "6G";
+    # The memory-cap fault OOM-kills one node in its cgroup; the test framework's 2 would panic the VM.
+    boot.kernel.sysctl."vm.panic_on_oom" = lib.mkForce 0;
 
     # A private Tor network, as in vm-test.nix: every node's Arti points at it.
     systemd.services.chutney = {
