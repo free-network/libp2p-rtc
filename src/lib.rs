@@ -1683,7 +1683,7 @@ struct EventLoop {
     commands: mpsc::Receiver<Command>,
     events: mpsc::UnboundedSender<Event>,
     /// Tells channels a connection to a peer closed (see `channel::Resumable::closed`).
-    closed: tokio::sync::broadcast::Sender<PeerId>,
+    closed: tokio::sync::broadcast::Sender<(PeerId, ConnectionId)>,
     dials: HashMap<PeerId, Vec<oneshot::Sender<Result<()>>>>,
     /// The addresses of the dials in `dials`, and peers we recently failed to dial.
     dial_addrs: HashMap<PeerId, HashSet<Multiaddr>>,
@@ -1809,7 +1809,7 @@ impl EventLoop {
         events: mpsc::UnboundedSender<Event>,
         metering: Metering,
         relay: Option<(RelayLimits, bool)>,
-        closed: tokio::sync::broadcast::Sender<PeerId>,
+        closed: tokio::sync::broadcast::Sender<(PeerId, ConnectionId)>,
     ) -> Self {
         Self {
             swarm,
@@ -2117,7 +2117,7 @@ impl EventLoop {
                 }
             }
             SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
-                let _ = self.closed.send(peer_id); // Err: no channels listening
+                let _ = self.closed.send((peer_id, connection_id)); // Err: no channels listening
                 self.connections.remove(&connection_id);
                 lock(&self.metering.meter).relayed.remove(&connection_id);
                 if let Some(ids) = self.relayed.get_mut(&peer_id) {

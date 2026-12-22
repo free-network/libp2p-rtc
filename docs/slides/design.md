@@ -495,7 +495,7 @@ Reconnecting tries known addresses, then discovery. Only the opener opens the ne
 
 - HELLO counts what the app *read*, like an ACK: resuming never hands the sender credit for unread frames, so a reader holds at most a window however often it resumes.
 - RESUME for an unknown id → RESET (ended here, or the peer restarted). Older nodes drop RESUME unread: the opener falls back to HELLO.
-- yamux doesn't wake streams of a connection we closed: each channel writes a repeated ACK on any close and on a new stream; a dead one fails and stalls.
+- yamux doesn't wake streams of a connection we closed: a channel stalls when its own connection closes, and probes with a repeated ACK on others' and on a new stream.
 
 ---
 
