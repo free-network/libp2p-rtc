@@ -47,6 +47,8 @@ pub struct Connection {
     >,
     /// Future to wait for the connection to be closed.
     closing: Option<BoxFuture<'static, quinn::ConnectionError>>,
+    /// libp2p-rtc: the streams' halves, taken when libp2p drops the connection.
+    streams: Vec<std::sync::Weak<std::sync::Mutex<Option<(quinn::SendStream, quinn::RecvStream)>>>>,
 }
 
 impl Connection {
@@ -60,6 +62,24 @@ impl Connection {
             incoming: None,
             outgoing: None,
             closing: None,
+            streams: Vec::new(),
+        }
+    }
+
+    fn track(&mut self, stream: &Stream) {
+        self.streams.retain(|s| s.strong_count() > 0);
+        self.streams.push(stream.parts());
+    }
+}
+
+// libp2p-rtc: libp2p dropping the connection closes it and lets go of its streams. A stream held
+// elsewhere would keep it open otherwise, and with it the endpoint's UDP socket (PATCHED.md).
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // Wakes what waits on its streams, with an error; taking their halves lets quinn free it.
+        self.connection.close(From::from(0u32), &[]);
+        for parts in self.streams.drain(..).filter_map(|s| s.upgrade()) {
+            parts.lock().unwrap().take();
         }
     }
 }
@@ -82,6 +102,7 @@ impl StreamMuxer for Connection {
         let (send, recv) = futures::ready!(incoming.poll_unpin(cx)).map_err(ConnectionError)?;
         this.incoming.take();
         let stream = Stream::new(send, recv);
+        this.track(&stream);
         Poll::Ready(Ok(stream))
     }
 
@@ -99,6 +120,7 @@ impl StreamMuxer for Connection {
         let (send, recv) = futures::ready!(outgoing.poll_unpin(cx)).map_err(ConnectionError)?;
         this.outgoing.take();
         let stream = Stream::new(send, recv);
+        this.track(&stream);
         Poll::Ready(Ok(stream))
     }
 

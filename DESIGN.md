@@ -172,7 +172,10 @@ so browsers dial them directly rather than all crowding onto one relay.
   see the bounds hold. Wire format and resumption: [PROTOCOL.md](PROTOCOL.md).
 - **Raw streams** are the stream's bytes as they are, for other libp2p implementations'
   protocols. They don't resume. One cut off before it was closed is reset, so its peer reads an
-  error, not a clean end (patched `libp2p-quic` and `yamux`, `vendor/`).
+  error, not a clean end (patched `libp2p-quic` and `yamux`, `vendor/`). The `libp2p-quic` patch
+  also closes a connection libp2p drops and makes its streams let go of it: quinn keeps the
+  endpoint's UDP socket while any stream handle lives, so a node shut down with streams still
+  held kept its port.
 - Per-message reliability options from WebRTC (`maxRetransmits`, unordered) are not offered;
   streams on QUIC don't block each other, which covers the reason those options usually exist.
 - Spore uses its own protocols through rtc-node: `/spore/p2p/1` for data channels and

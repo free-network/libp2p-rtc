@@ -21,17 +21,20 @@
 use std::{
     io::{self},
     pin::Pin,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
 use futures::{AsyncRead, AsyncWrite};
 
+/// A stream's quinn halves, shared with its [`super::Connection`]: when libp2p drops the
+/// connection it takes them (libp2p-rtc, PATCHED.md), so a stream held on to doesn't keep the
+/// connection, and the endpoint's UDP socket, alive.
+pub(super) type Parts = Arc<Mutex<Option<(quinn::SendStream, quinn::RecvStream)>>>;
+
 /// A single stream on a connection
 pub struct Stream {
-    /// A send part of the stream
-    send: quinn::SendStream,
-    /// A receive part of the stream
-    recv: quinn::RecvStream,
+    parts: Parts,
     /// Whether the stream is closed or not
     close_result: Option<Result<(), io::ErrorKind>>,
 }
@@ -39,9 +42,20 @@ pub struct Stream {
 impl Stream {
     pub(super) fn new(send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
         Self {
-            send,
-            recv,
+            parts: Arc::new(Mutex::new(Some((send, recv)))),
             close_result: None,
+        }
+    }
+
+    pub(super) fn parts(&self) -> std::sync::Weak<Mutex<Option<(quinn::SendStream, quinn::RecvStream)>>> {
+        Arc::downgrade(&self.parts)
+    }
+
+    /// Runs `f` on the halves, or fails once the connection is gone.
+    fn with<T>(&self, f: impl FnOnce(&mut quinn::SendStream, &mut quinn::RecvStream) -> Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        match self.parts.lock().unwrap().as_mut() {
+            Some((send, recv)) => f(send, recv),
+            None => Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionAborted, "the connection is closed"))),
         }
     }
 }
@@ -50,15 +64,17 @@ impl Stream {
 // reset, so the peer reads an error instead of a clean end of what it got. quinn would finish it.
 impl Drop for Stream {
     fn drop(&mut self) {
-        if self.close_result.is_none() {
-            let _ = self.send.reset(quinn::VarInt::from_u32(0));
+        if self.close_result.is_none()
+            && let Some((send, _)) = self.parts.lock().unwrap().as_mut()
+        {
+            let _ = send.reset(quinn::VarInt::from_u32(0));
         }
     }
 }
 
 impl AsyncRead for Stream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
@@ -67,23 +83,21 @@ impl AsyncRead for Stream {
         {
             return Poll::Ready(Ok(0));
         }
-        Pin::new(&mut self.recv).poll_read(cx, buf)
+        self.with(|_, recv| Pin::new(recv).poll_read(cx, buf))
     }
 }
 
 impl AsyncWrite for Stream {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.send)
-            .poll_write(cx, buf)
-            .map_err(Into::into)
+        self.with(|send, _| Pin::new(send).poll_write(cx, buf).map_err(Into::into))
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.send).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        self.with(|send, _| Pin::new(send).poll_flush(cx))
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
@@ -91,7 +105,7 @@ impl AsyncWrite for Stream {
             // For some reason poll_close needs to be 'fuse'able
             return Poll::Ready(close_result.map_err(Into::into));
         }
-        let close_result = futures::ready!(Pin::new(&mut self.send).poll_close(cx));
+        let close_result = futures::ready!(self.with(|send, _| Pin::new(send).poll_close(cx)));
         self.close_result = Some(close_result.as_ref().map_err(|e| e.kind()).copied());
         Poll::Ready(close_result)
     }

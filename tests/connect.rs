@@ -852,10 +852,19 @@ async fn a_node_restarted_on_the_same_ports_waits_for_them() {
     let (a, _a_events) = Node::start(config()).await.unwrap();
     let mut again = config();
     again.listen = a.listen_addrs().await.unwrap().into_iter().map(|a| a.iter().filter(|p| !matches!(p, libp2p::multiaddr::Protocol::P2p(_))).collect()).collect();
+    // A stream still held when A shuts down (a channel, a subscription) must not keep its QUIC
+    // connection, and so A's socket, alive.
+    let (c, _c_events) = Node::start(config()).await.unwrap();
+    let mut a_in = a.accept_raw("/test/raw/1").unwrap();
+    let quic: Vec<Multiaddr> = a.listen_addrs().await.unwrap().into_iter().filter(|a| a.to_string().contains("/quic-v1")).collect();
+    c.dial(a.peer_id(), quic).await.unwrap();
+    let _c_stream = timeout(T, c.open_raw(a.peer_id(), "/test/raw/1")).await.unwrap().unwrap();
+    let held = timeout(T, a_in.next()).await.unwrap().unwrap();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(500)).await;
         a.shutdown().await;
     });
     let (b, _b_events) = timeout(T, Node::start(again)).await.unwrap().expect("listens once A lets go");
+    drop(held);
     b.shutdown().await;
 }

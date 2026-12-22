@@ -168,7 +168,7 @@ First consumer: **Spore** (its radio and data channels).
 | `android/` | the Android app: rtc-node in the background, dashboard, access for other apps |
 | `nix/` | NixOS modules (relay, collector), the NAT VM test, a private Tor network |
 | `examples/` | the video call app, Docker Compose files |
-| `vendor/` | patched `libp2p-stream` (open a stream on a chosen connection); `libp2p-quic`, `yamux` (a stream cut off is reset, an error for the peer) |
+| `vendor/` | patched `libp2p-stream`, `libp2p-quic`, `yamux`: what and why in each `PATCHED.md` |
 
 ---
 
