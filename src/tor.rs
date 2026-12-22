@@ -329,6 +329,11 @@ impl Transport for TorTransport {
         let Some(Protocol::Onion3(onion)) = addr.iter().next() else {
             return Err(TransportError::MultiaddrNotSupported(addr));
         };
+        // A circuit through a relay's onion address is the relay transport's: it reaches the relay
+        // through us. Taken here, it would just connect to the relay.
+        if addr.iter().any(|p| p == Protocol::P2pCircuit) {
+            return Err(TransportError::MultiaddrNotSupported(addr));
+        }
         let host = format!("{}.onion", data_encoding::BASE32_NOPAD.encode(onion.hash()).to_ascii_lowercase());
         let port = onion.port();
         let Some(client) = self.tor.client.clone() else {
@@ -349,6 +354,21 @@ impl Transport for TorTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Found by the chaos lab (plans/chaos-net.md): a Tor-only node dialling a peer through a
+    /// relay's onion address reached the relay instead ("Unexpected peer ID").
+    #[tokio::test]
+    async fn circuits_through_an_onion_relay_are_left_to_the_relay_transport() {
+        let dir = std::env::temp_dir().join("libp2p-rtc-tor-circuit-test");
+        let mut transport = TorTransport::start(&OnionConfig { offline: true, ..OnionConfig::in_dir(dir) }).await.unwrap();
+        let relay = onion_multiaddr("pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion", 4001).unwrap();
+        let peer = libp2p::PeerId::random();
+        let circuit = relay.clone().with(Protocol::P2p(libp2p::PeerId::random())).with(Protocol::P2pCircuit).with(Protocol::P2p(peer));
+        let opts = DialOpts { role: libp2p::core::Endpoint::Dialer, port_use: libp2p::core::transport::PortUse::New };
+        assert!(matches!(transport.dial(circuit, opts), Err(TransportError::MultiaddrNotSupported(_))));
+        // A plain onion address is ours (offline here, so it fails, but not as unsupported).
+        assert!(matches!(transport.dial(relay, opts), Err(TransportError::Other(_))));
+    }
 
     #[test]
     fn onion_address_round_trip() {

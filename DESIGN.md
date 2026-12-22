@@ -331,7 +331,9 @@ Browsers (wasm) have no Tor; relays dial onion addresses for them (*Onion relay*
   (direct and circuit) failed. It needs no relay quota, and it
   works when both peers are behind symmetric NAT and no relay is reachable.
 - **Relays and discovery:** relays may also publish an onion address, so they stay reachable
-  when their IP is blocked; signalling lookups can go over Tor too.
+  when their IP is blocked; signalling lookups can go over Tor too. A circuit through a relay's
+  onion address (`/onion3/…/p2p/<relay>/p2p-circuit/p2p/<peer>`) is the relay transport's: the
+  Tor transport refuses it, and the relay transport reaches the relay over Tor.
 - **Limits:** six hops and high latency, so it's fine for files but poor for live audio. No
   hole punching over Tor (DCUtR needs direct paths, and would expose real IPs anyway).
 - **Onion-only privacy mode:** `Config::onion_only(keypair, onion)`. Reachability is the default
