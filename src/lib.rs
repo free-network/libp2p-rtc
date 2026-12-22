@@ -66,6 +66,8 @@ const IDENTIFY_PROTOCOL: &str = "/libp2p-rtc/0.1.0";
 const METERING_PROTOCOL: StreamProtocol = StreamProtocol::new("/libp2p-rtc/metering/1");
 /// How often we send relays a receipt for what we've sent through them (if anything changed).
 const RECEIPT_INTERVAL: Duration = Duration::from_secs(1);
+/// How long `Node::start` waits for a listen address another node of ours still holds.
+const LISTEN_PATIENCE: Duration = Duration::from_secs(10);
 /// Largest message a channel accepts; bigger frames close the channel with an error.
 pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 /// How long dialling waits for a relay to tell us our public address before using its circuit.
@@ -669,8 +671,20 @@ impl Node {
         let peer_id = *swarm.local_peer_id();
 
         let mut pending: HashMap<ListenerId, Multiaddr> = HashMap::new();
+        // A node started again in the same process (rtc-node applying new settings) finds its
+        // ports still taken: the old node's QUIC endpoint holds its socket while connections drain.
+        let patience = crate::rt::Instant::now() + LISTEN_PATIENCE;
         for addr in listen {
-            let id = swarm.listen_on(addr.clone()).map_err(|e| Error::Listen(addr.clone(), e.to_string()))?;
+            let id = loop {
+                match swarm.listen_on(addr.clone()) {
+                    Ok(id) => break id,
+                    // ponytail: matched on Debug, the io::Error is buried in transport wrappers.
+                    Err(e) if format!("{e:?}").contains("AddrInUse") && crate::rt::Instant::now() < patience => {
+                        crate::rt::sleep(Duration::from_millis(200)).await;
+                    }
+                    Err(e) => return Err(Error::Listen(addr.clone(), format!("{e:?}"))),
+                }
+            };
             pending.insert(id, addr);
         }
         while !pending.is_empty() {

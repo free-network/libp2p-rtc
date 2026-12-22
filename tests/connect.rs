@@ -844,3 +844,18 @@ async fn channels_resume_while_the_peer_is_stuck_writing_to_the_old_stream() {
         assert_eq!(m.unwrap().unwrap(), chunk);
     }
 }
+
+/// A node started again in the same process (rtc-node applying new settings) waits for the ports
+/// the old one still holds. Found by the chaos lab (plans/chaos-net.md): rtc-node exited instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_restarted_on_the_same_ports_waits_for_them() {
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let mut again = config();
+    again.listen = a.listen_addrs().await.unwrap().into_iter().map(|a| a.iter().filter(|p| !matches!(p, libp2p::multiaddr::Protocol::P2p(_))).collect()).collect();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        a.shutdown().await;
+    });
+    let (b, _b_events) = timeout(T, Node::start(again)).await.unwrap().expect("listens once A lets go");
+    b.shutdown().await;
+}

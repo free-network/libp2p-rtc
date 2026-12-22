@@ -728,7 +728,9 @@ that, the node's own pages count as same-origin, but only when loaded from an IP
   `relays.json` at once. Blocking disconnects it.
 - `PATCH /admin/config` takes a JSON object of settings to change (`null` removes a key). They're
   validated and written to the config file, then the node restarts with them: sessions close
-  with `1012` and reconnect. The reply lists keys that flags override, since those don't change.
+  with `1012` and reconnect. The new node waits up to 10 s for listen ports the old one still
+  holds (QUIC keeps its socket while connections drain). The reply lists keys that flags
+  override, since those don't change.
 
 Example: `curl -X PATCH localhost:7700/admin/config -H 'content-type: application/json'
 -d '{"is-relay": true, "port": 4001, "external-ip": ["203.0.113.7"]}'`.
