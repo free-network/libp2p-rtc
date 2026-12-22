@@ -491,7 +491,9 @@ happens to the relayed connection after a hole punch, and a write to such a stre
 rather than fail. So a channel knows the connection its stream is on, and stalls as soon as that
 connection closes. When another connection to the same peer closes, it writes a repeated ACK,
 which fails on a dead stream; it also writes one as soon as it has a stream (opened or resumed),
-so a connection that closed before it was listening is caught too.
+so a connection that closed before it was listening is caught too. A connection that goes quiet
+without closing (a peer gone behind Tor, a path silently dropped) is closed after 3 pings in a row
+fail (15 s apart, 20 s timeout), so its channels stall too.
 
 ## Node behaviour
 

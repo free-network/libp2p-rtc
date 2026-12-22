@@ -517,6 +517,65 @@ async fn resuming_falls_back_to_hello_for_older_nodes() {
     assert_eq!(kinds, [0, 7, 0], "open, RESUME (dropped), then HELLO");
 }
 
+/// A connection that goes quiet without closing (the peer gone over Tor, a path silently dropped)
+/// is closed once it stops answering pings, so its channels stall and can resume instead of
+/// waiting on it forever. Found by the chaos lab (plans/chaos-net.md).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_goes_quiet_is_closed_and_its_channels_stall() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    let b_tcp: std::net::SocketAddr = b
+        .listen_addrs()
+        .await
+        .unwrap()
+        .iter()
+        .find_map(|addr| {
+            let mut it = addr.iter();
+            match (it.next(), it.next()) {
+                (Some(libp2p::multiaddr::Protocol::Ip4(ip)), Some(libp2p::multiaddr::Protocol::Tcp(port))) => Some((ip, port).into()),
+                _ => None,
+            }
+        })
+        .unwrap();
+    // A TCP proxy between them that, once frozen, forwards nothing but keeps both sockets open.
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", proxy.local_addr().unwrap().port()).parse().unwrap();
+    let (freeze, frozen) = tokio::sync::watch::channel(false);
+    async fn pipe(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf, mut frozen: tokio::sync::watch::Receiver<bool>) {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            tokio::select! {
+                // Frozen: hold both halves open and forward nothing, ever.
+                _ = frozen.changed() => std::future::pending::<()>().await,
+                n = from.read(&mut buf) => match n {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => if to.write_all(&buf[..n]).await.is_err() { return },
+                },
+            }
+        }
+    }
+    tokio::spawn(async move {
+        let (inbound, _) = proxy.accept().await.unwrap();
+        let outbound = tokio::net::TcpStream::connect(b_tcp).await.unwrap();
+        let ((in_r, in_w), (out_r, out_w)) = (inbound.into_split(), outbound.into_split());
+        tokio::spawn(pipe(in_r, out_w, frozen.clone()));
+        tokio::spawn(pipe(out_r, in_w, frozen));
+    });
+    a.dial(b.peer_id(), vec![proxy_addr]).await.unwrap();
+    let mut a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let mut a_state = a_ch.state();
+    let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+    a_ch.send(b"one").await.unwrap();
+    assert_eq!(timeout(T, b_ch.recv()).await.unwrap().unwrap().unwrap(), b"one");
+    freeze.send(true).unwrap();
+    timeout(Duration::from_secs(120), a_state.wait_for(|s| *s != libp2p_rtc::ChannelState::Open))
+        .await
+        .expect("A's channel never noticed its connection went quiet")
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn channels_resume_after_the_connection_breaks() {
     let (a, _a_events) = Node::start(config()).await.unwrap();

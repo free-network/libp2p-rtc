@@ -191,7 +191,7 @@ flowchart TB
   task --> swarm["libp2p Swarm"]
   st --- swarm
   swarm --- t["transports<br/>TCP + Noise + yamux · QUIC<br/>WebSocket · Tor"]
-  swarm --- b["behaviours<br/>relay client + server · DCUtR · identify<br/>AutoNAT v2 · ping · gossipsub · Kademlia<br/>UPnP · mDNS · request-response"]
+  swarm --- b["behaviours<br/>relay client + server · DCUtR · identify<br/>AutoNAT v2 · ping (3 lost: close) · gossipsub · Kademlia<br/>UPnP · mDNS · request-response"]
 ```
 
 <style scoped>img[alt="diagram"] { --dh: 430px; }</style>

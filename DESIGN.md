@@ -45,7 +45,7 @@ app ── Node (Clone handle) ──commands──▶ swarm task ──▶ libp
                                                            ├ relay server   (while publicly reachable, metered)
                                                            ├ DCUtR          (hole punching)
                                                            ├ identify, AutoNAT v2 client/server
-                                                           ├ ping           (keepalive, RTT)
+                                                           ├ ping           (RTT; 3 failed in a row close the connection)
                                                            ├ gossipsub      (relay announcements, peer records)
                                                            ├ UPnP, mDNS     (port mappings, LAN peers)
                                                            └ libp2p-stream  (channels)

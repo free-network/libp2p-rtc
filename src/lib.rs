@@ -66,6 +66,8 @@ const IDENTIFY_PROTOCOL: &str = "/libp2p-rtc/0.1.0";
 const METERING_PROTOCOL: StreamProtocol = StreamProtocol::new("/libp2p-rtc/metering/1");
 /// How often we send relays a receipt for what we've sent through them (if anything changed).
 const RECEIPT_INTERVAL: Duration = Duration::from_secs(1);
+/// Pings in a row a connection may fail (15 s apart, 20 s timeout: about a minute) before we close it.
+const DEAD_AFTER_PINGS: u32 = 3;
 /// How long `Node::start` waits for a listen address another node of ours still holds.
 const LISTEN_PATIENCE: Duration = Duration::from_secs(10);
 /// Largest message a channel accepts; bigger frames close the channel with an error.
@@ -1701,6 +1703,8 @@ struct EventLoop {
     metering: Metering,
     /// Open connections, for status().
     connections: HashMap<ConnectionId, ConnectionInfo>,
+    /// Pings in a row each connection failed (see `DEAD_AFTER_PINGS`).
+    ping_failures: HashMap<ConnectionId, u32>,
     /// Relay listeners we asked for, and the relays that accepted (active reservations).
     reservation_listeners: HashMap<ListenerId, PeerId>,
     reserved: HashSet<PeerId>,
@@ -1826,6 +1830,7 @@ impl EventLoop {
             identify_waiters: HashMap::new(),
             metering,
             connections: HashMap::new(),
+            ping_failures: HashMap::new(),
             reservation_listeners: HashMap::new(),
             reserved: HashSet::new(),
             relay,
@@ -2119,6 +2124,7 @@ impl EventLoop {
             SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
                 let _ = self.closed.send((peer_id, connection_id)); // Err: no channels listening
                 self.connections.remove(&connection_id);
+                self.ping_failures.remove(&connection_id);
                 lock(&self.metering.meter).relayed.remove(&connection_id);
                 if let Some(ids) = self.relayed.get_mut(&peer_id) {
                     ids.retain(|(id, _)| *id != connection_id);
@@ -2349,8 +2355,21 @@ impl EventLoop {
                 }
             }
             BehaviourEvent::Ping(ping::Event { connection, result: Ok(rtt), .. }) => {
+                self.ping_failures.remove(&connection);
                 if let Some(info) = self.connections.get_mut(&connection) {
                     info.rtt_ms = Some(rtt.as_millis() as u64);
+                }
+            }
+            // libp2p keeps a connection whose pings fail. One that has gone quiet without closing
+            // (a peer gone over Tor, a path silently dropped) would hold its streams forever: closed,
+            // its channels stall and resume elsewhere.
+            BehaviourEvent::Ping(ping::Event { peer, connection, result: Err(e) }) => {
+                let failures = self.ping_failures.entry(connection).or_default();
+                *failures += 1;
+                if *failures >= DEAD_AFTER_PINGS {
+                    tracing::debug!(%peer, error = %e, "closing a connection that stopped answering pings");
+                    self.ping_failures.remove(&connection);
+                    self.swarm.close_connection(connection);
                 }
             }
             _ => {}
