@@ -233,9 +233,6 @@ def node_args(name, relay_addrs):
         ]
         # r2 is the metered one; the others let peers relay a lot before they pay.
         args += ["--max-circuit-bytes 8388608", "--free-allowance 16777216"] if name == "r2" else ["--free-allowance 1073741824"]
-        # The default 16 circuits (4 a peer) run out here: browsers can't punch holes, so theirs
-        # stay up. Raised, so the mesh check tests correctness rather than relay capacity.
-        args += ["--max-circuits 64", "--max-circuits-per-peer 8"]
     elif addr:
         # Browsers reach public nodes over websockets, as they would over nodetrust's wss: a
         # plain /ws on a `.local` name (platform::browser_dialable) stands in for it here.

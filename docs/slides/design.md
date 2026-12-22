@@ -352,7 +352,7 @@ Every node relays **while a public IPv4/IPv6 address is confirmed** (AutoNAT, UP
 | `RelayLimits` default | |
 |---|---|
 | per circuit | 256 MiB, 1 h |
-| circuits | 16 total, 4 per peer |
+| circuits | 256 total, 16 per peer (both ways) |
 | reservations | 128 |
 | free allowance per peer | 16 MiB |
 | proof-of-work price | 1 byte per hash, ≤ 1 GiB per challenge |

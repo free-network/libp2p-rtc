@@ -149,8 +149,10 @@ impl Default for RelayLimits {
         Self {
             max_circuit_bytes: 256 * 1024 * 1024,
             max_circuit_duration: Duration::from_secs(60 * 60),
-            max_circuits: 16,
-            max_circuits_per_peer: 4,
+            // Two a reservation: a browser can't punch holes, so its circuits stay up, and libp2p
+            // counts a peer's circuits both ways (the peers that dialled it use up its own).
+            max_circuits: 256,
+            max_circuits_per_peer: 16,
             max_reservations: 128,
             terms: Terms::default(),
             replicate: Some(ReplicateLimits::default()),
