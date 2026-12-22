@@ -139,8 +139,10 @@ queries that should reach many peers, such as a file search, whose answers then 
 channels. A topic name starts with `/` (at most 256 characters); the node keeps app topics apart
 from its own. Messages are at most 60 KiB (`publish_failed` beyond), arrive at most once, may be
 lost, and are never stored: a subscriber hears only what is published while it is subscribed.
-Only subscribed nodes forward a topic, so its subscribers must be connected to each other; an
-app keeps a few such connections up by holding a channel open to peers of its own.
+Only subscribed nodes forward a topic. Behind NAT, a node asks the relays it holds reservations
+on to carry its topics (`/libp2p-rtc/topic-relay/1`, below), so subscribers reach each other
+through relays that don't use the topic themselves; publicly reachable subscribers find each
+other the same way relays do.
 `from` is who gossipsub says published it. Nodes accept unsigned (floodsub) messages too,
 so it is a claim: sign payloads that need an author. Our own messages don't come back to us.
 A subscription's queue holds 256 messages; while the client reads slower, newer ones are dropped.
@@ -162,6 +164,30 @@ apart from each other, which is what `scopes.sign` grants. Ed25519 `PeerId`s car
 key, so a verifier without libp2p takes the key from the id and checks the ed25519 signature over
 the bytes above; `verify` does it for clients without ed25519. Rust: `Node::sign`,
 `libp2p_rtc::sign::{message, verify}`.
+
+### Topic relaying
+
+`/libp2p-rtc/topic-relay/1` (request-response, CBOR), from a node to each relay it holds a
+reservation on, whenever its app topics change and every 30 s:
+
+- request `{topics: [name, …]}`: every app topic it wants carried (at most 16), replacing what it
+  asked before; `[]` for none. A relay forgets a peer's topics 95 s after it last asked, or when
+  it disconnects.
+- response `"Joined"`, `{"Pay": {"owed": n}}` (carried, but the peer is past its free allowance:
+  it should buy at least `n` bytes of credit with a metering challenge), or `{"Refused": why}`
+  (not relaying, over 16 topics, or 1024 topics carried in all).
+
+The relay subscribes to the topics on gossipsub, and provides each in the DHT under the key
+`/libp2p-rtc/topic-providers<topic>` (re-provided every 5 min). Relaying nodes look up the other
+providers of their topics, and again every 30 s while a topic has fewer than 3 relays in its
+mesh, and dial up to 3: a topic's relays connect, and its messages cross between them. DHT
+servers store provider records for such keys only.
+
+Carrying costs what relaying does: for a message on a topic the relay carries but none of its
+own apps uses, the peer that handed it over pays the message's size times the mesh peers the
+relay forwards it to, in the same ledger as circuits. Messages from announced relays are free
+(they were charged where they entered), and so is a relay's own topics' traffic. A peer a whole
+allowance past its credit is ignored by the relay's gossipsub (all topics) until it pays.
 
 ### Flow control
 

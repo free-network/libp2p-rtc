@@ -186,7 +186,8 @@ so browsers dial them directly rather than all crowding onto one relay.
   streams on QUIC don't block each other, which covers the reason those options usually exist.
 - **App topics** (`Node::topic_subscribe`, `topic_publish`; rtc-node `topic_*`): small messages
   flooded on gossipsub under `/libp2p-rtc/app<topic>`, for queries that must reach many peers
-  (freeseek's search). Lossy and unsigned by the node; answers come back on channels.
+  (freeseek's search). Lossy and unsigned by the node; answers come back on channels. Relays
+  carry the topics of peers behind them, metered (see *Relays and metering*, `src/topicrelay.rs`).
 - **App signatures** (`Node::sign`, `sign::verify`; rtc-node `sign`, `verify`, v3 `scopes.sign`): the
   node's key signs app data under a domain, behind a fixed prefix so no app can get the node's own
   records signed.
@@ -269,6 +270,15 @@ not payment:
   relayed for it. We relay for a peer while its balance plus the free allowance (16 MiB) is
   positive. Bilateral only: a global score built from published receipts is open to Sybil peers
   vouching for each other.
+- **Topic relaying** (`src/topicrelay.rs`, PROTOCOL.md *Topic relaying*): peers behind NAT ask
+  their relays to carry their app topics; relays subscribe for them, find the other relays
+  carrying a topic as DHT providers and connect to a few, so the topic spans the relays. A relay
+  that doesn't use a topic itself charges whoever hands it a message: size times fan-out, in the
+  circuit ledger (other relays' messages are free: charged where they entered). Past the
+  allowance it answers the peer's next join with `Pay`; a whole allowance further its gossipsub
+  ignores the peer until a proof-of-work payment brings it back. Charging happens after gossipsub
+  forwards (no per-message validation: manual validation on every node slowed tests that flood
+  connections), so a peer gets at most one allowance more than it paid for.
 - **Onion pipes** (see *Tor*) cost what a circuit does, and the return path too: the relay
   counts the bytes it pipes back to the peer, and the peer keeps the same count, since the
   onion side can't pay. Both go into the ledger.

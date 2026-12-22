@@ -21,6 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 
 mod announce;
 pub mod sign;
+mod topicrelay;
 #[cfg(feature = "nodetrust")]
 mod trust;
 #[cfg(feature = "nodetrust")]
@@ -413,6 +414,8 @@ struct Behaviour {
     /// Relay announcements and peer records; every node subscribes and forwards. Also speaks
     /// floodsub, which nodes before gossipsub used.
     gossipsub: gossipsub::Behaviour,
+    /// App topics relays carry for peers behind NAT (see `topicrelay`).
+    topic_relay: request_response::cbor::Behaviour<topicrelay::Join, topicrelay::Joined>,
     upnp: Toggle<platform::Upnp>,
     mdns: Toggle<platform::Mdns>,
     /// Peer records by peer id (see `discovery`); off in onion-only mode.
@@ -850,6 +853,8 @@ impl Node {
         #[cfg(not(target_arch = "wasm32"))]
         let onion_fill = event_loop.relay_load.onion.clone();
         event_loop.circuit_permits = permits;
+        let (topic_pay, topic_pay_rx) = mpsc::unbounded_channel();
+        event_loop.topic_pay = Some(topic_pay);
         event_loop.update_relaying();
         rt::spawn(event_loop.run());
         let node = Node {
@@ -870,6 +875,7 @@ impl Node {
             replicate_hub: Arc::default(),
         };
         rt::spawn(fetch_trust(node.downgrade()));
+        rt::spawn(pay_for_topics(node.downgrade(), topic_pay_rx));
         #[cfg(feature = "nodetrust")]
         if let (Some(nodetrust), Some(cert)) = (config.nodetrust, cert) {
             trust::spawn(node.downgrade(), config.keypair.clone(), nodetrust, cert);
@@ -1685,6 +1691,7 @@ fn behaviour(
             request_response::Config::default(),
         ),
         pex: request_response::cbor::Behaviour::new([(mesh::PEX_PROTOCOL, ProtocolSupport::Full)], request_response::Config::default()),
+        topic_relay: request_response::cbor::Behaviour::new([(topicrelay::PROTOCOL, ProtocolSupport::Full)], request_response::Config::default()),
         pex2: request_response::cbor::Behaviour::new([(mesh::PEX2_PROTOCOL, ProtocolSupport::Full)], request_response::Config::default()),
         trust_exchange: request_response::cbor::Behaviour::new(
             [(wot::EXCHANGE_PROTOCOL, ProtocolSupport::Full)],
@@ -1903,6 +1910,16 @@ struct EventLoop {
     resolving: HashMap<kad::QueryId, (PeerId, oneshot::Sender<Vec<Multiaddr>>)>,
     /// App topics we're subscribed to: the app's name and its subscriptions.
     app_topics: HashMap<gossipsub::TopicHash, (String, Vec<(u64, mpsc::Sender<TopicMessage>)>)>,
+    /// As a relay: app topics we carry for peers (see `topicrelay`).
+    carried: topicrelay::Carried,
+    /// App topics we provide in the DHT, as a relay.
+    providing: HashSet<gossipsub::TopicHash>,
+    /// As a relay: peers whose gossip we ignore until they pay for carrying their topics.
+    topic_blocked: HashSet<PeerId>,
+    /// As a peer behind relays: the topics we last asked each relay to carry.
+    joined: HashMap<PeerId, Vec<String>>,
+    /// Relays that asked us to pay for carrying our topics, and how much (see `pay_for_topics`).
+    topic_pay: Option<mpsc::UnboundedSender<(PeerId, u64)>>,
 }
 
 /// What a relay announced, for the app: its family only if it checks out (decoding dropped one
@@ -2001,6 +2018,11 @@ impl EventLoop {
             dht_known: false,
             resolving: HashMap::new(),
             app_topics: HashMap::new(),
+            carried: topicrelay::Carried::default(),
+            providing: HashSet::new(),
+            topic_blocked: HashSet::new(),
+            joined: HashMap::new(),
+            topic_pay: None,
         }
     }
 
@@ -2009,6 +2031,8 @@ impl EventLoop {
         let mut announcements = rt::interval(announce::INTERVAL);
         let mut records = rt::interval(discovery::CHECK);
         let mut mesh = rt::interval(mesh::TICK);
+        let mut rejoin = rt::interval(topicrelay::REJOIN);
+        let mut provide = rt::interval(topicrelay::PROVIDE_EVERY);
         loop {
             tokio::select! {
                 command = self.commands.recv() => match command {
@@ -2038,6 +2062,13 @@ impl EventLoop {
                     self.greet_newcomers();
                 }
                 _ = mesh.tick() => self.grow_mesh(),
+                _ = rejoin.tick() => {
+                    self.join_relays(true);
+                    let change = self.carried.expire(rt::Instant::now());
+                    self.apply_carried(change);
+                    self.find_topic_relays();
+                }
+                _ = provide.tick() => self.provide_topics(true),
             }
         }
     }
@@ -2156,10 +2187,13 @@ impl EventLoop {
             Command::TopicSubscribe { topic, id, tx } => {
                 let ident = app_topic(&topic).expect("checked by Node::topic_subscribe");
                 let entry = self.app_topics.entry(ident.hash()).or_insert_with(|| (topic, Vec::new()));
-                if entry.1.is_empty() {
-                    self.swarm.behaviour_mut().gossipsub.subscribe(&ident).expect("subscribing to a valid topic");
-                }
+                let new = entry.1.is_empty();
                 entry.1.push((id, tx));
+                if new {
+                    self.swarm.behaviour_mut().gossipsub.subscribe(&ident).expect("subscribing to a valid topic");
+                    self.join_relays(false);
+                    self.provide_topics(false);
+                }
             }
             Command::TopicUnsubscribe { topic, id } => {
                 let ident = app_topic(&topic).expect("checked by Node::topic_subscribe");
@@ -2167,7 +2201,10 @@ impl EventLoop {
                     subs.retain(|(sub, _)| *sub != id);
                     if subs.is_empty() {
                         self.app_topics.remove(&ident.hash());
-                        self.swarm.behaviour_mut().gossipsub.unsubscribe(&ident);
+                        if !self.carried.carries(&ident.hash()) {
+                            self.swarm.behaviour_mut().gossipsub.unsubscribe(&ident);
+                        }
+                        self.join_relays(false);
                     }
                 }
             }
@@ -2321,6 +2358,9 @@ impl EventLoop {
                 let punched = state.relayed().is_empty() && std::mem::take(&mut state.punched);
                 if num_established == 0 {
                     state.identified = false;
+                    let change = self.carried.leave(peer_id);
+                    self.apply_carried(change);
+                    self.joined.remove(&peer_id);
                 }
                 self.update_route(peer_id);
                 self.tidy(peer_id);
@@ -2396,7 +2436,9 @@ impl EventLoop {
     fn on_behaviour_event(&mut self, event: BehaviourEvent) {
         match event {
             BehaviourEvent::RelayClient(relay::client::Event::ReservationReqAccepted { relay_peer_id, renewal, .. }) => {
-                self.reserved.insert(relay_peer_id);
+                if self.reserved.insert(relay_peer_id) {
+                    self.join_relays(false);
+                }
                 if let Some((_, addr, reply)) = self.reservations.remove(&relay_peer_id) {
                     let _ = reply.send(Ok(addr));
                 }
@@ -2465,11 +2507,13 @@ impl EventLoop {
                 }
             }
             BehaviourEvent::Metering(event) => self.on_metering_event(event),
+            BehaviourEvent::TopicRelay(event) => self.on_topic_relay_event(event),
             BehaviourEvent::Pex(event) => self.on_pex_event(event),
             BehaviourEvent::Pex2(event) => self.on_pex2_event(event),
             BehaviourEvent::RelayExchange(event) => self.on_relay_exchange_event(event),
             BehaviourEvent::TrustExchange(event) => self.on_trust_exchange_event(event),
             BehaviourEvent::Gossipsub(gossipsub::Event::Message { propagation_source, message, .. }) => {
+                self.charge_for_carrying(propagation_source, &message);
                 if message.topic == discovery::topic().hash() {
                     self.on_peer_record(&message.data);
                 } else if message.topic == announce::topic().hash() {
@@ -2867,6 +2911,9 @@ impl EventLoop {
             RrEvent::Message { peer, message: Message::Request { request, channel, .. }, .. } => {
                 let us = *self.swarm.local_peer_id();
                 let response = self.metering.answer(us, peer, request);
+                if matches!(response, metering::Response::Credited { .. }) {
+                    self.unblock_paid();
+                }
                 if let metering::Response::Rejected(why) = &response {
                     tracing::info!(%peer, %why, "rejected metering request");
                 }
@@ -2894,6 +2941,204 @@ impl EventLoop {
             RrEvent::InboundFailure { peer, error, .. } => tracing::debug!(%peer, %error, "metering request from peer failed"),
             RrEvent::ResponseSent { .. } => {}
         }
+    }
+}
+
+/// Topic relaying (see `topicrelay`).
+impl EventLoop {
+    /// As a relay: charges `source` for a message on an app topic we carry but don't use (gossipsub
+    /// has forwarded it to our mesh peers). A peer a whole allowance past its credit is ignored by
+    /// gossipsub until it pays (see `unblock_paid`).
+    fn charge_for_carrying(&mut self, source: PeerId, message: &gossipsub::Message) {
+        let topic = &message.topic;
+        // Our own topics we use, and other relays' messages were charged where they entered.
+        if !self.carried.carries(topic) || self.app_topics.contains_key(topic) || self.announced.contains_key(&source) {
+            return;
+        }
+        let Some(terms) = &self.metering.terms else { return };
+        let forwarded = self.swarm.behaviour().gossipsub.mesh_peers(topic).filter(|p| **p != source && Some(**p) != message.source).count();
+        let mut ledger = lock(&self.metering.ledger);
+        ledger.record_relayed(source, topicrelay::charge(message.data.len(), forwarded));
+        if !ledger.may_keep_relaying(&source, terms) && self.topic_blocked.insert(source) {
+            drop(ledger);
+            tracing::debug!(%source, "ignoring the peer's gossip until it pays for carrying its topics");
+            self.swarm.behaviour_mut().gossipsub.blacklist_peer(&source);
+        }
+    }
+
+    /// Lets peers we ignored for their topic debt back in once they have paid.
+    fn unblock_paid(&mut self) {
+        let Some(terms) = &self.metering.terms else { return };
+        let ledger = lock(&self.metering.ledger);
+        let paid: Vec<PeerId> = self.topic_blocked.iter().filter(|p| ledger.may_relay_for(p, terms)).copied().collect();
+        drop(ledger);
+        for peer in paid {
+            self.topic_blocked.remove(&peer);
+            self.swarm.behaviour_mut().gossipsub.remove_blacklisted_peer(&peer);
+        }
+    }
+
+    /// Tells the relays we hold reservations on which app topics to carry for us: those that
+    /// haven't heard our current ones, or all of them (`again`, every `REJOIN`).
+    fn join_relays(&mut self, again: bool) {
+        let mut topics: Vec<String> = self.app_topics.values().map(|(name, _)| name.clone()).collect();
+        topics.sort();
+        topics.truncate(topicrelay::MAX_TOPICS_PER_PEER);
+        for relay in self.reserved.clone() {
+            let told = self.joined.get(&relay);
+            if told.is_none_or(Vec::is_empty) && topics.is_empty() || !again && told == Some(&topics) {
+                continue;
+            }
+            self.swarm.behaviour_mut().topic_relay.send_request(&relay, topicrelay::Join { topics: topics.clone() });
+            self.joined.insert(relay, topics.clone());
+        }
+    }
+
+    /// Subscribes to topics we now carry and unsubscribes from those nobody wants any more.
+    fn apply_carried(&mut self, change: topicrelay::Change) {
+        let fresh = !change.added.is_empty();
+        for (_, name) in &change.added {
+            let topic = app_topic(name).expect("checked on join");
+            self.swarm.behaviour_mut().gossipsub.subscribe(&topic).expect("subscribing to a valid topic");
+        }
+        for (hash, name) in change.removed {
+            if !self.app_topics.contains_key(&hash) {
+                self.swarm.behaviour_mut().gossipsub.unsubscribe(&app_topic(&name).expect("checked on join"));
+            }
+            if self.providing.remove(&hash)
+                && let Some(kad) = self.swarm.behaviour_mut().kad.as_mut()
+            {
+                kad.stop_providing(&topicrelay::provider_key(&name));
+            }
+        }
+        if fresh {
+            self.provide_topics(false);
+        }
+    }
+
+    /// As a relay: provides our app topics (carried and our own) in the DHT and looks for other
+    /// relays providing them, so the topic's relays connect. `again`: also topics provided before.
+    fn provide_topics(&mut self, again: bool) {
+        if !self.metering.relaying.load(Ordering::Relaxed) {
+            return;
+        }
+        let topics: Vec<(gossipsub::TopicHash, String)> = self
+            .carried
+            .topics()
+            .map(|(h, n)| (h.clone(), n.to_owned()))
+            .chain(self.app_topics.iter().map(|(h, (n, _))| (h.clone(), n.clone())))
+            .filter(|(h, _)| again || !self.providing.contains(h))
+            .collect();
+        let Some(kad) = self.swarm.behaviour_mut().kad.as_mut() else { return };
+        for (hash, name) in topics {
+            let key = topicrelay::provider_key(&name);
+            if let Err(e) = kad.start_providing(key.clone()) {
+                tracing::debug!(error = %e, topic = %name, "providing a topic failed");
+            }
+            kad.get_providers(key);
+            tracing::debug!(topic = %name, "providing a topic, looking for other relays carrying it");
+            self.providing.insert(hash);
+        }
+    }
+
+    /// Looks for more relays carrying our topics while a topic has fewer than `LINKS` of them
+    /// (a relay that looked first finds the others here, once they have provided it too).
+    fn find_topic_relays(&mut self) {
+        if !self.metering.relaying.load(Ordering::Relaxed) {
+            return;
+        }
+        let gossipsub = &self.swarm.behaviour().gossipsub;
+        let short: Vec<String> = self
+            .carried
+            .topics()
+            .map(|(h, n)| (h.clone(), n.to_owned()))
+            .chain(self.app_topics.iter().map(|(h, (n, _))| (h.clone(), n.clone())))
+            .filter(|(hash, _)| {
+                let relays = gossipsub.all_peers().filter(|(p, topics)| topics.contains(&hash) && self.announced.contains_key(p)).count();
+                relays < topicrelay::LINKS
+            })
+            .map(|(_, name)| name)
+            .collect();
+        let Some(kad) = self.swarm.behaviour_mut().kad.as_mut() else { return };
+        for name in short {
+            kad.get_providers(topicrelay::provider_key(&name));
+        }
+    }
+
+    /// Other relays providing a topic: connect to a few, so the topic crosses between relays.
+    fn on_topic_providers(&mut self, providers: HashSet<PeerId>) {
+        let us = *self.swarm.local_peer_id();
+        let unconnected: Vec<PeerId> = providers.into_iter().filter(|p| *p != us && !self.is_live(*p)).take(topicrelay::LINKS).collect();
+        if !unconnected.is_empty() {
+            tracing::debug!(?unconnected, "dialling relays that carry a topic of ours");
+        }
+        for peer in unconnected {
+            let _ = self.swarm.dial(DialOpts::peer_id(peer).condition(PeerCondition::DisconnectedAndNotDialing).build());
+        }
+    }
+
+    fn on_topic_relay_event(&mut self, event: request_response::Event<topicrelay::Join, topicrelay::Joined>) {
+        use request_response::{Event as RrEvent, Message};
+        use topicrelay::Joined;
+        match event {
+            RrEvent::Message { peer, message: Message::Request { request, channel, .. }, .. } => {
+                let answer = match self.metering.terms.clone() {
+                    Some(terms) if self.metering.relaying.load(Ordering::Relaxed) => {
+                        tracing::debug!(%peer, topics = ?request.topics, "a peer asks us to carry topics");
+                        match self.carried.join(peer, &request.topics, rt::Instant::now()) {
+                            Ok(change) => {
+                                self.apply_carried(change);
+                                let ledger = lock(&self.metering.ledger);
+                                if ledger.may_relay_for(&peer, &terms) {
+                                    Joined::Joined
+                                } else {
+                                    Joined::Pay { owed: u64::try_from(-ledger.balance(&peer)).unwrap_or(0) }
+                                }
+                            }
+                            Err(why) => Joined::Refused(why),
+                        }
+                    }
+                    _ => Joined::Refused("not a relay".into()),
+                };
+                let _ = self.swarm.behaviour_mut().topic_relay.send_response(channel, answer);
+            }
+            RrEvent::Message { peer, message: Message::Response { response, .. }, .. } => match response {
+                Joined::Joined => {}
+                Joined::Pay { owed } => {
+                    if let Some(pay) = &self.topic_pay {
+                        let _ = pay.send((peer, owed));
+                    }
+                }
+                Joined::Refused(why) => tracing::debug!(%peer, %why, "relay won't carry our topics"),
+            },
+            RrEvent::OutboundFailure { peer, error, .. } => {
+                tracing::debug!(%peer, %error, "asking a relay to carry our topics failed");
+                self.joined.remove(&peer); // tell it again next time
+            }
+            RrEvent::InboundFailure { .. } | RrEvent::ResponseSent { .. } => {}
+        }
+    }
+}
+
+/// Buys credit from relays that asked us to pay for carrying our topics, one relay at a time.
+async fn pay_for_topics(node: WeakNode, mut asks: mpsc::UnboundedReceiver<(PeerId, u64)>) {
+    while let Some((relay, owed)) = asks.recv().await {
+        let Some(live) = node.upgrade() else { return };
+        if !lock(&live.payments).insert(relay) {
+            continue; // already paying it (for a circuit or a stream)
+        }
+        drop(live);
+        let node = node.clone();
+        rt::spawn(async move {
+            match buy_credit(&node, relay, owed.max(1024 * 1024)).await {
+                Ok(bytes) => tracing::debug!(%relay, bytes, "paid a relay for carrying our topics"),
+                Err(Error::Shutdown) => {}
+                Err(e) => tracing::warn!(%relay, error = %e, "paying a relay for carrying our topics failed"),
+            }
+            if let Some(node) = node.upgrade() {
+                lock(&node.payments).remove(&relay);
+            }
+        });
     }
 }
 
@@ -2995,6 +3240,19 @@ impl EventLoop {
                 } else {
                     tracing::debug!(%source, "refusing a DHT record not signed by its peer, or stale");
                 }
+            }
+            // Records are filtered (see `StoreInserts::FilterBoth`): providers only for app topics.
+            kad::Event::InboundRequest { request: kad::InboundRequest::AddProvider { record: Some(record) } } => {
+                let us = *self.swarm.local_peer_id();
+                let Some(kad) = self.swarm.behaviour_mut().kad.as_mut() else { return };
+                if topicrelay::is_provider_key(&record.key) && record.provider != us {
+                    if let Err(e) = kad.store_mut().add_provider(record) {
+                        tracing::debug!(error = %e, "DHT provider store full");
+                    }
+                }
+            }
+            kad::Event::OutboundQueryProgressed { result: kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders { providers, .. })), .. } => {
+                self.on_topic_providers(providers);
             }
             kad::Event::OutboundQueryProgressed { result: kad::QueryResult::PutRecord(result), .. } => match result {
                 Ok(_) => self.dht_stored = true,
