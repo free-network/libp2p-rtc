@@ -410,7 +410,7 @@ def nft_target(target, rules):
     ns(target, f"nft add table inet chaos")
     ns(target, "nft 'add chain inet chaos in { type filter hook input priority -10; }'")
     ns(target, "nft 'add chain inet chaos out { type filter hook output priority -10; }'")
-    ns(target, "nft 'add chain inet chaos fwd { type filter hook forward priority -10; }'")
+    ns(target, "nft 'add chain inet chaos through { type filter hook forward priority -10; }'")
     for rule in rules:
         ns(target, f"nft '{rule}'")
 
@@ -459,17 +459,17 @@ class Lab:
             self.mtu(target, 1280)
         elif kind == "pmtu-blackhole":
             self.mtu(target, 1280)
-            nft_target(target, [f"add rule inet chaos {c} icmp type destination-unreachable icmp code frag-needed drop" for c in ("in", "out", "fwd")])
+            nft_target(target, [f"add rule inet chaos {c} icmp type destination-unreachable icmp code frag-needed drop" for c in ("in", "out", "through")])
         elif kind == "flap":
             ns(target, "ip link set dev up down")
         elif kind in ("blackhole", "outage-45", "outage-75"):
-            nft_target(target, ['add rule inet chaos in iifname "up" drop', 'add rule inet chaos out oifname "up" drop', 'add rule inet chaos fwd iifname "up" drop', 'add rule inet chaos fwd oifname "up" drop'])
+            nft_target(target, ['add rule inet chaos in iifname "up" drop', 'add rule inet chaos out oifname "up" drop', 'add rule inet chaos through iifname "up" drop', 'add rule inet chaos through oifname "up" drop'])
         elif kind == "reject":
-            nft_target(target, ['add rule inet chaos in iifname "up" meta l4proto tcp reject with tcp reset', 'add rule inet chaos in iifname "up" reject', 'add rule inet chaos fwd iifname "up" meta l4proto tcp reject with tcp reset', 'add rule inet chaos fwd iifname "up" reject'])
+            nft_target(target, ['add rule inet chaos in iifname "up" meta l4proto tcp reject with tcp reset', 'add rule inet chaos in iifname "up" reject', 'add rule inet chaos through iifname "up" meta l4proto tcp reject with tcp reset', 'add rule inet chaos through iifname "up" reject'])
         elif kind == "oneway":
             netem(target, "loss 100%", direction="in")
         elif kind == "udp-block":
-            nft_target(target, [f'add rule inet chaos {c} meta l4proto udp drop' for c in ("in", "out", "fwd")])
+            nft_target(target, [f'add rule inet chaos {c} meta l4proto udp drop' for c in ("in", "out", "through")])
         elif kind == "partition":
             self.partition(p.get("seed", 1))
         elif kind == "nat-rebind":
@@ -600,9 +600,9 @@ class Lab:
         b = ["r2", "r3"] + rest[len(rest) // 2 :]
         ports = lambda side: ", ".join(f'"v-{n}"' for n in side)
         sh("nft add table bridge chaos")
-        sh("nft 'add chain bridge chaos fwd { type filter hook forward priority -10; }'")
-        sh(f"nft 'add rule bridge chaos fwd iifname {{ {ports(a)} }} oifname {{ {ports(b)} }} drop'")
-        sh(f"nft 'add rule bridge chaos fwd iifname {{ {ports(b)} }} oifname {{ {ports(a)} }} drop'")
+        sh("nft 'add chain bridge chaos through { type filter hook forward priority -10; }'")
+        sh(f"nft 'add rule bridge chaos through iifname {{ {ports(a)} }} oifname {{ {ports(b)} }} drop'")
+        sh(f"nft 'add rule bridge chaos through iifname {{ {ports(b)} }} oifname {{ {ports(a)} }} drop'")
 
     # --- Watching ---
 
