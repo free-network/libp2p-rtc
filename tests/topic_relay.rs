@@ -92,15 +92,13 @@ async fn relays_carry_topics_for_peers_and_charge_the_publisher() {
 
 async fn public_relay() -> (Node, Multiaddr) {
     let mut c = config();
-    // The DHT over TCP: over QUIC its requests are lost on loopback (the vendored libp2p-quic
-    // resets dropped streams, and kad drops a stream right after flushing a request).
-    c.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+
     c.relay = Some(RelayLimits::default());
     c.relay_only_when_reachable = false;
     let (node, events) = Node::start(c).await.unwrap();
     std::mem::forget(events);
     let addr: Multiaddr = node.listen_addrs().await.unwrap().remove(0);
-    node.add_external_addr(addr.iter().take(2).collect()).await.unwrap();
+    node.add_external_addr(addr.iter().take(3).collect()).await.unwrap();
     (node, addr)
 }
 

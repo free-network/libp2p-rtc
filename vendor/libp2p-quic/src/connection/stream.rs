@@ -37,6 +37,8 @@ pub struct Stream {
     parts: Parts,
     /// Whether the stream is closed or not
     close_result: Option<Result<(), io::ErrorKind>>,
+    /// Whether reading reached the peer's end of the stream (it finished sending).
+    read_eof: bool,
 }
 
 impl Stream {
@@ -44,6 +46,7 @@ impl Stream {
         Self {
             parts: Arc::new(Mutex::new(Some((send, recv)))),
             close_result: None,
+            read_eof: false,
         }
     }
 
@@ -61,20 +64,23 @@ impl Stream {
 }
 
 // Patched for libp2p-rtc (PATCHED.md): like yamux, a stream dropped before it was closed is
-// reset, so the peer reads an error instead of a clean end of what it got. quinn would finish it.
+// reset, so the peer reads an error instead of a clean end of what it got; quinn would finish
+// it. But, also like yamux, not once the peer has finished sending: then the exchange is over
+// for it except for reading our side, so we finish ours. A QUIC reset drops what the peer
+// hasn't read yet, and a request-response peer that half-closed is reading our answer.
 impl Drop for Stream {
     fn drop(&mut self) {
         if self.close_result.is_none()
             && let Some((send, _)) = self.parts.lock().unwrap().as_mut()
         {
-            let _ = send.reset(quinn::VarInt::from_u32(0));
+            let _ = if self.read_eof { send.finish() } else { send.reset(quinn::VarInt::from_u32(0)) };
         }
     }
 }
 
 impl AsyncRead for Stream {
     fn poll_read(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
@@ -83,7 +89,11 @@ impl AsyncRead for Stream {
         {
             return Poll::Ready(Ok(0));
         }
-        self.with(|_, recv| Pin::new(recv).poll_read(cx, buf))
+        let read = self.with(|_, recv| Pin::new(recv).poll_read(cx, buf));
+        if matches!(read, Poll::Ready(Ok(0))) && !buf.is_empty() {
+            self.read_eof = true;
+        }
+        read
     }
 }
 

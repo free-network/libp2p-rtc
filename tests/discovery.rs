@@ -27,13 +27,31 @@ async fn connected(node: &Node, peer: libp2p_rtc::PeerId) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn peers_are_found_by_id_through_the_dht() {
+    found_by_id("/ip4/127.0.0.1/tcp/0").await;
+}
+
+/// The same over QUIC, where a dropped stream must not lose the DHT's answers (PATCHED.md in
+/// vendor/libp2p-quic).
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_are_found_by_id_through_the_dht_over_quic() {
+    found_by_id("/ip4/127.0.0.1/udp/0/quic-v1").await;
+}
+
+async fn found_by_id(listen: &str) {
+    let config = || {
+        let mut c = config();
+        c.listen = vec![listen.parse().unwrap()];
+        c
+    };
     // A public node (DHT server once its external address is confirmed).
     let mut server_config = config();
     server_config.relay = Some(RelayLimits::default());
     server_config.relay_only_when_reachable = false;
     let (server, _server_events) = Node::start(server_config).await.unwrap();
     let server_addr: Multiaddr = server.listen_addrs().await.unwrap().remove(0);
-    server.add_external_addr(server_addr.iter().take(2).collect()).await.unwrap();
+    // Its address without the trailing /p2p: ip and port, plus quic-v1 for QUIC.
+    let parts = server_addr.iter().take_while(|p| !p.to_string().starts_with("/p2p/")).count();
+    server.add_external_addr(server_addr.iter().take(parts).collect()).await.unwrap();
 
     // B publishes its record through the server. Gossipsub doesn't keep messages, so A, joining
     // later, can only learn B's addresses from the DHT.
