@@ -2,6 +2,6 @@
   "schemaVersion": 2,
   "dockerfileLines": [
     "FROM ghcr.io/scobru/libp2p-rtc:nightly",
-    "CMD [\"--is-relay\", \"--port\", \"4001\", \"--ws-listen\", \"0.0.0.0:7700\", \"--external-ip\", \"164.132.57.192\"]"
+    "CMD [\"--is-relay\", \"--port\", \"4001\", \"--ws-listen\", \"127.0.0.1:7700\", \"--external-ip\", \"164.132.57.192\"]"
   ]
 }
