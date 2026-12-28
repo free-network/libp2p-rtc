@@ -22,7 +22,8 @@ services:
       - "4001:4001/udp"
       - "4001:4001/tcp"
       - "4443:4443/tcp"
-      - "7700:7700/tcp"
+      # The API has no authentication without --token: this host only.
+      - "127.0.0.1:7700:7700/tcp"
     volumes:
       - rtc-data:/data
 volumes:
