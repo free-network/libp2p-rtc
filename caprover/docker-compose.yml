@@ -1,0 +1,30 @@
+# libp2p-rtc relay for CapRover, using the CI-published nightly image.
+# See .github/workflows/build.yml (docker job) and docker/Dockerfile.
+services:
+  rtc-relay:
+    # Image published by GitHub Actions on push to the default branch.
+    # If this fork has Actions disabled, use ghcr.io/free-network/libp2p-rtc:nightly
+    image: ghcr.io/scobru/libp2p-rtc:nightly
+    # Entrypoint in the image is: rtc-node --state-dir /data --auto-update false
+    # command replaces its default CMD, so repeat --ws-listen/--port here.
+    # Add "--external-ip", "YOUR.PUBLIC.IP" when the node is behind NAT
+    # (CapRover host networking / port publishing usually makes it public).
+    # Add "--token", "SECRET" to require a Bearer token on the WebSocket API.
+    command:
+      - --is-relay
+      - --port
+      - "4001"
+      - --ws-listen
+      - 0.0.0.0:7700
+      - --external-ip
+      - 164.132.57.192
+    ports:
+      - "4001:4001/udp"
+      - "4001:4001/tcp"
+      - "4443:4443/tcp"
+      # The API has no authentication without --token: this host only.
+      - "127.0.0.1:7700:7700/tcp"
+    volumes:
+      - rtc-data:/data
+volumes:
+  rtc-data:
